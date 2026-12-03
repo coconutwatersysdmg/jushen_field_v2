@@ -16,13 +16,14 @@ from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QGroupBox, QHBoxLayout, QHeaderView, QLabel,
     QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit, QPushButton,
     QRadioButton, QSpinBox, QSplitter, QStackedWidget, QTabBar, QTableWidget,
-    QTableWidgetItem, QToolButton, QVBoxLayout, QWidget,
+    QTableWidgetItem, QTableWidgetSelectionRange, QToolButton, QVBoxLayout, QWidget,
 )
 
 from twin.theme import twin_clear_color
 from twin.twin_bridge import TwinBridge
 from config import (AUTO_SWITCH_TAB, DEFAULT_CORNER_COUNT,
-                    DEFAULT_PALLET_COUNT, DEFAULT_VEHICLE_COUNT, MODE_LABEL)
+                    DEFAULT_PALLET_COUNT, DEFAULT_VEHICLE_COUNT, MODE_LABEL,
+                    OFFLINE_COMPARE)
 from db200 import create_gateway
 from flow import STEPS, FlowEngine
 from radar_monitor import RadarMonitor
@@ -32,6 +33,19 @@ from utils.pcd_preview import render_cloudcompare_view
 
 QML_FILE = Path(__file__).resolve().parent / "twin" / "qml" / "TwinScene.qml"
 CENTER_TABS = ("数字孪生", "实时雷达", "本流程相机", "板面数据", "角点作业", "托盘循环", "下传记录")
+# 左侧步骤 → 中间 tab（CENTER_TABS 的下标），点步骤时直接跳过去看结果
+STEP_TAB_INDEX = {
+    "S1": 3,   # 板面数据
+    "S2": 1,   # 实时雷达
+    "S3": 3,   # 板面数据
+    "S4": 2,   # 本流程相机
+    "S5": 4,   # 角点作业
+    "S6": 2,   # 本流程相机
+    "S7": 5,   # 托盘循环
+    "S8": 5,   # 托盘循环
+    "S9": 2,   # 本流程相机
+    "S10": 5,  # 托盘循环
+}
 
 
 class CenterStage(QWidget):
@@ -209,6 +223,7 @@ class MainWindow(QMainWindow):
         self.monitor = RadarMonitor(self.db, self)
         self.latest_pcd = ""
         self.latest_camera = ""
+        self._selected_step: str | None = None
         self.view_az = 35.0
         self.view_el = 25.0
         self._build_ui()
@@ -424,8 +439,12 @@ class MainWindow(QMainWindow):
         right_layout.setContentsMargins(0, 0, 0, 0)
         gb = QGroupBox("DB200 交换区（send / rev）")
         gb_layout = QVBoxLayout(gb)
-        note = QLabel("本机演练：写 send 区并置“开始处理标志”→ 模拟东华方“接收数据”后置 rev 区“处理完毕”→ 流程放行。"
-                      "现场模式改为真实 OPC UA/Web API 读写，规则不变；解析结果只记录，不挡流程。")
+        if OFFLINE_COMPARE:
+            note_text = "离线对比：各步结果只写本地库和下传记录，不等待 PLC ACK。"
+        else:
+            note_text = ("DB200 演练：写 send 区并置“开始处理标志”→ 模拟对方回“处理完毕”→ 流程放行；"
+                         "解析结果只记录，不挡流程。")
+        note = QLabel(note_text)
         note.setWordWrap(True)
         note.setStyleSheet("color:#555;font-size:11px;")
         gb_layout.addWidget(note)
@@ -495,8 +514,10 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ 信号
     def _connect(self) -> None:
         self.engine.stepChanged.connect(self._on_step)
+        self.engine.resultReady.connect(self._on_result_ready)
         self.engine.logMessage.connect(self._log)
         self.engine.finished.connect(self._on_finished)
+        self.step_list.cellClicked.connect(self._on_step_clicked)
         self.btn_start.clicked.connect(self._start)
         self.btn_pause.clicked.connect(self._pause)
         self.btn_stop.clicked.connect(self._stop)
@@ -584,6 +605,79 @@ class MainWindow(QMainWindow):
                 self.step_list.item(i, 1).setBackground(color)
                 self.step_list.scrollToItem(self.step_list.item(i, 0))
                 break
+
+    def _on_result_ready(self, key: str) -> None:
+        """某一步结果刚落库，立刻刷新对应表，不等 300ms 轮询。"""
+        self.refresh()
+        if key == "S2":
+            self._refresh_radar_preview(force=True)
+        elif key in ("S4", "S6", "S9"):
+            self._refresh_camera_gallery()
+        if self._selected_step == key:
+            self._apply_step_selection()
+
+    def _on_step_clicked(self, row: int, _col: int) -> None:
+        """点左侧任一步骤，中间跳到对应页并高亮该步的历史数据。"""
+        if row < 0 or row >= len(STEPS):
+            return
+        key, name = STEPS[row]
+        self._selected_step = key
+        tab = STEP_TAB_INDEX.get(key)
+        if tab is not None:
+            self.center_tab_bar.setCurrentIndex(tab)
+            self._on_center_tab(tab)
+        self.refresh()
+        if key in ("S4", "S6", "S9"):
+            self._refresh_camera_gallery()
+        self._apply_step_selection()
+        self._log(f"[步骤回看] {name}")
+
+    @staticmethod
+    def _select_table_rows(table: QTableWidget, rows: list[int]) -> None:
+        table.clearSelection()
+        if table.columnCount() <= 0:
+            return
+        for r in rows:
+            if 0 <= r < table.rowCount():
+                table.setRangeSelected(
+                    QTableWidgetSelectionRange(r, 0, r, table.columnCount() - 1), True)
+                item = table.item(r, 0)
+                if item is not None:
+                    table.scrollToItem(item)
+
+    def _apply_step_selection(self) -> None:
+        """按当前选中的步骤高亮相关历史结果。"""
+        key = self._selected_step
+        if not key:
+            return
+        camera_keyword = {
+            "S4": "海康角点", "S5": "海康角点",
+            "S6": "梅卡插孔", "S7": "梅卡插孔", "S8": "梅卡插孔",
+            "S9": "放货后",
+        }.get(key)
+        if camera_keyword:
+            self.camera_list.clearSelection()
+            for i in range(self.camera_list.count()):
+                item = self.camera_list.item(i)
+                if camera_keyword in item.text():
+                    item.setSelected(True)
+                    self.camera_list.scrollToItem(item)
+        if key in ("S2", "S3"):
+            radar_rows = []
+            for r in range(self.tb_radar.rowCount()):
+                item = self.tb_radar.item(r, 0)
+                if item and ("角点" in item.text() or "引导" in item.text()):
+                    radar_rows.append(r)
+            self._select_table_rows(self.tb_radar, radar_rows)
+            self._select_table_rows(self.tb_board, list(range(self.tb_board.rowCount())))
+        elif key == "S5":
+            n = min(self.tb_hik.rowCount(), int(self.cb_corner.currentText()))
+            self._select_table_rows(self.tb_hik, list(range(self.tb_hik.rowCount() - n, self.tb_hik.rowCount())))
+        elif key in ("S7", "S8", "S9", "S10"):
+            n = min(self.tb_mech.rowCount(), int(self.sp_pallet.value()))
+            self._select_table_rows(self.tb_mech, list(range(self.tb_mech.rowCount() - n, self.tb_mech.rowCount())))
+            if key == "S10":
+                self._select_table_rows(self.tb_vert, [self.tb_vert.rowCount() - 1])
 
     def _on_finished(self) -> None:
         self.lb_status.setText("状态：流程结束")
@@ -838,3 +932,4 @@ class MainWindow(QMainWindow):
         ] for r in rows])
         pending = [r for r in rows if r["pending"]]
         self.btn_ack.setEnabled(bool(pending) and not self.rb_auto.isChecked())
+        self._apply_step_selection()

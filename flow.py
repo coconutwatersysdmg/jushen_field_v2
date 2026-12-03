@@ -20,8 +20,8 @@ from typing import Any
 from PySide6.QtCore import QObject, Signal
 
 import simulator
-from config import (ACK_WAIT_SLICE_S, PALLET_PAUSE_MS, STEP_PAUSE_MS,
-                    VEHICLE_PAUSE_MS)
+from config import (ACK_WAIT_SLICE_S, OFFLINE_COMPARE, PALLET_PAUSE_MS,
+                    STEP_PAUSE_MS, VEHICLE_PAUSE_MS)
 from db200 import SimulatedDB200
 from storage import Database, now_text
 
@@ -42,6 +42,7 @@ STEPS: list[tuple[str, str]] = [
 
 class FlowEngine(QObject):
     stepChanged = Signal(str, str, str)
+    resultReady = Signal(str)  # 某一步结果刚落库，界面立即刷新
     logMessage = Signal(str)
     progress = Signal(int, int, int, int)
     finished = Signal()
@@ -116,6 +117,21 @@ class FlowEngine(QObject):
 
     def _transfer(self, group: str, step_code: str, payload: dict[str, Any],
                   run_id: int, pallet_id: int | None = None) -> bool:
+        # 离线对比：结果只留本地记录，不写 DB200、也不等 PLC ACK。
+        if OFFLINE_COMPARE:
+            self.db.insert("transfer_log", {
+                "run_id": run_id,
+                "pallet_id": pallet_id,
+                "group_code": group,
+                "step_code": step_code,
+                "payload_json": json.dumps(payload, ensure_ascii=False),
+                "sent_at": now_text(),
+                "ack_received": 1,
+                "parse_status": "仅本地记录",
+            })
+            self._log(f"本地留档 {group} / {step_code}（离线对比，不下传 PLC）")
+            return True
+
         rec = self.db200.write_send(group, step_code, payload, run_id, pallet_id)
         transfer_id = self.db.insert("transfer_log", {
             "run_id": run_id,
@@ -170,6 +186,7 @@ class FlowEngine(QObject):
                 self.db.set_state("current_run_id", run_id)
                 self._pause_ms(STEP_PAUSE_MS)
                 self._step("S1", "完成", f"run_id={run_id}，车型={vehicle_type}")
+                self.resultReady.emit("S1")
 
                 # ② 雷达扫描
                 if not self._gate():
@@ -178,6 +195,7 @@ class FlowEngine(QObject):
                 radar = simulator.fake_radar(vehicle_type, corner_count)
                 radar_row = {k: v for k, v in radar.items() if not k.startswith("_")}
                 measure_id = self.db.insert("radar_measure", {"run_id": run_id, **radar_row})
+                self.resultReady.emit("S2")
                 radar_payload = {
                     "角点坐标": radar["corners_json"],
                     "底板长": radar["length"], "底板宽": radar["width"], "底板高": radar["height"],
@@ -189,7 +207,7 @@ class FlowEngine(QObject):
                 if not self._transfer("RADAR", "S2-雷达测量", radar_payload, run_id):
                     break
                 self._pause_ms(STEP_PAUSE_MS)
-                self._step("S2", "完成", f"measure_id={measure_id}，已收到 ACK")
+                self._step("S2", "完成", f"measure_id={measure_id}，结果已记录")
 
                 # ③ 粗角点与海康引导坐标
                 if not self._gate():
@@ -203,6 +221,7 @@ class FlowEngine(QObject):
                 })
                 self._pause_ms(STEP_PAUSE_MS)
                 self._step("S3", "完成", f"生成 {corner_count} 组海康引导坐标")
+                self.resultReady.emit("S3")
 
                 # ④ + ⑤ 海康逐角点拍照与解算
                 self._step("S4", "进行中", f"0/{corner_count} 角点")
@@ -216,6 +235,7 @@ class FlowEngine(QObject):
                     self._step("S4", "进行中", f"PLC 到位，拍照角点 {ci}/{corner_count}")
                     hik = simulator.fake_hik_corner(run_id, ci, guide[ci - 1])
                     photo_id = self.db.insert("hik_photo", hik)
+                    self.resultReady.emit("S4")
                     self._pause_ms(STEP_PAUSE_MS)
                     self._step("S5", "进行中", f"由图像算角点 {ci}/{corner_count}")
                     capture = [hik["capture_x"], hik["capture_y"], hik["capture_z"], hik["capture_r"]]
@@ -224,6 +244,7 @@ class FlowEngine(QObject):
                         "result_x": result[0], "result_y": result[1],
                         "result_z": result[2], "result_r": result[3],
                     })
+                    self.resultReady.emit("S5")
                     payload = {"角点编号": ci, "拍照位PLC坐标": capture, "角点PLC坐标": result}
                     if not self._transfer("VISION_CORNER", f"S4-S5-角点{ci}", payload, run_id):
                         break
@@ -245,6 +266,7 @@ class FlowEngine(QObject):
                     self._step("S6", "进行中", f"第 {pi}/{pallet_count} 托盘")
                     pick = simulator.fake_mech_pick(run_id, pi)
                     pallet_id = self.db.insert("pallet_task", {"run_id": run_id, **pick})
+                    self.resultReady.emit("S6")
                     self._pause_ms(STEP_PAUSE_MS)
                     self._step("S6", "完成", f"pallet_id={pallet_id}")
 
@@ -262,7 +284,8 @@ class FlowEngine(QObject):
                     if not self._transfer("VISION_FORK", f"S7-插取{pi}", payload, run_id, pallet_id):
                         break
                     self._pause_ms(STEP_PAUSE_MS)
-                    self._step("S7", "完成", "插取坐标已下传并收到 ACK")
+                    self._step("S7", "完成", "插取坐标已记录")
+                    self.resultReady.emit("S7")
 
                     # ⑧ 插取 + PLC 放货（模拟）
                     if not self._gate():
@@ -273,6 +296,7 @@ class FlowEngine(QObject):
                         "pick_done": 1,
                         "place_plc_json": place["place_plc_json"],
                     })
+                    self.resultReady.emit("S8")
                     self._pause_ms(STEP_PAUSE_MS)
                     self._step("S8", "完成", "插取完成，叉臂已到放货位")
 
@@ -287,6 +311,7 @@ class FlowEngine(QObject):
                         "place_capture_r": place["place_capture_r"],
                         "place_photo_path": place["place_photo_path"],
                     })
+                    self.resultReady.emit("S9")
                     payload = {
                         "托盘": pi,
                         "放货后叉臂拍照位PLC坐标": [place["place_capture_x"], place["place_capture_y"],
@@ -313,6 +338,7 @@ class FlowEngine(QObject):
                         "center_deflect_1": place["center_deflect_1"],
                         "captured_at": now_text(),
                     })
+                    self.resultReady.emit("S10")
                     payload = {
                         "托盘": pi,
                         "中心点偏转0(mm)": place["center_deflect_0"],

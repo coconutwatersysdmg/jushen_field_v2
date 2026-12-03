@@ -14,8 +14,8 @@ PROJECT_ROOT = Path(__file__).resolve().parent
 DATA_DIR = PROJECT_ROOT / "workdir" / "field_system_v2"
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 
-# 模拟产物统一放到项目外的同级目录，避免仓库被点云/照片越堆越大。
-SIM_DATA_ROOT = PROJECT_ROOT.parent / "jushen_field_sim_data"
+# 数据文件统一放到项目外的同级目录：本机演练存模拟数据，现场直接存实际数据。
+SIM_DATA_ROOT = PROJECT_ROOT.parent / "jushen_field_data"
 SIM_HIK_DIR = SIM_DATA_ROOT / "hik"
 SIM_MECH_DIR = SIM_DATA_ROOT / "mech"
 SIM_PCD_DIR = SIM_DATA_ROOT / "pcd"
@@ -56,6 +56,11 @@ GROUP_LABELS = {
 DEFAULT_CORNER_COUNT = 8
 DEFAULT_PALLET_COUNT = 3
 DEFAULT_VEHICLE_COUNT = 2
+
+# 离线对比模式：结果只写本地库/下传记录，不真正等 PLC ACK。
+# 需要演练 DB200 握手时设 JUSHEN_OFFLINE_COMPARE=0。
+OFFLINE_COMPARE = os.getenv(
+    "JUSHEN_OFFLINE_COMPARE", "1").strip().lower() in ("1", "true", "yes")
 
 # DB200 模拟：自动 ACK 延迟与可选解析异常概率（解析异常不挡流程）
 DEFAULT_ACK_DELAY_MS = 700
