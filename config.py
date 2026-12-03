@@ -1,0 +1,83 @@
+# -*- coding: utf-8 -*-
+"""全局配置：MySQL 连接、DB200 模拟参数、演示节奏。
+
+直接运行项目根目录的 main.py 即可；MySQL 连接可用环境变量覆盖：
+  JUSHEN_MYSQL_HOST / JUSHEN_MYSQL_PORT / JUSHEN_MYSQL_DB
+  JUSHEN_MYSQL_USER / JUSHEN_MYSQL_PASSWORD
+"""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parent
+DATA_DIR = PROJECT_ROOT / "workdir" / "field_system_v2"
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+
+# MySQL（现场库：jushen_field_test，六张业务表）
+MYSQL_HOST = os.getenv("JUSHEN_MYSQL_HOST", "127.0.0.1")
+MYSQL_PORT = int(os.getenv("JUSHEN_MYSQL_PORT", "3306"))
+MYSQL_DATABASE = os.getenv("JUSHEN_MYSQL_DB", "jushen_field_test")
+MYSQL_USER = os.getenv("JUSHEN_MYSQL_USER", "root")
+MYSQL_PASSWORD = os.getenv("JUSHEN_MYSQL_PASSWORD", "123456")
+DB_LABEL = f"{MYSQL_DATABASE}@{MYSQL_HOST}:{MYSQL_PORT}"
+
+# 运行模式：simulation=本机演练（DB200/算法本地模拟）；field=现场（接真实设备）
+RUNTIME_MODE = os.getenv("JUSHEN_RUNTIME_MODE", "simulation").strip().lower()
+if RUNTIME_MODE not in ("simulation", "field"):
+    RUNTIME_MODE = "simulation"
+MODE_LABEL = ("本机演练模式 · DB200/算法本地模拟" if RUNTIME_MODE == "simulation"
+              else "现场模式 · 等待接入真实 DB200")
+
+# DB200 四组数据（与 PLC数据需求清单 / DB200 文档一致）
+GROUPS = ("RADAR", "VISION_CORNER", "VISION_FORK", "VERTICALITY")
+
+GROUP_LABELS = {
+    "RADAR": "雷达数据",
+    "VISION_CORNER": "海康视觉角点",
+    "VISION_FORK": "梅卡视觉引导叉取",
+    "VERTICALITY": "视觉垂直度",
+}
+
+# 演示默认值（现场可从界面改）
+DEFAULT_CORNER_COUNT = 8
+DEFAULT_PALLET_COUNT = 3
+DEFAULT_VEHICLE_COUNT = 2
+
+# DB200 模拟：自动 ACK 延迟与可选解析异常概率（解析异常不挡流程）
+DEFAULT_ACK_DELAY_MS = 700
+DEFAULT_PARSE_FAIL_RATE = 0.15
+
+# 每步之间的可视停顿，让现场人员看得清流程
+STEP_PAUSE_MS = 220
+PALLET_PAUSE_MS = 500
+VEHICLE_PAUSE_MS = 900
+
+ACK_WAIT_SLICE_S = 0.08
+
+# ---- 文件夹监控（现场：工控机共享目录 → 本机；本机演练：本地目录模拟）----
+RADAR_ITL_DIR = PROJECT_ROOT / "workdir" / "存itl"
+RADAR_PCD_DIR = PROJECT_ROOT / "workdir" / "pcd"
+CAMERA_HIK_DIR = PROJECT_ROOT / "workdir" / "photos" / "hik"
+CAMERA_MECH_DIR = PROJECT_ROOT / "workdir" / "photos" / "mech"
+# 本机演练时，simulator.py 也把文件写进这两个目录，监控统一覆盖。
+MONITOR_PCD_DIRS = (RADAR_PCD_DIR, DATA_DIR / "point_clouds")
+MONITOR_IMAGE_DIRS = (CAMERA_HIK_DIR, CAMERA_MECH_DIR,
+                      DATA_DIR / "photos" / "hik", DATA_DIR / "photos" / "mech")
+
+# 现场才拉 SMB 共享；本机演练只扫本地目录。
+RADAR_SYNC_ENABLED = RUNTIME_MODE == "field" and os.getenv(
+    "JUSHEN_RADAR_SYNC_ENABLED", "1").strip().lower() in ("1", "true", "yes")
+# 新 PCD 到达后是否自动跑 PointNet++（本机演练默认关，避免假 PCD 触发真算法）。
+RADAR_AUTO_ALGORITHM = os.getenv(
+    "JUSHEN_RADAR_AUTO_ALG", "0" if RUNTIME_MODE == "simulation" else "1"
+).strip().lower() in ("1", "true", "yes")
+# 收到 PCD / 相机图像时自动跳到对应 tab。
+AUTO_SWITCH_TAB = os.getenv("JUSHEN_AUTO_SWITCH_TAB", "1").strip().lower() in ("1", "true", "yes")
+
+# 现场两台相机的工控机共享目录：拿到地址后填这里或设环境变量，留空则只扫本地目录。
+CAMERA_HIK_SHARE = os.getenv("JUSHEN_HIK_SHARE", "").strip()
+CAMERA_MECH_SHARE = os.getenv("JUSHEN_MECH_SHARE", "").strip()
+CAMERA_SHARE_USER = os.getenv("JUSHEN_CAMERA_SHARE_USER", "").strip()
+CAMERA_SHARE_PASSWORD = os.getenv("JUSHEN_CAMERA_SHARE_PASSWORD", "").strip()
+CAMERA_SYNC_INTERVAL_S = float(os.getenv("JUSHEN_CAMERA_SYNC_INTERVAL", "5"))

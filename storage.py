@@ -1,0 +1,362 @@
+# -*- coding: utf-8 -*-
+"""MySQL 留底库：直接写 jushen_field_test 的六张业务表。
+
+业务层只依赖 insert/update/fetch/set_state 这几个方法，不再有 SQLite 概念。
+首次启动会自动检查并补齐流程扩展字段（见 sync_mysql_extension.sql）。
+"""
+from __future__ import annotations
+
+import json
+import re
+import threading
+from datetime import datetime
+from typing import Any
+
+import pymysql
+import pymysql.cursors
+
+from config import (MYSQL_DATABASE, MYSQL_HOST, MYSQL_PASSWORD,
+                    MYSQL_PORT, MYSQL_USER)
+
+
+def now_text() -> str:
+    return datetime.now().isoformat(timespec="milliseconds")
+
+
+def dumps(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False)
+
+
+TABLES = {
+    "vehicle_run": {
+        "run_id", "vehicle_type", "plate_no", "start_time", "end_time", "status",
+    },
+    "radar_measure": {
+        "measure_id", "run_id", "high_low_board_flag", "has_dunnage", "has_front_baffle",
+        "length", "width", "height", "deflection_angle", "front_board_length",
+        "front_board_width", "front_board_height", "rear_board_length", "rear_board_width",
+        "rear_board_height", "corners_json", "comp_axe1", "comp_axe2", "comp_ay",
+        "point_cloud_path", "scan_time", "measured_at", "rough_corners_json",
+        "hik_guide_json", "manual_compensation_json",
+    },
+    "hik_photo": {
+        "photo_id", "run_id", "corner_no", "photo_path", "capture_x", "capture_y",
+        "capture_z", "capture_r", "result_x", "result_y", "result_z", "result_r",
+        "captured_at",
+    },
+    "pallet_task": {
+        "pallet_id", "run_id", "round_no", "pick_photo_path", "pick_capture_x",
+        "pick_capture_y", "pick_capture_z", "pick_capture_r", "pick_result_x",
+        "pick_result_y", "pick_result_z", "pick_result_r", "place_capture_x",
+        "place_capture_y", "place_capture_z", "place_capture_r", "place_photo_path",
+        "pick_done", "started_at", "finished_at", "place_plc_json", "actual_pose_json",
+        "deviation_json",
+    },
+    "verticality_check": {
+        "check_id", "run_id", "pallet_id", "center_deflect_0", "center_deflect_1",
+        "captured_at",
+    },
+    "transfer_log": {
+        "transfer_id", "run_id", "pallet_id", "group_code", "step_code", "payload_json",
+        "sent_at", "ack_received", "parse_status",
+    },
+}
+
+DATETIME_COLUMNS = {
+    "vehicle_run": {"start_time", "end_time"},
+    "radar_measure": {"scan_time", "measured_at"},
+    "hik_photo": {"captured_at"},
+    "pallet_task": {"started_at", "finished_at"},
+    "verticality_check": {"captured_at"},
+    "transfer_log": {"sent_at"},
+}
+
+CREATE_SQL = {
+    "vehicle_run": """
+        CREATE TABLE IF NOT EXISTS `vehicle_run` (
+          `run_id` INT NOT NULL AUTO_INCREMENT COMMENT '车次编号',
+          `vehicle_type` VARCHAR(50) NULL COMMENT '车型：平板/高低板',
+          `plate_no` VARCHAR(50) NULL COMMENT '车牌号',
+          `start_time` DATETIME NULL COMMENT '开始时间',
+          `end_time` DATETIME NULL COMMENT '结束时间',
+          `status` VARCHAR(20) NULL COMMENT '进行中/已完成/中止',
+          PRIMARY KEY (`run_id`)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='车次表：一辆车一条'
+    """,
+    "radar_measure": """
+        CREATE TABLE IF NOT EXISTS `radar_measure` (
+          `measure_id` INT NOT NULL AUTO_INCREMENT,
+          `run_id` INT NULL,
+          `high_low_board_flag` TINYINT NULL,
+          `has_dunnage` INT NULL,
+          `has_front_baffle` INT NULL,
+          `length` INT NULL,
+          `width` INT NULL,
+          `height` INT NULL,
+          `deflection_angle` INT NULL,
+          `front_board_length` INT NULL,
+          `front_board_width` INT NULL,
+          `front_board_height` INT NULL,
+          `rear_board_length` INT NULL,
+          `rear_board_width` INT NULL,
+          `rear_board_height` INT NULL,
+          `corners_json` VARCHAR(2000) NULL,
+          `comp_axe1` INT NULL,
+          `comp_axe2` INT NULL,
+          `comp_ay` INT NULL,
+          `point_cloud_path` VARCHAR(500) NULL,
+          `scan_time` DATETIME NULL,
+          `measured_at` DATETIME NULL,
+          `rough_corners_json` VARCHAR(2000) NULL,
+          `hik_guide_json` VARCHAR(2000) NULL,
+          `manual_compensation_json` VARCHAR(500) NULL,
+          PRIMARY KEY (`measure_id`), KEY `idx_radar_run` (`run_id`)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='底板测量表：一辆车一条'
+    """,
+    "hik_photo": """
+        CREATE TABLE IF NOT EXISTS `hik_photo` (
+          `photo_id` INT NOT NULL AUTO_INCREMENT,
+          `run_id` INT NULL,
+          `corner_no` TINYINT NULL,
+          `photo_path` VARCHAR(500) NULL,
+          `capture_x` DOUBLE NULL,
+          `capture_y` DOUBLE NULL,
+          `capture_z` DOUBLE NULL,
+          `capture_r` DOUBLE NULL,
+          `result_x` DOUBLE NULL,
+          `result_y` DOUBLE NULL,
+          `result_z` DOUBLE NULL,
+          `result_r` DOUBLE NULL,
+          `captured_at` DATETIME NULL,
+          PRIMARY KEY (`photo_id`), KEY `idx_hik_run` (`run_id`)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='海康角点表：一个角点一条'
+    """,
+    "pallet_task": """
+        CREATE TABLE IF NOT EXISTS `pallet_task` (
+          `pallet_id` INT NOT NULL AUTO_INCREMENT,
+          `run_id` INT NULL,
+          `round_no` INT NULL,
+          `pick_photo_path` VARCHAR(500) NULL,
+          `pick_capture_x` DOUBLE NULL,
+          `pick_capture_y` DOUBLE NULL,
+          `pick_capture_z` DOUBLE NULL,
+          `pick_capture_r` DOUBLE NULL,
+          `pick_result_x` DOUBLE NULL,
+          `pick_result_y` DOUBLE NULL,
+          `pick_result_z` DOUBLE NULL,
+          `pick_result_r` DOUBLE NULL,
+          `place_capture_x` DOUBLE NULL,
+          `place_capture_y` DOUBLE NULL,
+          `place_capture_z` DOUBLE NULL,
+          `place_capture_r` DOUBLE NULL,
+          `place_photo_path` VARCHAR(500) NULL,
+          `pick_done` TINYINT NULL,
+          `started_at` DATETIME NULL,
+          `finished_at` DATETIME NULL,
+          `place_plc_json` VARCHAR(1000) NULL,
+          `actual_pose_json` VARCHAR(1000) NULL,
+          `deviation_json` VARCHAR(1000) NULL,
+          PRIMARY KEY (`pallet_id`), KEY `idx_pallet_run` (`run_id`)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='托盘作业表：一个托盘一条'
+    """,
+    "verticality_check": """
+        CREATE TABLE IF NOT EXISTS `verticality_check` (
+          `check_id` INT NOT NULL AUTO_INCREMENT,
+          `run_id` INT NULL,
+          `pallet_id` INT NULL,
+          `center_deflect_0` INT NULL,
+          `center_deflect_1` INT NULL,
+          `captured_at` DATETIME NULL,
+          PRIMARY KEY (`check_id`)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='垂直度表：对应DB200视觉垂直度组'
+    """,
+    "transfer_log": """
+        CREATE TABLE IF NOT EXISTS `transfer_log` (
+          `transfer_id` INT NOT NULL AUTO_INCREMENT,
+          `run_id` INT NULL,
+          `pallet_id` INT NULL,
+          `group_code` VARCHAR(30) NULL,
+          `step_code` VARCHAR(30) NULL,
+          `payload_json` VARCHAR(4000) NULL,
+          `sent_at` DATETIME NULL,
+          `ack_received` TINYINT NULL,
+          `parse_status` VARCHAR(20) NULL,
+          PRIMARY KEY (`transfer_id`), KEY `idx_transfer_run` (`run_id`)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='下传记录表：每次下传一条'
+    """,
+}
+
+EXTENSION_COLUMNS = {
+    "radar_measure": {
+        "rough_corners_json": "VARCHAR(2000) NULL DEFAULT NULL COMMENT '雷达粗角点留底'",
+        "hik_guide_json": "VARCHAR(2000) NULL DEFAULT NULL COMMENT '海康引导坐标留底'",
+        "manual_compensation_json": "VARCHAR(500) NULL DEFAULT NULL COMMENT '人工补偿汇总留底'",
+    },
+    "pallet_task": {
+        "place_plc_json": "VARCHAR(1000) NULL DEFAULT NULL COMMENT '放货位PLC坐标'",
+        "actual_pose_json": "VARCHAR(1000) NULL DEFAULT NULL COMMENT '货物实际位置'",
+        "deviation_json": "VARCHAR(1000) NULL DEFAULT NULL COMMENT '实际位置与放货位偏差'",
+    },
+    "transfer_log": {
+        "step_code": "VARCHAR(30) NULL DEFAULT NULL COMMENT '对应流程图步骤'",
+    },
+}
+
+_ORDER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\s+(?:ASC|DESC))?$", re.I)
+
+
+def _parse_dt(value: Any) -> Any:
+    if isinstance(value, datetime) or value is None:
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        try:
+            return datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            for fmt in ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S"):
+                try:
+                    return datetime.strptime(text, fmt)
+                except ValueError:
+                    continue
+    return value
+
+
+class Database:
+    def __init__(self, database: str | None = None):
+        self.database = database or MYSQL_DATABASE
+        self._lock = threading.RLock()
+        self._states: dict[str, Any] = {}
+        self._conn = self._new_conn()
+        self._ensure_schema()
+
+    def _new_conn(self):
+        return pymysql.connect(
+            host=MYSQL_HOST,
+            port=MYSQL_PORT,
+            user=MYSQL_USER,
+            password=MYSQL_PASSWORD,
+            database=self.database,
+            charset="utf8mb4",
+            cursorclass=pymysql.cursors.DictCursor,
+            autocommit=True,
+            connect_timeout=5,
+            read_timeout=30,
+            write_timeout=30,
+        )
+
+    def _ensure_schema(self) -> None:
+        with self._lock:
+            for table, ddl in CREATE_SQL.items():
+                self._run_sql(ddl)
+            for table, columns in EXTENSION_COLUMNS.items():
+                cur = self._conn.cursor()
+                try:
+                    cur.execute(
+                        "SELECT COLUMN_NAME FROM information_schema.COLUMNS "
+                        "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s",
+                        (table,),
+                    )
+                    existing = {row["COLUMN_NAME"] for row in cur.fetchall()}
+                finally:
+                    cur.close()
+                for column, definition in columns.items():
+                    if column not in existing:
+                        self._run_sql(f"ALTER TABLE `{table}` ADD COLUMN `{column}` {definition}")
+
+    def _run_sql(self, sql: str, params: tuple | list | None = None, fetch: bool = False):
+        with self._lock:
+            for attempt in (0, 1):
+                try:
+                    self._conn.ping(reconnect=True)
+                    cur = self._conn.cursor()
+                    try:
+                        cur.execute(sql, params or ())
+                        return cur.fetchall() if fetch else cur.lastrowid
+                    finally:
+                        cur.close()
+                except (pymysql.err.OperationalError, pymysql.err.InterfaceError):
+                    if attempt:
+                        raise
+                    try:
+                        self._conn.close()
+                    except Exception:
+                        pass
+                    self._conn = self._new_conn()
+
+    def _check_table(self, table: str) -> None:
+        if table not in TABLES:
+            raise ValueError(f"未知数据表: {table}")
+
+    def _check_columns(self, table: str, values: dict[str, Any]) -> None:
+        unknown = set(values) - TABLES[table]
+        if unknown:
+            raise ValueError(f"{table} 不存在字段: {sorted(unknown)}")
+
+    def _convert(self, table: str, values: dict[str, Any]) -> dict[str, Any]:
+        dt_cols = DATETIME_COLUMNS.get(table, set())
+        return {k: (_parse_dt(v) if k in dt_cols else v) for k, v in values.items()}
+
+    def insert(self, table: str, values: dict[str, Any]) -> int:
+        self._check_table(table)
+        self._check_columns(table, values)
+        if not values:
+            raise ValueError("insert 不能为空")
+        cols = ",".join(f"`{c}`" for c in values)
+        marks = ",".join(["%s"] * len(values))
+        sql = f"INSERT INTO `{table}` ({cols}) VALUES ({marks})"
+        return int(self._run_sql(sql, tuple(self._convert(table, values).values())))
+
+    def update(self, table: str, key_col: str, key_value: int, values: dict[str, Any]) -> None:
+        self._check_table(table)
+        if key_col not in TABLES[table]:
+            raise ValueError(f"{table} 不存在字段: {key_col}")
+        if not values:
+            return
+        self._check_columns(table, values)
+        assignments = ",".join(f"`{k}`=%s" for k in values)
+        sql = f"UPDATE `{table}` SET {assignments} WHERE `{key_col}`=%s"
+        params = tuple(self._convert(table, values).values()) + (key_value,)
+        self._run_sql(sql, params)
+
+    def fetch(self, table: str, where: str = "", params: tuple = (),
+              order: str = "", limit: int = 0) -> list[dict]:
+        self._check_table(table)
+        sql = f"SELECT * FROM `{table}`"
+        if where:
+            sql += f" WHERE {where.replace('?', '%s')}"
+        if order:
+            order = order.strip()
+            if not _ORDER_RE.fullmatch(order):
+                raise ValueError(f"非法排序表达式: {order}")
+            sql += f" ORDER BY {order}"
+        if limit:
+            sql += f" LIMIT {int(limit)}"
+        return list(self._run_sql(sql, tuple(params), fetch=True))
+
+    def set_state(self, key: str, value: Any) -> None:
+        with self._lock:
+            self._states[key] = value
+
+    def get_state(self, key: str, default=None):
+        with self._lock:
+            return self._states.get(key, default)
+
+    def reset_all(self) -> None:
+        """只清空本系统生成的模拟车次（车牌以“模拟-”开头），不碰现场真实数据。"""
+        with self._lock:
+            runs = self.fetch("vehicle_run", where="plate_no LIKE %s", params=("模拟-%",))
+            ids = [int(r["run_id"]) for r in runs]
+            if ids:
+                marks = ",".join(["%s"] * len(ids))
+                for table in ("radar_measure", "hik_photo", "pallet_task",
+                              "verticality_check", "transfer_log"):
+                    self._run_sql(f"DELETE FROM `{table}` WHERE `run_id` IN ({marks})", tuple(ids))
+                self._run_sql(f"DELETE FROM `vehicle_run` WHERE `run_id` IN ({marks})", tuple(ids))
+            self._states.clear()
+
+    def close(self) -> None:
+        with self._lock:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
