@@ -22,8 +22,7 @@ from PySide6.QtWidgets import (
 from twin.theme import twin_clear_color
 from twin.twin_bridge import TwinBridge
 from config import (AUTO_SWITCH_TAB, DEFAULT_CORNER_COUNT,
-                    DEFAULT_PALLET_COUNT, DEFAULT_VEHICLE_COUNT, MODE_LABEL,
-                    OFFLINE_COMPARE)
+                    DEFAULT_PALLET_COUNT, DEFAULT_VEHICLE_COUNT, MODE_LABEL)
 from db200 import create_gateway
 from flow import STEPS, FlowEngine
 from radar_monitor import RadarMonitor
@@ -439,15 +438,6 @@ class MainWindow(QMainWindow):
         right_layout.setContentsMargins(0, 0, 0, 0)
         gb = QGroupBox("DB200 交换区（send / rev）")
         gb_layout = QVBoxLayout(gb)
-        if OFFLINE_COMPARE:
-            note_text = "离线对比：各步结果只写本地库和下传记录，不等待 PLC ACK。"
-        else:
-            note_text = ("DB200 演练：写 send 区并置“开始处理标志”→ 模拟对方回“处理完毕”→ 流程放行；"
-                         "解析结果只记录，不挡流程。")
-        note = QLabel(note_text)
-        note.setWordWrap(True)
-        note.setStyleSheet("color:#555;font-size:11px;")
-        gb_layout.addWidget(note)
         self.tb_db200 = self._make_table(["数据组", "开始处理", "处理完毕", "当前步骤", "数据摘要", "解析(仅记录)"])
         for col in range(6):
             self.tb_db200.horizontalHeader().setSectionResizeMode(col, QHeaderView.ResizeMode.Stretch)
