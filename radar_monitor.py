@@ -44,7 +44,6 @@ class RadarMonitor(QObject):
         self.db = db
         self._seen_pcd: set[str] = set()
         self._seen_images: set[str] = set()
-        self._seen_itl: set[str] = set()
         self._processing: set[str] = set()
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="radar-alg")
         self._sync_process = None
@@ -63,7 +62,14 @@ class RadarMonitor(QObject):
         # 启动时已存在的文件不算"新到达"，避免一打开界面就乱跳 tab。
         self._seen_pcd = self._existing(MONITOR_PCD_DIRS, {".pcd"})
         self._seen_images = self._existing(MONITOR_IMAGE_DIRS, IMAGE_SUFFIXES)
-        self._seen_itl = self._existing((RADAR_ITL_DIR,), {".itl"})
+        # 与原程序一致：ITL→PCD 后台转换常驻，不受算法自动运行开关影响。
+        try:
+            from radar.itl_conversion_service import ItlConversionWatcher
+            self._itl_watcher = ItlConversionWatcher.from_config(log=self._log)
+            self._itl_watcher.start()
+            self.monitorLog.emit("[雷达] ITL→PCD 自动转换已启动（同原程序）")
+        except Exception as exc:
+            self.monitorLog.emit(f"[雷达] ITL→PCD 自动转换启动失败：{exc}")
         if RADAR_SYNC_ENABLED:
             self._start_sync_script()
         self._start_camera_sync()
@@ -73,6 +79,8 @@ class RadarMonitor(QObject):
 
     def stop(self) -> None:
         self.timer.stop()
+        if self._itl_watcher is not None:
+            self._itl_watcher.stop()
         self._pool.shutdown(wait=False)
         processes = ([self._sync_process] if self._sync_process else []) + self._camera_sync_processes
         for proc in processes:
@@ -101,35 +109,10 @@ class RadarMonitor(QObject):
 
     def poll(self) -> None:
         try:
-            self._poll_itl()
             self._poll_pcd()
             self._poll_images()
         except Exception as exc:  # 监控不能把主界面带崩
             self.monitorLog.emit(f"[文件夹监控] 扫描异常：{type(exc).__name__}: {exc}")
-
-    def _poll_itl(self) -> None:
-        if not RADAR_AUTO_ALGORITHM:
-            return
-        try:
-            from radar.itl_conversion_service import ItlConversionWatcher
-            for file in sorted(RADAR_ITL_DIR.glob("*.itl")):
-                key = str(file.resolve())
-                if key in self._seen_itl:
-                    continue
-                self._seen_itl.add(key)
-                self.monitorLog.emit(f"[雷达] 发现 ITL：{file.name}，转 PCD…")
-                if self._itl_watcher is None:
-                    self._itl_watcher = ItlConversionWatcher.from_config(log=self._log)
-                self._pool.submit(self._safe_itl_convert, file)
-        except Exception as exc:
-            self.monitorLog.emit(f"[雷达] ITL 转换未启用：{exc}")
-
-    def _safe_itl_convert(self, file: Path) -> None:
-        try:
-            if self._itl_watcher is not None:
-                self._itl_watcher.scan_once()
-        except Exception as exc:
-            self.monitorLog.emit(f"[雷达] ITL→PCD 失败：{file.name}：{exc}")
 
     def _poll_pcd(self) -> None:
         for folder in MONITOR_PCD_DIRS:

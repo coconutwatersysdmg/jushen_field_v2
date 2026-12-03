@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QGroupBox, QHBoxLayout, QHeaderView, QLabel,
     QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit, QPushButton,
     QRadioButton, QSpinBox, QSplitter, QStackedWidget, QTabBar, QTableWidget,
-    QTableWidgetItem, QVBoxLayout, QWidget,
+    QTableWidgetItem, QToolButton, QVBoxLayout, QWidget,
 )
 
 from twin.theme import twin_clear_color
@@ -309,18 +309,23 @@ class MainWindow(QMainWindow):
         splitter.addWidget(right)
         splitter.setSizes([330, 700, 420])
 
-        # 底部日志：默认收起，点标题栏展开/收起
-        self.log_box = QGroupBox("运行日志（点击展开 / 收起）")
-        self.log_box.setCheckable(True)
-        self.log_box.setChecked(False)
-        log_box_layout = QVBoxLayout(self.log_box)
-        log_box_layout.setContentsMargins(4, 4, 4, 4)
+        # 底部日志：箭头按钮折叠，默认收起
+        self.log_toggle = QToolButton()
+        self.log_toggle.setCheckable(True)
+        self.log_toggle.setChecked(False)
+        self.log_toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.log_toggle.setText("运行日志")
+        self.log_toggle.setArrowType(Qt.ArrowType.RightArrow)
+        self.log_toggle.setStyleSheet(
+            "QToolButton { border:none; background:transparent; padding:2px 4px; "
+            "font-weight:600; color:#1f2329; }")
+        root.addWidget(self.log_toggle)
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
         self.log.setMaximumHeight(140)
         self.log.setStyleSheet("font-family:Consolas;font-size:11px;")
-        log_box_layout.addWidget(self.log)
-        root.addWidget(self.log_box)
+        self.log.setVisible(False)
+        root.addWidget(self.log)
 
         self.setStyleSheet("""
             QWidget { background:#f4f6f9; color:#1f2329; font-family:'Microsoft YaHei UI'; font-size:12px; }
@@ -366,6 +371,7 @@ class MainWindow(QMainWindow):
         self.monitor.radarPcdReady.connect(self._on_radar_ready)
         self.monitor.cameraImageReady.connect(self._on_camera_ready)
         self.monitor.monitorLog.connect(self._log)
+        self.log_toggle.toggled.connect(self._on_log_toggled)
         self._mode_changed()
         self._layout_center_stage()
 
@@ -416,6 +422,11 @@ class MainWindow(QMainWindow):
         if status == QQuickWidget.Status.Error:
             msg = "；".join(e.toString() for e in self.quick.errors()) or "未知 QML 错误"
             self._log(f"[数字孪生] 场景加载失败：{msg}")
+
+    def _on_log_toggled(self, expanded: bool) -> None:
+        self.log.setVisible(expanded)
+        self.log_toggle.setArrowType(
+            Qt.ArrowType.DownArrow if expanded else Qt.ArrowType.RightArrow)
 
     def _log(self, text: str) -> None:
         if hasattr(self, "log"):
