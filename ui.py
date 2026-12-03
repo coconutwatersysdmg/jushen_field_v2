@@ -391,7 +391,7 @@ class MainWindow(QMainWindow):
         board_l = QVBoxLayout(board_page)
         board_l.setContentsMargins(4, 4, 4, 4)
         board_l.addWidget(QLabel("车板几何与角点坐标"))
-        self.tb_board = self._make_table(["车板", "长(mm)", "宽(mm)", "高(mm)", "角点 XYZ(mm)"])
+        self.tb_board = self._make_table(["车板", "角点 XYZ(mm)【算法结果】", "长(mm)", "宽(mm)", "高(mm)"])
         board_l.addWidget(self.tb_board)
         self.center_overlay.addWidget(board_page)
 
@@ -401,8 +401,8 @@ class MainWindow(QMainWindow):
         corner_l.setContentsMargins(4, 4, 4, 4)
         corner_l.addWidget(QLabel("海康四角点拍照位 / 解算结果"))
         self.tb_hik = self._make_table([
-            "角点", "拍照位X", "拍照位Y", "拍照位Z", "拍照位R",
-            "结果X", "结果Y", "结果Z", "结果R", "拍照时间"])
+            "角点", "结果X【算法】", "结果Y【算法】", "结果Z【算法】", "结果R【算法】",
+            "拍照位X", "拍照位Y", "拍照位Z", "拍照位R", "拍照时间"])
         corner_l.addWidget(self.tb_hik)
         self.center_overlay.addWidget(corner_page)
 
@@ -412,11 +412,11 @@ class MainWindow(QMainWindow):
         pallet_l.setContentsMargins(4, 4, 4, 4)
         pallet_l.addWidget(QLabel("梅卡插孔 / 插取 / 放货 / 偏差"))
         self.tb_mech = self._make_table([
-            "托盘", "拍插孔PLC坐标", "算法插取坐标", "放货后拍照位",
-            "货物实际位置", "偏差(mm)", "完成", "开始时间"])
+            "托盘", "算法插取坐标【算法】", "货物实际位置【算法】", "偏差(mm)【算法】",
+            "拍插孔PLC坐标", "放货后拍照位", "完成", "开始时间"])
         pallet_l.addWidget(self.tb_mech, 2)
         pallet_l.addWidget(QLabel("垂直度检测"))
-        self.tb_vert = self._make_table(["托盘", "中心点偏转0(mm)", "中心点偏转1(mm)", "检测时间"])
+        self.tb_vert = self._make_table(["托盘", "中心点偏转0(mm)【算法】", "中心点偏转1(mm)【算法】", "检测时间"])
         pallet_l.addWidget(self.tb_vert, 1)
         self.center_overlay.addWidget(pallet_page)
 
@@ -856,16 +856,18 @@ class MainWindow(QMainWindow):
             r = radar[0]
             corners = json.loads(r.get("corners_json") or "[]")
             guide = json.loads(r.get("hik_guide_json") or "[]")
+            # 算法结果放最上面，原始/辅助信息靠后。
             pairs = [
+                ("雷达角点 XYZ(mm)【算法结果】", json.dumps(corners, ensure_ascii=False)),
+                ("海康引导坐标【算法结果】", json.dumps(guide, ensure_ascii=False)),
+                ("人工补偿 AxE1 / AxE2 / Ay【算法结果】",
+                 f"{r.get('comp_axe1')} / {r.get('comp_axe2')} / {r.get('comp_ay')}"),
                 ("测量编号 / 车次", f"{r['measure_id']} / {r['run_id']}"),
                 ("单板/高低板", "高低板" if r.get("high_low_board_flag") else "平板"),
                 ("有无前挡板", r.get("has_front_baffle")),
                 ("有无垫木", r.get("has_dunnage")),
                 ("底板长 / 宽 / 高(mm)", f"{r.get('length')} / {r.get('width')} / {r.get('height')}"),
                 ("偏转角度", r.get("deflection_angle")),
-                ("人工补偿 AxE1 / AxE2 / Ay", f"{r.get('comp_axe1')} / {r.get('comp_axe2')} / {r.get('comp_ay')}"),
-                ("角点坐标(8点 XYZ mm)", json.dumps(corners, ensure_ascii=False)),
-                ("海康引导坐标", json.dumps(guide, ensure_ascii=False)),
                 ("原始点云路径", r.get("point_cloud_path")),
                 ("扫描 / 完成时间", f"{r.get('scan_time')} / {r.get('measured_at')}"),
             ]
@@ -878,19 +880,21 @@ class MainWindow(QMainWindow):
         if radar:
             r = radar[0]
             corners = json.loads(r.get("corners_json") or "[]")
-            boards.append(["主车板", r.get("length"), r.get("width"), r.get("height"),
-                           json.dumps(corners, ensure_ascii=False)])
+            boards.append(["主车板", json.dumps(corners, ensure_ascii=False),
+                           r.get("length"), r.get("width"), r.get("height")])
             if r.get("high_low_board_flag"):
-                boards.append(["高板", r.get("front_board_length"), r.get("front_board_width"),
-                               r.get("front_board_height"), ""])
-                boards.append(["低板", r.get("rear_board_length"), r.get("rear_board_width"),
-                               r.get("rear_board_height"), ""])
+                boards.append(["高板", "", r.get("front_board_length"), r.get("front_board_width"),
+                               r.get("front_board_height")])
+                boards.append(["低板", "", r.get("rear_board_length"), r.get("rear_board_width"),
+                               r.get("rear_board_height")])
         self._fill_table(self.tb_board, boards)
 
         # 海康
         self._fill_table(self.tb_hik, [[
-            h["corner_no"], h["capture_x"], h["capture_y"], h["capture_z"], h["capture_r"],
-            h["result_x"], h["result_y"], h["result_z"], h["result_r"], h["captured_at"],
+            h["corner_no"],
+            h["result_x"], h["result_y"], h["result_z"], h["result_r"],
+            h["capture_x"], h["capture_y"], h["capture_z"], h["capture_r"],
+            h["captured_at"],
         ] for h in self.db.fetch("hik_photo", order="photo_id")])
 
         # 梅卡
@@ -900,11 +904,11 @@ class MainWindow(QMainWindow):
             dev = json.loads(p.get("deviation_json") or "{}")
             mech_rows.append([
                 f"Run{p['run_id']}-第{p['round_no']}托",
-                [p.get("pick_capture_x"), p.get("pick_capture_y"), p.get("pick_capture_z"), p.get("pick_capture_r")],
                 [p.get("pick_result_x"), p.get("pick_result_y"), p.get("pick_result_z"), p.get("pick_result_r")],
-                [p.get("place_capture_x"), p.get("place_capture_y"), p.get("place_capture_z"), p.get("place_capture_r")],
                 actual,
                 f"X={dev.get('X','-')} Y={dev.get('Y','-')} Z={dev.get('Z','-')}",
+                [p.get("pick_capture_x"), p.get("pick_capture_y"), p.get("pick_capture_z"), p.get("pick_capture_r")],
+                [p.get("place_capture_x"), p.get("place_capture_y"), p.get("place_capture_z"), p.get("place_capture_r")],
                 "是" if p.get("pick_done") else "否",
                 p.get("started_at"),
             ])
