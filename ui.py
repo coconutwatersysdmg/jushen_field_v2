@@ -6,10 +6,11 @@
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QColor, QPixmap
+from PySide6.QtCore import QPointF, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QColor, QPainter, QPixmap
 from PySide6.QtQuickWidgets import QQuickWidget
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QGroupBox, QHBoxLayout, QHeaderView, QLabel,
@@ -27,7 +28,7 @@ from flow import STEPS, FlowEngine
 from radar_monitor import RadarMonitor
 from storage import Database
 from twin_state import build_state
-from utils.pcd_preview import render_birdseye
+from utils.pcd_preview import render_cloudcompare_view
 
 QML_FILE = Path(__file__).resolve().parent / "twin" / "qml" / "TwinScene.qml"
 CENTER_TABS = ("数字孪生", "实时雷达", "本流程相机", "板面数据", "角点作业", "托盘循环", "下传记录")
@@ -39,6 +40,139 @@ class CenterStage(QWidget):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self.resized.emit()
+
+
+class PointCloudView(QLabel):
+    """点云预览：左键拖拽旋转、右键/中键拖拽平移、滚轮缩放、双击复位。"""
+
+    rotateRequested = Signal(float, float, bool)  # delta_az, delta_el, final
+    resetRequested = Signal()
+
+    def __init__(self, text: str = ""):
+        super().__init__(text)
+        self._source = QPixmap()
+        self._base = QPixmap()
+        self._base_key = None
+        self._zoom = 1.0
+        self._offset = QPointF(0, 0)
+        self._drag = None
+        self._last_rotate_emit = 0.0
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.OpenHandCursor)
+
+    # QLabel 接口保持兼容，内部自己绘制变换后的图像
+    def setText(self, text: str) -> None:
+        self._source = QPixmap()
+        self._base = QPixmap()
+        super().setText(text)
+        self.update()
+
+    def setPixmap(self, pixmap: QPixmap) -> None:
+        if pixmap is None or pixmap.isNull():
+            self.setText("尚无点云数据")
+            return
+        self._source = pixmap
+        self._base = QPixmap()
+        self._base_key = None
+        super().setPixmap(QPixmap())
+        self.update()
+
+    def reset_transform(self) -> None:
+        self._zoom = 1.0
+        self._offset = QPointF(0, 0)
+        self.update()
+
+    def _base_pixmap(self) -> QPixmap:
+        if self._source.isNull():
+            return QPixmap()
+        key = (self.width(), self.height())
+        if self._base_key != key or self._base.isNull():
+            self._base = self._source.scaled(
+                self.width(), self.height(),
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            self._base_key = key
+        return self._base
+
+    def paintEvent(self, event) -> None:
+        if self._source.isNull():
+            super().paintEvent(event)
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        painter.fillRect(self.rect(), QColor("#1c2026"))
+        base = self._base_pixmap()
+        if base.isNull():
+            return
+        w = max(1, int(base.width() * self._zoom))
+        h = max(1, int(base.height() * self._zoom))
+        draw = base.scaled(w, h, Qt.AspectRatioMode.IgnoreAspectRatio,
+                           Qt.TransformationMode.SmoothTransformation)
+        cx = self.width() / 2.0 + self._offset.x()
+        cy = self.height() / 2.0 + self._offset.y()
+        painter.drawPixmap(int(cx - draw.width() / 2), int(cy - draw.height() / 2), draw)
+
+    def mousePressEvent(self, event) -> None:
+        if self._source.isNull():
+            return
+        self._drag = {"pos": event.position(), "button": event.button()}
+        self.setCursor(Qt.CursorShape.ClosedHandCursor)
+        event.accept()
+
+    def mouseMoveEvent(self, event) -> None:
+        if not self._drag:
+            return
+        pos = event.position()
+        last = self._drag["pos"]
+        dx, dy = pos.x() - last.x(), pos.y() - last.y()
+        if self._drag["button"] == Qt.MouseButton.LeftButton:
+            now = time.monotonic()
+            if now - self._last_rotate_emit >= 0.10:
+                self._last_rotate_emit = now
+                self.rotateRequested.emit(dx * 0.35, -dy * 0.35, False)
+                self._drag["pos"] = pos
+        else:
+            self._offset = QPointF(self._offset.x() + dx, self._offset.y() + dy)
+            self._drag["pos"] = pos
+            self.update()
+        event.accept()
+
+    def mouseReleaseEvent(self, event) -> None:
+        if self._drag and self._drag["button"] == Qt.MouseButton.LeftButton:
+            pos = event.position()
+            last = self._drag["pos"]
+            dx, dy = pos.x() - last.x(), pos.y() - last.y()
+            self.rotateRequested.emit(dx * 0.35, -dy * 0.35, True)
+        self._drag = None
+        self.setCursor(Qt.CursorShape.OpenHandCursor)
+        event.accept()
+
+    def wheelEvent(self, event) -> None:
+        if self._source.isNull():
+            return
+        delta = event.angleDelta().y()
+        if delta == 0:
+            return
+        factor = 1.15 if delta > 0 else 1.0 / 1.15
+        zoom = min(8.0, max(0.25, self._zoom * factor))
+        if zoom == self._zoom:
+            return
+        pos = event.position()
+        cx, cy = self.width() / 2.0, self.height() / 2.0
+        rel_x = pos.x() - cx - self._offset.x()
+        rel_y = pos.y() - cy - self._offset.y()
+        ratio = zoom / self._zoom
+        self._offset = QPointF(pos.x() - cx - rel_x * ratio,
+                               pos.y() - cy - rel_y * ratio)
+        self._zoom = zoom
+        self.update()
+        event.accept()
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        self.reset_transform()
+        self.resetRequested.emit()
+        event.accept()
 
 
 STATUS_COLOR = {
@@ -75,6 +209,8 @@ class MainWindow(QMainWindow):
         self.monitor = RadarMonitor(self.db, self)
         self.latest_pcd = ""
         self.latest_camera = ""
+        self.view_az = 35.0
+        self.view_el = 25.0
         self._build_ui()
         self._connect()
         self.monitor.start()
@@ -190,12 +326,22 @@ class MainWindow(QMainWindow):
         radar_l = QVBoxLayout(radar_page)
         radar_l.setContentsMargins(4, 4, 4, 4)
         head = QHBoxLayout()
-        head.addWidget(QLabel("最新点云俯视图（PCD 到达自动刷新）"))
+        head.addWidget(QLabel("最新点云 3D 视图（左键旋转 / 右键平移 / 滚轮缩放 / 双击复位）"))
         head.addStretch(1)
+        for text, tip, az, el in (("↺", "向左旋转", -15, 0), ("↻", "向右旋转", 15, 0),
+                                  ("↑", "抬高视角", 0, 10), ("↓", "降低视角", 0, -10)):
+            button = QPushButton(text)
+            button.setToolTip(tip)
+            button.setFixedWidth(30)
+            button.clicked.connect(lambda _=False, a=az, e=el: self._rotate_view(a, e))
+            head.addWidget(button)
+        self.btn_reset_view = QPushButton("复位")
+        self.btn_reset_view.setToolTip("恢复默认视角与缩放")
+        head.addWidget(self.btn_reset_view)
         self.btn_refresh_pcd = QPushButton("刷新")
         head.addWidget(self.btn_refresh_pcd)
         radar_l.addLayout(head)
-        self.radar_preview = QLabel("尚无点云数据")
+        self.radar_preview = PointCloudView("尚无点云数据")
         self.radar_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.radar_preview.setMinimumHeight(230)
         self.radar_preview.setStyleSheet("background:#1c2026;color:#9fb0c0;border:1px solid #d6dce5;")
@@ -297,15 +443,7 @@ class MainWindow(QMainWindow):
         gb_layout.addLayout(mode_row)
         self.btn_ack = QPushButton("模拟接收数据（手动 ACK）")
         gb_layout.addWidget(self.btn_ack)
-        self.lb_ack = QLabel("当前待确认：无")
-        self.lb_ack.setWordWrap(True)
-        gb_layout.addWidget(self.lb_ack)
         right_layout.addWidget(gb, 1)
-        hint = QLabel("现场部署：config.py 设 RUNTIME_MODE=field，并在 db200.py 的 FieldDB200 填 OPC UA/Web API 地址；"
-                      "算法替换 simulator.py 对应函数，界面与流程不变。")
-        hint.setWordWrap(True)
-        hint.setStyleSheet("color:#777;font-size:11px;")
-        right_layout.addWidget(hint)
         splitter.addWidget(right)
         splitter.setSizes([330, 700, 420])
 
@@ -367,6 +505,9 @@ class MainWindow(QMainWindow):
         self.rb_auto.toggled.connect(self._mode_changed)
         self.cb_autotab.toggled.connect(self.monitor.set_auto_switch)
         self.btn_refresh_pcd.clicked.connect(lambda: self._refresh_radar_preview(force=True))
+        self.btn_reset_view.clicked.connect(self._reset_radar_view)
+        self.radar_preview.rotateRequested.connect(self._on_preview_rotate)
+        self.radar_preview.resetRequested.connect(self._reset_radar_view)
         self.center_tab_bar.currentChanged.connect(self._on_center_tab)
         self.monitor.radarPcdReady.connect(self._on_radar_ready)
         self.monitor.cameraImageReady.connect(self._on_camera_ready)
@@ -452,8 +593,6 @@ class MainWindow(QMainWindow):
         auto = self.rb_auto.isChecked()
         self.btn_ack.setEnabled(not auto)
         self.db200.set_mode(auto_ack=auto)
-        if auto:
-            self.lb_ack.setText("当前待确认：自动 ACK 已开启")
         self.refresh()
 
     def _start(self) -> None:
@@ -517,7 +656,24 @@ class MainWindow(QMainWindow):
         except Exception:
             return QPixmap(path)
 
-    def _refresh_radar_preview(self, force: bool = False) -> None:
+    def _rotate_view(self, delta_az: float, delta_el: float, quick: bool = False) -> None:
+        self.view_az = (self.view_az + delta_az) % 360
+        self.view_el = min(80.0, max(-10.0, self.view_el + delta_el))
+        self._refresh_radar_preview(force=True, quick=quick)
+
+    def _on_preview_rotate(self, delta_az: float, delta_el: float, final: bool) -> None:
+        if delta_az or delta_el:
+            self._rotate_view(delta_az, delta_el, quick=not final)
+        elif final:
+            self._refresh_radar_preview(force=True)
+
+    def _reset_radar_view(self) -> None:
+        self.view_az = 35.0
+        self.view_el = 25.0
+        self.radar_preview.reset_transform()
+        self._refresh_radar_preview(force=True)
+
+    def _refresh_radar_preview(self, force: bool = False, quick: bool = False) -> None:
         path = self.latest_pcd
         if not path:
             radars = self.db.fetch("radar_measure", order="measure_id DESC", limit=1)
@@ -525,7 +681,13 @@ class MainWindow(QMainWindow):
         if not path or not Path(path).is_file():
             self.radar_preview.setText("尚无点云数据")
             return
-        bgr, meta = render_birdseye(path, size=max(360, self.radar_preview.width() or 500))
+        bgr, meta = render_cloudcompare_view(
+            path,
+            size=360 if quick else max(360, self.radar_preview.width() or 500),
+            max_points=20_000 if quick else 80_000,
+            azimuth_deg=self.view_az,
+            elevation_deg=self.view_el,
+        )
         if bgr is None:
             self.radar_preview.setText(f"点云预览失败：{meta.get('error', '未知错误')}")
             return
@@ -675,9 +837,4 @@ class MainWindow(QMainWindow):
             r["label"], r["start_flag"], r["done_flag"], r["step"], r["payload"], r["parse_status"]
         ] for r in rows])
         pending = [r for r in rows if r["pending"]]
-        if pending:
-            self.lb_ack.setText("当前待确认：" + "、".join(r["label"] for r in pending))
-            self.btn_ack.setEnabled(not self.rb_auto.isChecked())
-        else:
-            self.lb_ack.setText("当前待确认：无")
-            self.btn_ack.setEnabled(False)
+        self.btn_ack.setEnabled(bool(pending) and not self.rb_auto.isChecked())

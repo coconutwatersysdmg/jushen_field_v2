@@ -23,7 +23,8 @@ from PySide6.QtCore import QObject, QTimer, Signal
 from config import (AUTO_SWITCH_TAB, CAMERA_HIK_SHARE, CAMERA_MECH_SHARE,
                     CAMERA_SHARE_PASSWORD, CAMERA_SHARE_USER, CAMERA_SYNC_INTERVAL_S,
                     RADAR_AUTO_ALGORITHM, RADAR_ITL_DIR, RADAR_PCD_DIR,
-                    RADAR_SYNC_ENABLED, MONITOR_IMAGE_DIRS, MONITOR_PCD_DIRS)
+                    RADAR_SYNC_ENABLED, MONITOR_IMAGE_DIRS, MONITOR_PCD_DIRS,
+                    SIM_DATA_ROOT)
 from storage import Database, dumps, now_text
 
 RADAR_CONFIG = Path(__file__).resolve().parent / "radar_config" / "radar_pipeline.json"
@@ -66,6 +67,10 @@ class RadarMonitor(QObject):
         try:
             from radar.itl_conversion_service import ItlConversionWatcher
             self._itl_watcher = ItlConversionWatcher.from_config(log=self._log)
+            # 目录统一放到项目外的模拟数据目录，别往仓库里堆文件。
+            self._itl_watcher.source_dir = RADAR_ITL_DIR
+            self._itl_watcher.output_dir = RADAR_PCD_DIR
+            self._itl_watcher.state_path = SIM_DATA_ROOT / "itl_conversion_state.json"
             self._itl_watcher.start()
             self.monitorLog.emit("[雷达] ITL→PCD 自动转换已启动（同原程序）")
         except Exception as exc:

@@ -42,9 +42,21 @@
 - 保持「自动 ACK」即全自动；切「手动 ACK」后流程会卡在下传处，点「模拟接收数据（手动 ACK）」逐步放行。
 - 「暂停 / 停止 / 清空数据」控制流程；清空只删车牌以 `模拟-` 开头的车次。
 - 收到假 PCD / 假相机图像会自动跳到「实时雷达」/「本流程相机」页；顶栏勾选框可关闭自动跳页。
+- 「实时雷达」点云视图可像 CloudCompare 一样操作：**左键拖拽旋转、右键/中键拖拽平移、滚轮缩放、双击复位**；也保留箭头按钮和「复位」按钮。
 - 底部「运行日志」默认收起，点箭头展开。
 
-模拟数据由 `simulator.py` 生成：假 PCD 写到 `workdir/field_system_v2/point_clouds/`，假照片写到 `workdir/field_system_v2/photos/hik/` 和 `.../mech/`，业务结果写进 MySQL 六张表。
+模拟数据由 `simulator.py` 生成，产物统一放在**项目外**的平级目录 `jushen_field_sim_data/`，不往仓库里堆：
+
+```text
+jushen_field_sim_data/
+├── hik/          海康角点模拟照片
+├── mech/         梅卡插孔/放货后模拟照片
+├── pcd/          本次演练复制出的车板点云（真实点云素材的硬链接）
+├── pcd_source/   用户提供的真实车板点云 + 算法实测结果模板
+└── itl/          ITL→PCD 的输入目录
+```
+
+雷达演练素材是从用户已有车板点云里选的 `20261014_173750_board.pcd`（6417×2383×978mm，4 个算法实测角点），不再是随机生成的矩形点云。业务结果仍写进 MySQL 六张表。
 
 ## 雷达文件夹监控（已完整迁移）
 
@@ -53,7 +65,7 @@
 - `scripts/radar_sync.ps1`：现场模式下从工控机 SMB 共享目录拉 `.itl` 文件到 `workdir/存itl`；
 - `radar/itl_conversion_service.py`：ITL→PCD 后台常驻转换（同原程序，不受算法开关影响）；
 - `radar/point_cloud_processing_service.py`：PCD → PointNet++ 几何/角点（现场模式自动运行，本机可用 `JUSHEN_RADAR_AUTO_ALG=1` 打开）；
-- `utils/pcd_preview.py`：PCD 俯视图预览；
+- `utils/pcd_preview.py`：PCD 预览，「实时雷达」页显示类似 CloudCompare 的**彩色 3D 点云视图**（按高度着色、带地面网格和 XYZ 轴，支持左键旋转/右键平移/滚轮缩放/双击复位）；ITL 转成 PCD 的代码在 `radar/itl_conversion_service.py` + `utils/itl_to_pcd.py`，配置在 `radar_config/itl_conversion.ini`，均包含在本项目内；
 - 新 PCD / 新图像到达时发信号给界面，自动跳 tab。
 
 相机照片的 SMB 拉取地址用 `JUSHEN_HIK_SHARE` / `JUSHEN_MECH_SHARE` 配置，留空则只扫本地目录。

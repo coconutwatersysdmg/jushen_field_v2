@@ -14,6 +14,19 @@ PROJECT_ROOT = Path(__file__).resolve().parent
 DATA_DIR = PROJECT_ROOT / "workdir" / "field_system_v2"
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 
+# 模拟产物统一放到项目外的同级目录，避免仓库被点云/照片越堆越大。
+SIM_DATA_ROOT = PROJECT_ROOT.parent / "jushen_field_sim_data"
+SIM_HIK_DIR = SIM_DATA_ROOT / "hik"
+SIM_MECH_DIR = SIM_DATA_ROOT / "mech"
+SIM_PCD_DIR = SIM_DATA_ROOT / "pcd"
+SIM_ITL_DIR = SIM_DATA_ROOT / "itl"
+SIM_PCD_SOURCE_DIR = SIM_DATA_ROOT / "pcd_source"
+# 从用户已有真实点云里选的一块车板，作为本机演练素材（不是随机默认点）。
+REAL_PCD_SOURCE = SIM_PCD_SOURCE_DIR / "20261014_173750_board.pcd"
+for _folder in (SIM_DATA_ROOT, SIM_HIK_DIR, SIM_MECH_DIR, SIM_PCD_DIR,
+                SIM_ITL_DIR, SIM_PCD_SOURCE_DIR):
+    _folder.mkdir(parents=True, exist_ok=True)
+
 # MySQL（现场库：jushen_field_test，六张业务表）
 MYSQL_HOST = os.getenv("JUSHEN_MYSQL_HOST", "127.0.0.1")
 MYSQL_PORT = int(os.getenv("JUSHEN_MYSQL_PORT", "3306"))
@@ -56,14 +69,13 @@ VEHICLE_PAUSE_MS = 900
 ACK_WAIT_SLICE_S = 0.08
 
 # ---- 文件夹监控（现场：工控机共享目录 → 本机；本机演练：本地目录模拟）----
-RADAR_ITL_DIR = PROJECT_ROOT / "workdir" / "存itl"
-RADAR_PCD_DIR = PROJECT_ROOT / "workdir" / "pcd"
-CAMERA_HIK_DIR = PROJECT_ROOT / "workdir" / "photos" / "hik"
-CAMERA_MECH_DIR = PROJECT_ROOT / "workdir" / "photos" / "mech"
-# 本机演练时，simulator.py 也把文件写进这两个目录，监控统一覆盖。
-MONITOR_PCD_DIRS = (RADAR_PCD_DIR, DATA_DIR / "point_clouds")
-MONITOR_IMAGE_DIRS = (CAMERA_HIK_DIR, CAMERA_MECH_DIR,
-                      DATA_DIR / "photos" / "hik", DATA_DIR / "photos" / "mech")
+RADAR_ITL_DIR = SIM_ITL_DIR
+RADAR_PCD_DIR = SIM_PCD_DIR
+CAMERA_HIK_DIR = SIM_HIK_DIR
+CAMERA_MECH_DIR = SIM_MECH_DIR
+# 演练产物与 ITL 转换产物都在项目外的同一个目录里，监控只看这里。
+MONITOR_PCD_DIRS = (SIM_PCD_DIR,)
+MONITOR_IMAGE_DIRS = (SIM_HIK_DIR, SIM_MECH_DIR)
 
 # 现场才拉 SMB 共享；本机演练只扫本地目录。
 RADAR_SYNC_ENABLED = RUNTIME_MODE == "field" and os.getenv(
