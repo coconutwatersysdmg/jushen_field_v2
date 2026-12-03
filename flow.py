@@ -20,10 +20,18 @@ from typing import Any
 from PySide6.QtCore import QObject, Signal
 
 import simulator
-from config import (ACK_WAIT_SLICE_S, OFFLINE_COMPARE, PALLET_PAUSE_MS,
-                    STEP_PAUSE_MS, VEHICLE_PAUSE_MS)
+from config import (ACK_WAIT_SLICE_S, FLOW_USE_REAL_ALGORITHM, OFFLINE_COMPARE,
+                    PALLET_PAUSE_MS, STEP_PAUSE_MS, VEHICLE_PAUSE_MS)
 from db200 import SimulatedDB200
 from storage import Database, now_text
+
+# 现场/模拟开关（config.FLOW_USE_REAL_ALGORITHM）：
+#   关（默认）→ simulator.fake_* 本机演练；开 → flow_algorithms 真调已迁移算法。
+# 只切换雷达/海康角点/梅卡插孔三块识别；放货等 PLC 动作不在开关范围内。
+if FLOW_USE_REAL_ALGORITHM:
+    import flow_algorithms as _algo
+else:
+    _algo = simulator
 
 
 STEPS: list[tuple[str, str]] = [
@@ -192,7 +200,7 @@ class FlowEngine(QObject):
                 if not self._gate():
                     break
                 self._step("S2", "进行中", "采集原始点云")
-                radar = simulator.fake_radar(vehicle_type, corner_count)
+                radar = _algo.fake_radar(vehicle_type, corner_count)
                 radar_row = {k: v for k, v in radar.items() if not k.startswith("_")}
                 measure_id = self.db.insert("radar_measure", {"run_id": run_id, **radar_row})
                 self.resultReady.emit("S2")
@@ -233,7 +241,7 @@ class FlowEngine(QObject):
                     self.current_corner = ci
                     self.progress.emit(vi, 0, ci, corner_count)
                     self._step("S4", "进行中", f"PLC 到位，拍照角点 {ci}/{corner_count}")
-                    hik = simulator.fake_hik_corner(run_id, ci, guide[ci - 1])
+                    hik = _algo.fake_hik_corner(run_id, ci, guide[ci - 1])
                     photo_id = self.db.insert("hik_photo", hik)
                     self.resultReady.emit("S4")
                     self._pause_ms(STEP_PAUSE_MS)
@@ -264,7 +272,7 @@ class FlowEngine(QObject):
 
                     # ⑥ 拍插孔
                     self._step("S6", "进行中", f"第 {pi}/{pallet_count} 托盘")
-                    pick = simulator.fake_mech_pick(run_id, pi)
+                    pick = _algo.fake_mech_pick(run_id, pi)
                     pallet_id = self.db.insert("pallet_task", {"run_id": run_id, **pick})
                     self.resultReady.emit("S6")
                     self._pause_ms(STEP_PAUSE_MS)

@@ -42,6 +42,16 @@ if RUNTIME_MODE not in ("simulation", "field"):
 MODE_LABEL = ("本机演练模式 · DB200/算法本地模拟" if RUNTIME_MODE == "simulation"
               else "现场模式 · 等待接入真实 DB200")
 
+# TODO: 现场/模拟开关
+# 关（默认，False）：十步流程的雷达/海康角点/梅卡插孔识别用 simulator.fake_* 本机模拟数据。
+# 开（True）：十步流程改走 flow_algorithms 里的真实算法（已迁移的 PointNet++/YOLO Pose/传统 OpenCV）。
+# 现场打开前需确认：ITL→PCD→点云识别已落库、海康/梅卡照片与标定/深度图已接入；
+# 未接通的环节会明确报错停下（见 flow_algorithms 各函数 TODO），不会下发假坐标。
+# 可用环境变量 JUSHEN_FLOW_USE_REAL_ALGORITHM=1 覆盖。
+FLOW_USE_REAL_ALGORITHM = os.getenv(
+    "JUSHEN_FLOW_USE_REAL_ALGORITHM", "0"
+).strip().lower() in ("1", "true", "yes")
+
 # DB200 四组数据（与 PLC数据需求清单 / DB200 文档一致）
 GROUPS = ("RADAR", "VISION_CORNER", "VISION_FORK", "VERTICALITY")
 

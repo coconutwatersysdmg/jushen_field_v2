@@ -397,9 +397,16 @@ class MainWindow(QMainWindow):
             self.radar_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
             self.radar_preview.setMinimumHeight(230)
             self.radar_preview.setStyleSheet("background:#1c2026;color:#9fb0c0;border:1px solid #d6dce5;")
-        radar_l.addWidget(self.radar_preview, 1)
+        # 垂直分割：点云占大头，下方数据表只露几行，其余靠滚动条下拉查看。
+        radar_split = QSplitter(Qt.Orientation.Vertical)
+        radar_split.addWidget(self.radar_preview)
         self.tb_radar = self._make_table(["字段", "值"])
-        radar_l.addWidget(self.tb_radar, 1)
+        radar_split.addWidget(self.tb_radar)
+        radar_split.setStretchFactor(0, 7)
+        radar_split.setStretchFactor(1, 3)
+        radar_split.setSizes([720, 300])
+        radar_split.setChildrenCollapsible(False)
+        radar_l.addWidget(radar_split, 1)
         self.center_overlay.addWidget(radar_page)
 
         # 2 本流程相机：缩略图墙 + 大图
