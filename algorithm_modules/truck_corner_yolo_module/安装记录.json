@@ -1,0 +1,79 @@
+{
+  "module": "C:\\Users\\18252\\Desktop\\jushen_field_test\\algorithm_modules\\truck_corner_yolo_module",
+  "model_source": "C:\\Users\\18252\\Desktop\\底板角点\\角点二维转三维\\model\\best.pt",
+  "weights_sha256": "da1fe79a51b10f134c39d5402b57dbc09207db1672965368f4648d309eab1b58",
+  "copied_files": [
+    {
+      "path": "config.json",
+      "sha256": "738145ed1fc70980857ef1f176e30389f23058b56bd39560105d66b976f4172b",
+      "bytes": 349
+    },
+    {
+      "path": "detector.py",
+      "sha256": "c8d11e736d42f7e9aa82c3010c4f0c28b56ae3bd915b99a987b55b0c846ffc1d",
+      "bytes": 6348
+    },
+    {
+      "path": "README.txt",
+      "sha256": "222d197c73b9f6956dd831bed9c834d90d3d8461cf213290d29486c76b925d80",
+      "bytes": 3211
+    },
+    {
+      "path": "service.py",
+      "sha256": "5f3a9b129de050170a34d7730bc76c9fc26bfe97c0c79a51d484f62903277edb",
+      "bytes": 2980
+    },
+    {
+      "path": "workflow.py",
+      "sha256": "386785b7c0b654478277525cfbb3e305af496fa1cae0c7ca836456c8179960d5",
+      "bytes": 7704
+    },
+    {
+      "path": "__init__.py",
+      "sha256": "59afe72f2b555b967b8c9d2d9583b0ff20b557fad02ee3026a8c5751497c2885",
+      "bytes": 322
+    },
+    {
+      "path": "__main__.py",
+      "sha256": "0e76726a53fad636d23fc23f0ff1b9766a1657214892276254fd0a5ecee5544f",
+      "bytes": 1044
+    },
+    {
+      "path": "model\\best.pt",
+      "sha256": "da1fe79a51b10f134c39d5402b57dbc09207db1672965368f4648d309eab1b58",
+      "bytes": 6473757
+    },
+    {
+      "path": "tests\\test_interfaces.py",
+      "sha256": "46908b297a0c0f5977d3cd67ef6d8e694d45a3b59cd6baa199123a849dfdbca6",
+      "bytes": 4125
+    }
+  ],
+  "service_hooks": [
+    {
+      "path": "services\\algorithm_facade.py",
+      "before_sha256": "cdde844cfe9c4b1f53e57a5b0c5b94514d670109f4e7b4bcec6a42a8cf11222f",
+      "after_sha256": "13a0dc49b29a69a0dd9c46786594e9ac3194ce85a93706fd420daa90a05953f8"
+    },
+    {
+      "path": "services\\field_algo_facade.py",
+      "before_sha256": "0336839815d906f37a833db7ccb0cc03b89d5e7257d7148f612dddabe0860b44",
+      "after_sha256": "1e94f78cb78d0b8117ad0e43790408ee9ed94d6acdede53192a4f47df025efa0"
+    },
+    {
+      "path": "services\\loading_cycle_service.py",
+      "before_sha256": "58aa837289beea881cc4445ece9f2e7c3da344721fbe0db0c9c6507f834f38e8",
+      "after_sha256": "a6c7be7099dd143256e9b4fca7031f9ba67f034588849453b76214d91da56177"
+    }
+  ],
+  "model_task": "pose",
+  "keypoint_shape": [
+    1,
+    3
+  ],
+  "model_loaded_only_for_cpu_metadata_check": true,
+  "live_hardware_not_operated": true,
+  "image_inference_not_run": true,
+  "existing_model_files_not_overwritten": true,
+  "optional_fork_hole_import_deferred": true
+}

@@ -1,14 +1,15 @@
 # -*- coding: utf-8 -*-
-"""工控机文件夹监控 → 本机计算 → 界面自动跳 tab。
+"""雷达链路：工控机 ITL → 本机转 PCD → PointNet++ 识别 → 界面自动跳 tab。
 
-迁移自老现场程序 jushen_field_test：
-  - scripts/radar_sync.ps1             SMB 拉取工控机共享目录（现场模式启动）
-  - services/itl_conversion_service.py 本地 ITL → PCD 轮询
-  - services/point_cloud_processing_service.py  PCD → 车板几何/角点（PointNet++）
-  - utils/pcd_preview.py                PCD 俯视图
+真实链路（现场模式）：
+  1. 实时监控工控机共享文件夹（scripts/radar_sync.ps1，SMB 拉取新 ITL）
+  2. services/itl_conversion_service.py 轮询新 ITL，本机转换成 PCD
+  3. radar.point_cloud_processing_service.py 对 PCD 跑 PointNet++ 分割/角点
+  4. 结果落 radar_measure，并发信号让界面显示三维视图
 
-本机演练：不连 SMB，只扫本地目录；simulator.py 会把假 PCD / 假照片写进来，
-监控发现后同样发信号，界面自动跳到对应 tab，跟现场行为一致。
+本机演练（simulation）：不连 SMB，不走 ITL，启动时直接用真实示例车板点云
+（config.REAL_PCD_SOURCE）跑一次同样的算法，用户不需要也不能手动选 PCD。
+流程里 simulator 生成的 PCD 只是素材，不会重复触发算法。
 """
 from __future__ import annotations
 
@@ -24,7 +25,7 @@ from config import (AUTO_SWITCH_TAB, CAMERA_HIK_SHARE, CAMERA_MECH_SHARE,
                     CAMERA_SHARE_PASSWORD, CAMERA_SHARE_USER, CAMERA_SYNC_INTERVAL_S,
                     RADAR_AUTO_ALGORITHM, RADAR_ITL_DIR, RADAR_PCD_DIR,
                     RADAR_SYNC_ENABLED, MONITOR_IMAGE_DIRS, MONITOR_PCD_DIRS,
-                    SIM_DATA_ROOT)
+                    REAL_PCD_SOURCE, RUNTIME_MODE, SIM_DATA_ROOT)
 from storage import Database, dumps, now_text
 
 RADAR_CONFIG = Path(__file__).resolve().parent / "radar_config" / "radar_pipeline.json"
@@ -75,6 +76,11 @@ class RadarMonitor(QObject):
             self.monitorLog.emit("[雷达] ITL→PCD 自动转换已启动（同原程序）")
         except Exception as exc:
             self.monitorLog.emit(f"[雷达] ITL→PCD 自动转换启动失败：{exc}")
+        if RUNTIME_MODE == "simulation" and REAL_PCD_SOURCE.is_file():
+            # 本机演练不需要用户选 PCD：启动时直接用真实示例车板点云跑一次算法，
+            # 结果照常落库并推给三维视图，跟现场"ITL→PCD→识别"的终点一致。
+            self.monitorLog.emit(f"[雷达] 演练模式：自动用示例点云 {REAL_PCD_SOURCE.name} 计算")
+            self._pool.submit(self._safe_algorithm, Path(REAL_PCD_SOURCE))
         if RADAR_SYNC_ENABLED:
             self._start_sync_script()
         self._start_camera_sync()
@@ -132,14 +138,17 @@ class RadarMonitor(QObject):
                 self.monitorLog.emit(f"[雷达] 收到点云：{file.name}")
                 if RADAR_AUTO_ALGORITHM:
                     self._pool.submit(self._safe_algorithm, file)
-                else:
+                elif RUNTIME_MODE != "simulation":
                     self.radarPcdReady.emit(key, {})
+                # 演练模式：流程生成的 PCD 只是素材，示例点云计算结果已在启动时推送，
+                # 不再让这些 PCD 覆盖三维视图，避免用户误以为要手动选文件。
                 break
 
     def _safe_algorithm(self, file: Path) -> None:
         try:
             if self._service is None:
-                from radar.point_cloud_processing_service import PointCloudProcessingService
+                # 用最新算法包（lidar_point_cloud_module），与 test 最终版一致
+                from services.point_cloud_processing_service import PointCloudProcessingService
                 self._service = PointCloudProcessingService()
             result = self._service.process_file(file, result_tag=file.stem)
             self._store_result(file, result)
@@ -226,13 +235,16 @@ class RadarMonitor(QObject):
         board = boards[0]
         runs = self.db.fetch("vehicle_run", order="run_id DESC", limit=1)
         run_id = runs[0]["run_id"] if runs else None
+        # 海康引导坐标 = 雷达角点本身（老项目 build_capture_plan 用 world_points 作为
+        # 角点附近的拍照搜索目标），不能写死空数组，否则表格“海康引导坐标”永远空白。
+        corners = result.get("corner_points_xyz_mm") or []
         try:
             row = {
                 "run_id": run_id,
                 "point_cloud_path": str(pcd.resolve()),
-                "corners_json": dumps(result.get("corner_points_xyz_mm") or []),
-                "rough_corners_json": dumps(result.get("corner_points_xyz_mm") or []),
-                "hik_guide_json": "[]",
+                "corners_json": dumps(corners),
+                "rough_corners_json": dumps(corners),
+                "hik_guide_json": dumps(corners),
                 "high_low_board_flag": 1 if result.get("is_high_low_board") else 0,
                 "length": board.get("length_mm"),
                 "width": board.get("width_mm"),

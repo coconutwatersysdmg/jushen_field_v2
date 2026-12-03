@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 
 from PySide6.QtCore import QPointF, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QColor, QPainter, QPixmap
+from PySide6.QtGui import QColor, QFont, QPainter, QPixmap
 from PySide6.QtQuickWidgets import QQuickWidget
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QGroupBox, QHBoxLayout, QHeaderView, QLabel,
@@ -22,10 +22,15 @@ from PySide6.QtWidgets import (
 from twin.theme import twin_clear_color
 from twin.twin_bridge import TwinBridge
 from config import (AUTO_SWITCH_TAB, DEFAULT_CORNER_COUNT,
-                    DEFAULT_PALLET_COUNT, DEFAULT_VEHICLE_COUNT, MODE_LABEL)
+                    DEFAULT_PALLET_COUNT, DEFAULT_VEHICLE_COUNT, MODE_LABEL,
+                    RUNTIME_MODE)
 from db200 import create_gateway
 from flow import STEPS, FlowEngine
 from radar_monitor import RadarMonitor
+try:
+    from radar_workspace import RadarWorkspace
+except Exception as _radar_view_import_exc:  # 缺 vtk 时退化为原有二维预览
+    RadarWorkspace = None
 from storage import Database
 from twin_state import build_state
 from utils.pcd_preview import render_cloudcompare_view
@@ -210,6 +215,34 @@ def _fmt(value) -> str:
     return str(value)
 
 
+def _format_points(points, per_row: int = 2) -> str:
+    """把 XYZ 列表排成带 P 编号、X/Y/Z 列名的多行文本，避免一长串 JSON 挤在单元格里。"""
+    if not points:
+        return "—"
+    # 表头与数据行对齐："P1 " 占 3 字符，后接 3 个各 6 宽的 X/Y/Z。
+    header = "    ".join("   " + " ".join(f"{axis:>6}" for axis in "XYZ") for _ in range(per_row))
+    lines = [header]
+    for start in range(0, len(points), per_row):
+        parts = []
+        for index in range(start, min(start + per_row, len(points))):
+            point = points[index]
+            try:
+                xyz = " ".join(f"{int(round(float(v))):>6}" for v in point[:3])
+            except (TypeError, ValueError):
+                xyz = str(point)
+            parts.append(f"P{index + 1} {xyz}")
+        lines.append("    ".join(parts))
+    return "\n".join(lines)
+
+
+def _point_cell(text: str) -> QTableWidgetItem:
+    item = _cell(text, Qt.AlignmentFlag.AlignTop)
+    font = QFont("Consolas")
+    font.setPointSize(9)
+    item.setFont(font)
+    return item
+
+
 class MainWindow(QMainWindow):
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -355,10 +388,15 @@ class MainWindow(QMainWindow):
         self.btn_refresh_pcd = QPushButton("刷新")
         head.addWidget(self.btn_refresh_pcd)
         radar_l.addLayout(head)
-        self.radar_preview = PointCloudView("尚无点云数据")
-        self.radar_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.radar_preview.setMinimumHeight(230)
-        self.radar_preview.setStyleSheet("background:#1c2026;color:#9fb0c0;border:1px solid #d6dce5;")
+        if RadarWorkspace is not None:
+            self.radar_preview = RadarWorkspace()
+            self.radar_preview.set_auto_mode(True)
+            self.radar_preview.status_changed.connect(lambda text: self._log(text))
+        else:
+            self.radar_preview = PointCloudView("缺少 vtk，无法加载三维点云视图\n请安装 vtk>=9.3 后重启")
+            self.radar_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.radar_preview.setMinimumHeight(230)
+            self.radar_preview.setStyleSheet("background:#1c2026;color:#9fb0c0;border:1px solid #d6dce5;")
         radar_l.addWidget(self.radar_preview, 1)
         self.tb_radar = self._make_table(["字段", "值"])
         radar_l.addWidget(self.tb_radar, 1)
@@ -517,8 +555,9 @@ class MainWindow(QMainWindow):
         self.cb_autotab.toggled.connect(self.monitor.set_auto_switch)
         self.btn_refresh_pcd.clicked.connect(lambda: self._refresh_radar_preview(force=True))
         self.btn_reset_view.clicked.connect(self._reset_radar_view)
-        self.radar_preview.rotateRequested.connect(self._on_preview_rotate)
-        self.radar_preview.resetRequested.connect(self._reset_radar_view)
+        if hasattr(self.radar_preview, 'rotateRequested'):
+            self.radar_preview.rotateRequested.connect(self._on_preview_rotate)
+            self.radar_preview.resetRequested.connect(self._reset_radar_view)
         self.center_tab_bar.currentChanged.connect(self._on_center_tab)
         self.monitor.radarPcdReady.connect(self._on_radar_ready)
         self.monitor.cameraImageReady.connect(self._on_camera_ready)
@@ -529,6 +568,9 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         self.monitor.stop()
+        view = getattr(getattr(self, 'radar_preview', None), 'view', None)
+        if view is not None:
+            view.shutdown()
         super().closeEvent(event)
 
     def _layout_center_stage(self) -> None:
@@ -561,6 +603,8 @@ class MainWindow(QMainWindow):
         self.latest_pcd = path
         self.refresh()
         self._refresh_radar_preview(force=True)
+        if result and hasattr(self.radar_preview, 'set_result'):
+            self.radar_preview.set_result(result)  # 有分割结果时显示带标签的三维点云
         msg = result.get("error") if result.get("error") else result.get("message", "")
         self._jump_to_tab(1, f"收到点云 {Path(path).name}" + (f"（{msg}）" if msg else ""))
 
@@ -741,6 +785,12 @@ class MainWindow(QMainWindow):
             return QPixmap(path)
 
     def _rotate_view(self, delta_az: float, delta_el: float, quick: bool = False) -> None:
+        radar_view = getattr(self.radar_preview, 'view', None)
+        if radar_view is not None:
+            name = ('左视' if delta_az < 0 else '右视' if delta_az > 0 else
+                    '顶视' if delta_el > 0 else '前视' if delta_el < 0 else '立体')
+            radar_view.set_view(name)
+            return
         self.view_az = (self.view_az + delta_az) % 360
         self.view_el = min(80.0, max(-10.0, self.view_el + delta_el))
         self._refresh_radar_preview(force=True, quick=quick)
@@ -754,16 +804,32 @@ class MainWindow(QMainWindow):
     def _reset_radar_view(self) -> None:
         self.view_az = 35.0
         self.view_el = 25.0
+        radar_view = getattr(self.radar_preview, 'view', None)
+        if radar_view is not None:
+            radar_view.set_view('立体')
+            return
         self.radar_preview.reset_transform()
         self._refresh_radar_preview(force=True)
 
     def _refresh_radar_preview(self, force: bool = False, quick: bool = False) -> None:
         path = self.latest_pcd
-        if not path:
+        if not path and RUNTIME_MODE == "field":
+            # 现场模式：数据库里是真实算法写入的点云路径，可作兜底。
             radars = self.db.fetch("radar_measure", order="measure_id DESC", limit=1)
             path = (radars[0].get("point_cloud_path") if radars else "") or ""
+        if not path and RUNTIME_MODE == "simulation":
+            # 演练模式：DB 里的 point_cloud_path 是流程生成的假 PCD，
+            # 绝不能拿它覆盖启动时示例点云算出的真结果。
+            from config import REAL_PCD_SOURCE
+            path = str(REAL_PCD_SOURCE) if REAL_PCD_SOURCE.is_file() else ""
         if not path or not Path(path).is_file():
-            self.radar_preview.setText("尚无点云数据")
+            if hasattr(self.radar_preview, 'setText'):
+                self.radar_preview.setText("尚无点云数据")
+            else:
+                self.radar_preview.set_input_path('')
+            return
+        if hasattr(self.radar_preview, 'set_input_path'):
+            self.radar_preview.set_input_path(path, force=force)
             return
         bgr, meta = render_cloudcompare_view(
             path,
@@ -846,10 +912,10 @@ class MainWindow(QMainWindow):
             r = radar[0]
             corners = json.loads(r.get("corners_json") or "[]")
             guide = json.loads(r.get("hik_guide_json") or "[]")
-            # 算法结果放最上面，原始/辅助信息靠后。
+            # 算法结果放最上面，坐标单独排版成点号+换行，避免一长串 JSON。
             pairs = [
-                ("雷达角点 XYZ(mm)【算法结果】", json.dumps(corners, ensure_ascii=False)),
-                ("海康引导坐标【算法结果】", json.dumps(guide, ensure_ascii=False)),
+                ("雷达角点 XYZ(mm)【算法结果】", ""),
+                ("海康引导坐标【算法结果】", ""),
                 ("人工补偿 AxE1 / AxE2 / Ay【算法结果】",
                  f"{r.get('comp_axe1')} / {r.get('comp_axe2')} / {r.get('comp_ay')}"),
                 ("测量编号 / 车次", f"{r['measure_id']} / {r['run_id']}"),
@@ -864,13 +930,17 @@ class MainWindow(QMainWindow):
         else:
             pairs = [("提示", "尚无雷达数据，点击“开始装车”后自动生成")]
         self._fill_table(self.tb_radar, [[k, v] for k, v in pairs])
+        if radar:
+            self.tb_radar.setItem(0, 1, _point_cell(_format_points(corners)))
+            self.tb_radar.setItem(1, 1, _point_cell(_format_points(guide)))
+            self.tb_radar.resizeRowsToContents()
 
         # 板面数据
         boards: list[list] = []
         if radar:
             r = radar[0]
             corners = json.loads(r.get("corners_json") or "[]")
-            boards.append(["主车板", json.dumps(corners, ensure_ascii=False),
+            boards.append(["主车板", _format_points(corners),
                            r.get("length"), r.get("width"), r.get("height")])
             if r.get("high_low_board_flag"):
                 boards.append(["高板", "", r.get("front_board_length"), r.get("front_board_width"),
@@ -878,6 +948,9 @@ class MainWindow(QMainWindow):
                 boards.append(["低板", "", r.get("rear_board_length"), r.get("rear_board_width"),
                                r.get("rear_board_height")])
         self._fill_table(self.tb_board, boards)
+        if boards:
+            self.tb_board.setItem(0, 1, _point_cell(boards[0][1]))
+            self.tb_board.resizeRowsToContents()
 
         # 海康
         self._fill_table(self.tb_hik, [[

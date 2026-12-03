@@ -337,6 +337,9 @@ class CornerRecognitionService:
             "outline_points": [{"name": n, **world_points[n]} for n in point_names],
             "board_count": radar.get("board_count"),
             "board_mode": radar.get("board_mode"),
+            "vehicle_classification": radar.get("vehicle_classification"),
+            "has_front_board": radar.get("has_front_board"),
+            "has_temporary_support": radar.get("has_temporary_support"),
             "boards": radar.get("boards") or [],
             "first_workface_loading_plan": radar.get("first_workface_loading_plan"),
         }

@@ -1,0 +1,77 @@
+{
+  "date": "2026-12-02",
+  "checkpoint": "C:\\Users\\18252\\Desktop\\jushen_field_test\\algorithm_modules\\lidar_point_cloud_module\\checkpoints\\singleboard_best_model.pth",
+  "checkpoint_sha256": "9d77fe31764dc5e21e54e7e08f0077b766c451a33658cc1bf06948648a3ae46e",
+  "checkpoint_epoch": 22,
+  "single_board_classes": [
+    0,
+    1,
+    2
+  ],
+  "single_board_points": 98304,
+  "high_low_model": "checkpoints/best_model.pth (trained epoch-55 five-class model, 98304 points)",
+  "router_parameters": {
+    "sample_points": 4096,
+    "distance_mm": 50,
+    "iterations": 96,
+    "max_tilt_deg": 15,
+    "min_second_over_main": 0.15,
+    "min_height_separation_mm": 120
+  },
+  "changes": [
+    "RANSAC routes extracted truck before model inference",
+    "service imports current lidar_point_cloud_module",
+    "three/five class checkpoint heads supported",
+    "fixed minimum plane/edge point counts no longer reject fitting"
+  ],
+  "focused_tests": 7,
+  "existing_regression_tests": {
+    "run": 19,
+    "passed": true
+  },
+  "existing_tests_superseded": [
+    "old assertion rejecting ten measured near-edge points",
+    "old pre-routing __new__ fixture replaced by initialized routing test"
+  ],
+  "verification": {
+    "regressions": {
+      "run": 19,
+      "passed": true
+    },
+    "checkpoint_sha256": "9d77fe31764dc5e21e54e7e08f0077b766c451a33658cc1bf06948648a3ae46e",
+    "checkpoint_epoch": 22,
+    "real_network_cpu_forward": {
+      "points": 1024,
+      "classes": 3,
+      "finite": true
+    },
+    "examples": [
+      {
+        "name": "LaserData-socket1-2025-08-30-14-30-36.txt",
+        "routing": "single_board",
+        "geometry_status": "complete",
+        "projected_lines": 4,
+        "published_corners": 4,
+        "seconds": 1.888
+      },
+      {
+        "name": "LaserData-socket1-2026-01-16-09-13-34.txt",
+        "routing": "single_board",
+        "geometry_status": "complete",
+        "projected_lines": 4,
+        "published_corners": 4,
+        "seconds": 1.244
+      },
+      {
+        "name": "LaserData-socket1-2026-10-16-14-10-19.txt",
+        "routing": "single_board",
+        "geometry_status": "complete",
+        "projected_lines": 4,
+        "published_corners": 4,
+        "seconds": 0.954
+      }
+    ]
+  },
+  "software_started": false,
+  "training_started": false
+}

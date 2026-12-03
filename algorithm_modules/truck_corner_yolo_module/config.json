@@ -1,0 +1,33 @@
+{
+  "weights": "model/best.pt",
+  "weights_sha256": "4eb4271d15a4730172ace891ea06508d0cee15e08c1d36fba76ca60f2e7cb5d5",
+  "model_task": "pose",
+  "keypoint_shape": [
+    1,
+    3
+  ],
+  "confidence": 0.1,
+  "keypoint_confidence": 0.0,
+  "imgsz": 960,
+  "iou": 0.45,
+  "class_ids": [
+    0
+  ],
+  "max_det": 300,
+  "device": "auto",
+  "rect": true,
+  "augment": false,
+  "camera_geometry": {
+    "geometry_unit": null,
+    "scale_mm": null,
+    "intrinsics": null,
+    "registration": null,
+    "aligned_to_rgb": false,
+    "window_radius_px": 3,
+    "min_points": 6,
+    "max_spatial_rms_mm": 3.0,
+    "max_extrapolation_px": 0.75,
+    "min_stable_frames": 3,
+    "max_temporal_spread_mm": 5.0
+  }
+}

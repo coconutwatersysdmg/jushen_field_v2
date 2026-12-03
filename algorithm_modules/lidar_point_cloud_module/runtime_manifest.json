@@ -1,0 +1,179 @@
+{
+  "revision": "final_conditional_head_3deg_20261203",
+  "paths_relative_to": "software_project_root",
+  "routing": "XYZ RANSAC, local board_type_ransac.py",
+  "model_groups": 98304,
+  "geometry_filter": "geometry copy only; raw XYZ/labels unchanged",
+  "truck_rotation_z_deg": -1.0,
+  "world_yaw_deg": -90.7,
+  "world_translation_mm": [
+    13939,
+    7715,
+    0
+  ],
+  "files": [
+    {
+      "path": "algorithm_modules/lidar_point_cloud_module/__init__.py",
+      "bytes": 114,
+      "sha256": "ea90c7e7a3742cef682efca04ae95ba394f11f98423272744c741608ce6e3cd3",
+      "hash_mode": "text_lf"
+    },
+    {
+      "path": "algorithm_modules/lidar_point_cloud_module/attribute_detectors/__init__.py",
+      "bytes": 76,
+      "sha256": "15f4797a2a25fa7548decec54c2ae6b9e8ea3bbd71a4f7fcf32a2116117f7260",
+      "hash_mode": "text_lf"
+    },
+    {
+      "path": "algorithm_modules/lidar_point_cloud_module/attribute_detectors/front_board_detector.py",
+      "bytes": 10803,
+      "sha256": "192a67a08adc2b7559ff29239daf2d043104f7b43ebebf06b1839f56bc7c367d",
+      "hash_mode": "text_lf"
+    },
+    {
+      "path": "algorithm_modules/lidar_point_cloud_module/attribute_detectors/geometry_features.py",
+      "bytes": 10050,
+      "sha256": "268c2cef78ce02000ecdb36d41e2ee2e12b75c2631c0870f4fe9451c617c628b",
+      "hash_mode": "text_lf"
+    },
+    {
+      "path": "algorithm_modules/lidar_point_cloud_module/attribute_detectors/support_detector.py",
+      "bytes": 5230,
+      "sha256": "308bb4e1ef4a3f9452b2e8f0869d1a749fabd47a4f1189ce648ec7cdd1ca57da",
+      "hash_mode": "text_lf"
+    },
+    {
+      "path": "algorithm_modules/lidar_point_cloud_module/board_type_ransac.py",
+      "bytes": 4941,
+      "sha256": "a1b2f12a0306ac28795a61735ee3343c15b227bf5d1bca3a3e5ffc4fab5d935c",
+      "hash_mode": "text_lf"
+    },
+    {
+      "path": "algorithm_modules/lidar_point_cloud_module/corner_height.py",
+      "bytes": 5196,
+      "sha256": "13d665d9f0952746f6837bee045be0c55898e0c20af3c4d6408510d97b46fc94",
+      "hash_mode": "text_lf"
+    },
+    {
+      "path": "algorithm_modules/lidar_point_cloud_module/deck_height_methods.py",
+      "bytes": 8378,
+      "sha256": "0f2a38e1f9ea353949dcdc4aef8be5bbd012b0968fb405bf4e11d458e26207e3",
+      "hash_mode": "text_lf"
+    },
+    {
+      "path": "algorithm_modules/lidar_point_cloud_module/deck_transition.py",
+      "bytes": 8004,
+      "sha256": "522114fe1d49c3582b7a7889f4c656f976d7db40da3c83a1991293c0c7f395b2",
+      "hash_mode": "text_lf"
+    },
+    {
+      "path": "algorithm_modules/lidar_point_cloud_module/floor_outlier_filter.py",
+      "bytes": 3058,
+      "sha256": "63720a1468a28fceff20a5c57e2675d96cea9c730590875cb3176c800fa88902",
+      "hash_mode": "text_lf"
+    },
+    {
+      "path": "algorithm_modules/lidar_point_cloud_module/full_coverage_sampling.py",
+      "bytes": 2531,
+      "sha256": "fac83a95a36b3aee309b0bc5f001949998500ea0892912c2e0d1afca37c19010",
+      "hash_mode": "text_lf"
+    },
+    {
+      "path": "algorithm_modules/lidar_point_cloud_module/gpu_plane_scoring.py",
+      "bytes": 2176,
+      "sha256": "c395d0fc928d171a9fccdb203af5be9bc734624054d25fa8bea6fb40d6af2ff4",
+      "hash_mode": "text_lf"
+    },
+    {
+      "path": "algorithm_modules/lidar_point_cloud_module/head_reference.py",
+      "bytes": 3367,
+      "sha256": "2d4115bba7be41b8d92ea0da200283a048ec48688ba4038572aa4fc53b2db1d3",
+      "hash_mode": "text_lf"
+    },
+    {
+      "path": "algorithm_modules/lidar_point_cloud_module/inference.py",
+      "bytes": 14247,
+      "sha256": "16432a7746f1b73cd6909dae14fbc84ffcebc5b3dc1286c2af5d77254c6aafd3",
+      "hash_mode": "text_lf"
+    },
+    {
+      "path": "algorithm_modules/lidar_point_cloud_module/models/__init__.py",
+      "bytes": 71,
+      "sha256": "e2fdbf988330fe5388850ce13595bd7a903d54c76e63354d9f2eea31d8798bbe",
+      "hash_mode": "text_lf"
+    },
+    {
+      "path": "algorithm_modules/lidar_point_cloud_module/models/pointnet2_part_seg_msg.py",
+      "bytes": 2799,
+      "sha256": "f902b3675e4528b7395e0b5ffbba4ddcbe6540d28a521dee95b16fdb36f17f1a",
+      "hash_mode": "text_lf"
+    },
+    {
+      "path": "algorithm_modules/lidar_point_cloud_module/models/pointnet2_utils.py",
+      "bytes": 11653,
+      "sha256": "5663a16f1689e615f2d6517d2189ec1cf560733191ef6b2b2f934158b671049e",
+      "hash_mode": "text_lf"
+    },
+    {
+      "path": "algorithm_modules/lidar_point_cloud_module/point_cloud_pipeline.py",
+      "bytes": 61815,
+      "sha256": "7396ddbe80b0438437f84d932bc851c1cf16b05b36bb233472262619ccce6955",
+      "hash_mode": "text_lf"
+    },
+    {
+      "path": "algorithm_modules/lidar_point_cloud_module/shared_deck_geometry.py",
+      "bytes": 20954,
+      "sha256": "252c5549715531163c74a096a242007ad665e3f0d45b87ba6481eb668bad783f",
+      "hash_mode": "text_lf"
+    },
+    {
+      "path": "algorithm_modules/lidar_point_cloud_module/single_board_height.py",
+      "bytes": 11202,
+      "sha256": "dd345ec105ca341571a6d3a8ad4c3ae2d57ee3525a59a02a2dd257a5c5b1a792",
+      "hash_mode": "text_lf"
+    },
+    {
+      "path": "algorithm_modules/lidar_point_cloud_module/transition_support.py",
+      "bytes": 27256,
+      "sha256": "d9bb45958c9fae0a62ddac98f1c025c0909280250f3ec278bb304162458fcee7",
+      "hash_mode": "text_lf"
+    },
+    {
+      "path": "algorithm_modules/lidar_point_cloud_module/vehicle_attributes.py",
+      "bytes": 2689,
+      "sha256": "b903a13f7c0492df1878e36ab76820f30a9558a7eac7781786c21dcbcb1e5491",
+      "hash_mode": "text_lf"
+    },
+    {
+      "path": "algorithm_modules/lidar_point_cloud_module/checkpoints/best_model.pth",
+      "bytes": 20985780,
+      "sha256": "7c8c3380f67c978ebf30fe452998d433b97eb080366ba2590db195fe66d75a43",
+      "hash_mode": "binary"
+    },
+    {
+      "path": "algorithm_modules/lidar_point_cloud_module/checkpoints/singleboard_best_model.pth",
+      "bytes": 20982260,
+      "sha256": "9d77fe31764dc5e21e54e7e08f0077b766c451a33658cc1bf06948648a3ae46e",
+      "hash_mode": "binary"
+    },
+    {
+      "path": "config/system_config.py",
+      "bytes": 4605,
+      "sha256": "efae32b88d84d47951e3b35a0d9735fa9366ee2c37e1b202b5659573996f1fc4",
+      "hash_mode": "text_lf"
+    },
+    {
+      "path": "services/point_cloud_processing_service.py",
+      "bytes": 17359,
+      "sha256": "e71db6132ea24cfd73142b4011ca9d890988557ee4992861548cc190d1da31e8",
+      "hash_mode": "text_lf"
+    },
+    {
+      "path": "utils/measurement_rounding.py",
+      "bytes": 585,
+      "sha256": "64f0aafcef9cadc839c9e83eabe07e4fc823356e8b36bef7a64dd9b3c31a8c46",
+      "hash_mode": "text_lf"
+    }
+  ],
+  "text_hash_policy": "Normalize CRLF to LF so Git checkout does not invalidate Python source checksums"
+}

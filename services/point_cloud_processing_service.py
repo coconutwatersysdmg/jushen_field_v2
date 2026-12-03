@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """雷达点云 -> 车板几何/高低板/第一作业面规划服务。
 
-该服务直接封装 ``algorithm_modules.point_cloud_segment_module``：
+该服务直接封装 ``algorithm_modules.lidar_point_cloud_module``：
 PCD -> PointNet++ 分割 -> 底板平面/四边拟合 -> 3D 角点 -> 尺寸/姿态 ->
 两块底板时 label_2 第一作业面剩余空间规划。
 
@@ -15,6 +15,7 @@ import re
 from datetime import datetime
 from pathlib import Path
 from utils.measurement_rounding import round_measurement
+from services.vehicle_attribute_display import vehicle_attribute_summary
 from typing import Any, Dict, Mapping, Optional
 
 from vision_config.system_config import get_system_config
@@ -25,7 +26,7 @@ DEFAULT_RESULT_ROOT = PROJECT_ROOT / "workdir" / "point_cloud_results"
 DEFAULT_CHECKPOINT = (
     PROJECT_ROOT
     / "algorithm_modules"
-    / "point_cloud_segment_module"
+    / "lidar_point_cloud_module"
     / "checkpoints"
     / "best_model.pth"
 )
@@ -40,6 +41,7 @@ class PointCloudProcessingService:
         device: Optional[str] = None,
         result_root: Optional[str | Path] = None,
         config_path: Optional[str | Path] = None,
+        progress_callback=None,
     ) -> None:
         # config_path 保留仅为兼容旧调用；配置已改为 config/system_config.py
         self.config_path = Path(config_path) if config_path else PROJECT_ROOT / "vision_config" / "system_config.py"
@@ -57,6 +59,7 @@ class PointCloudProcessingService:
         self.result_root = Path(result_root or DEFAULT_RESULT_ROOT).expanduser().resolve()
         self.pc_cfg = dict(pc_cfg)
         self._pipeline = None
+        self.progress_callback = progress_callback
 
     @staticmethod
     def _load_json(path: Path) -> Dict[str, Any]:
@@ -86,23 +89,27 @@ class PointCloudProcessingService:
             raise RuntimeError(f"点云 PointNet++ 权重不存在：{self.checkpoint_path}")
 
         try:
-            from algorithm_modules.point_cloud_segment_module.point_cloud_pipeline import (
+            from algorithm_modules.lidar_point_cloud_module.point_cloud_pipeline import (
                 PipelineConfig,
                 PointCloudPipeline,
             )
         except ImportError as exc:
             raise RuntimeError(
                 "无法加载点云处理模块。请确认 numpy、torch、open3d 已安装，"
-                "并且 algorithm_modules/point_cloud_segment_module 完整存在。"
+                "并且 algorithm_modules/lidar_point_cloud_module 完整存在。"
             ) from exc
 
         # 保留算法包自身默认参数，仅把系统配置中明确给出的常用参数覆盖进去。
         supported = {
+            "head_transverse_angle_limit_deg",
+            "geometry_floor_isolation_filter",
             "truck_rotation_z_deg",
             "geometry_scheme",
             "pointnet_num_point",
             "pointnet_num_votes",
             "pointnet_context_fraction",
+            "single_board_num_point",
+            "support_decision_mode",
             "corner_height_radii",
             "corner_height_min_points",
             "corner_height_min_tolerance",
@@ -136,6 +143,7 @@ class PointCloudProcessingService:
                 config=config,
                 checkpoint_path=str(self.checkpoint_path),
                 device=self.device,
+                progress_callback=getattr(self, 'progress_callback', None),
             )
         except Exception as exc:
             raise RuntimeError(f"初始化雷达点云 PointNet++ 处理模块失败：{exc}") from exc
@@ -193,6 +201,18 @@ class PointCloudProcessingService:
         geometry_failures = list(raw_result.get('geometry_failures') or [])
         geometry_metadata = ({'geometry_status': geometry_status, 'geometry_failures': geometry_failures}
                              if geometry_status else {})
+        for key in ('board_type_routing', 'segmentation_model', 'geometry_screening'):
+            if isinstance(raw_result.get(key), Mapping):
+                geometry_metadata[key] = dict(raw_result[key])
+        classification = raw_result.get('vehicle_classification')
+        if isinstance(classification, Mapping):
+            geometry_metadata.update(
+                vehicle_classification=dict(classification),
+                board_type=classification.get('board_type'),
+                segmented_board_count=classification.get('segmented_board_count'),
+                has_front_board=classification.get('has_front_board'),
+                has_temporary_support=classification.get('has_temporary_support'),
+                attributes_require_review=classification.get('requires_review'))
         if isinstance(raw_result.get('label_correction'), Mapping):
             geometry_metadata['label_correction'] = dict(raw_result['label_correction'])
         failure_details = '; '.join(str(item.get('reason', '')) for item in geometry_failures)
@@ -209,6 +229,8 @@ class PointCloudProcessingService:
                 "message": "点云处理完成，但未成功提取 label_2 / label_3 车板几何" +
                            ("；方案二支撑不足：" + failure_details if incomplete else ""),
                 "board_count": 0,
+                "board_mode": classification.get('board_type', 'unknown') if isinstance(classification, Mapping) else 'unknown',
+                "is_high_low_board": classification.get('is_high_low_board') if isinstance(classification, Mapping) else None,
                 "boards": [],
                 **geometry_metadata,
             }
@@ -231,6 +253,10 @@ class PointCloudProcessingService:
 
         board_count = len(boards)
         board_mode = "incomplete" if incomplete else ("high_low_board" if board_count >= 2 else "single_board")
+        classified_high_low = None if incomplete else board_count >= 2
+        if isinstance(classification, Mapping):
+            board_mode = classification.get('board_type', 'unknown')
+            classified_high_low = classification.get('is_high_low_board')
         heights = [(b["height_mean_mm"], b["board_label"]) for b in boards if b["height_mean_mm"] is not None]
         # Unsupported single-board H is missing, never zero or the old corner mean.
         if not heights:
@@ -250,14 +276,14 @@ class PointCloudProcessingService:
         return {
             "success": not incomplete,
             **geometry_metadata,
-            **({'message': '方案二几何结果不完整，已保留有效角点供检查，整车板型尚未确认：' + failure_details}
+            **({'message': '方案二几何结果不完整，已保留有效角点供检查：' + failure_details}
                if incomplete else {}),
             "recognition_source": "pointnet2_point_cloud_pipeline",
             "coordinate_frame": "world" if all(b["coordinate_frame"] == "world" for b in boards) else "radar_world",
             "coordinate_unit": "mm",
             "board_count": board_count,
             "board_mode": board_mode,
-            "is_high_low_board": None if incomplete else board_count >= 2,
+            "is_high_low_board": classified_high_low,
             "low_board_label": low_label,
             "high_board_label": high_label,
             "height_difference_mm": round_measurement(height_difference) if height_difference is not None and not incomplete else None,
@@ -298,12 +324,16 @@ class PointCloudProcessingService:
             "result_dir": str(output_dir.resolve()),
             "result_json_path": str(Path(record.get("json") or "").resolve()) if record.get("json") else "",
             "checkpoint_path": str(self.checkpoint_path),
+            "segmented_cloud_path": record.get('segmented_cloud_path'),
+            "algorithm_output": record.get('result') or {},
+            "acceleration": record.get('acceleration') or {},
             "timing": {
                 "preprocess": record.get("preprocess_timing"),
                 "pointnet": record.get("pointnet_timing"),
                 "truck_rotation_s": record.get("truck_rotation_s"),
                 "geometry_s": record.get("geometry_s"),
                 "total_s": record.get("total_s"),
+                "visualization_export_s": record.get('visualization_export_s'),
             },
             "stage_counts": record.get("stage_counts"),
             "dense_label_counts": record.get("dense_label_counts"),
@@ -313,4 +343,6 @@ class PointCloudProcessingService:
                 f"{len(normalized.get('corner_ids') or [])} 个 3D 角点"
             ) if normalized.get("success") else normalized.get("message"),
         })
+        if isinstance(normalized.get('vehicle_classification'), Mapping):
+            normalized['message'] = str(normalized.get('message') or '') + '；' + vehicle_attribute_summary(normalized)
         return normalized

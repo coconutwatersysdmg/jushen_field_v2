@@ -19,7 +19,7 @@ from typing import Any, Dict, Iterable, List, Optional
 
 from adapters.mock_adapters import MockCameraAdapter, MockRadarAdapter, MockRobotAdapter
 from vision_config.system_config import get_system_config
-from services.corner_recognition_service import CornerRecognitionService
+from algorithm_modules.truck_corner_yolo_module.service import TruckCornerRecognitionService as CornerRecognitionService
 from services.deviation_monitoring_service import DeviationMonitoringService
 from services.pallet_hole_recognition_service import PalletHoleRecognitionService
 from services.point_cloud_processing_service import PointCloudProcessingService
@@ -68,9 +68,7 @@ class LoadingCycleService:
         self.radar = radar or MockRadarAdapter()
         self.pallet_recognizer = pallet_recognizer or PalletHoleRecognitionService()
         self.point_cloud_processor = point_cloud_processor or PointCloudProcessingService()
-        self.corner_recognizer = corner_recognizer or CornerRecognitionService(
-            model_path=PROJECT_ROOT / "models" / "corner_service.pt"
-        )
+        self.corner_recognizer = corner_recognizer or CornerRecognitionService()
         self.deviation_monitor = deviation_monitor or DeviationMonitoringService()
         self.placement_planner = placement_planner or TruckBedPlanningService(
             use_point_cloud_plan=bool(planning_cfg.get("use_point_cloud_plan", True))

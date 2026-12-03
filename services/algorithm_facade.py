@@ -5,10 +5,9 @@ from copy import deepcopy
 from services.pallet_hole_recognition_service import PalletHoleRecognitionService
 from services.pallet_cargo_offset_service import PalletCargoOffsetService
 from services.point_cloud_processing_service import PointCloudProcessingService
-from services.corner_recognition_service import CornerRecognitionService
+from algorithm_modules.truck_corner_yolo_module.service import TruckCornerRecognitionService as CornerRecognitionService
 from services.field_camera_transform import CameraWorldTransform
 from pathlib import Path
-from services.traditional_fork_hole_service import TraditionalForkHoleService
 
 
 class AlgorithmFacade:
@@ -30,6 +29,8 @@ class AlgorithmFacade:
 
     def _traditional_fork_hole_service(self) -> TraditionalForkHoleService:
         if self._traditional_fork_hole is None:
+            # Keep optional fork-hole dependencies from blocking corner-module imports.
+            from services.traditional_fork_hole_service import TraditionalForkHoleService
             self._traditional_fork_hole = TraditionalForkHoleService()
         return self._traditional_fork_hole
 
@@ -47,6 +48,7 @@ class AlgorithmFacade:
             result = self.point_cloud.process_file(locate_result["pcd_path"], result_tag=cargo.get("instance_id", "cargo"))
             result["radar_raw_board_analysis_reference_only"] = {
                 "board_mode": result.get("board_mode"),
+                "vehicle_classification": deepcopy(result.get("vehicle_classification")),
                 "boards": deepcopy(result.get("boards")),
                 "first_workface_loading_plan": deepcopy(result.get("first_workface_loading_plan")),
             }
@@ -60,6 +62,15 @@ class AlgorithmFacade:
             result_tag=cargo.get("instance_id", "cargo"),
         )
 
+
+
+    def corner_capture_plan(self, radar_result: dict, output_path=None):
+        """雷达WORLD粗角点 -> 本次拍照搜索目标；不触发设备。"""
+        return self.corner.prepare_capture_plan(radar_result, output_path)
+
+    def corner_guided_recognize(self, plan: dict, captures: dict, output_path=None):
+        """照片保存且绑定本次plan_id/Pn后，调用YOLO Pose识别。"""
+        return self.corner.recognize_guided_captures(plan, captures, output_path)
 
     def field_pallet_hole_recognize(self, capture: dict, cargo: dict):
         """现场插孔：传统 OpenCV 算法，输出相机坐标系 XYZ(mm)。"""

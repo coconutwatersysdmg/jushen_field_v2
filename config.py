@@ -85,7 +85,9 @@ MONITOR_IMAGE_DIRS = (SIM_HIK_DIR, SIM_MECH_DIR)
 # 现场才拉 SMB 共享；本机演练只扫本地目录。
 RADAR_SYNC_ENABLED = RUNTIME_MODE == "field" and os.getenv(
     "JUSHEN_RADAR_SYNC_ENABLED", "1").strip().lower() in ("1", "true", "yes")
-# 新 PCD 到达后是否自动跑 PointNet++（本机演练默认关，避免假 PCD 触发真算法）。
+# 新 PCD 到达后是否自动跑 PointNet++。
+# 现场模式：必须自动算；本机演练：示例 PCD 由 RadarMonitor 启动时自动算一次，
+# 演练流程生成的 PCD 不再重复触发（40 秒/次会拖慢演示节奏）。
 RADAR_AUTO_ALGORITHM = os.getenv(
     "JUSHEN_RADAR_AUTO_ALG", "0" if RUNTIME_MODE == "simulation" else "1"
 ).strip().lower() in ("1", "true", "yes")
