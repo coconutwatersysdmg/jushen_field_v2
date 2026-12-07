@@ -1,0 +1,38 @@
+{
+  "_说明": [
+    "复制本文件为 field_camera_links.json 后填写；密码不要写进文件，用环境变量。",
+    "现场先跑 python scripts/field_camera_link.py probe 扫描共享目录，把真实照片路径填进 share_candidates 和 share。",
+    "dest 指向 config.py 的监控目录 jushen_field_data/hik 与 jushen_field_data/mech，程序启动后自动识别新照片。",
+    "账号 Administraytor 按现场实际确认（Windows 默认是 Administrator），Mech 的 SMB 账号密码需在 AnyDesk 里确认。"
+  ],
+  "hik": {
+    "host": "10.11.207.114",
+    "label": "辅助定位车板（海康）",
+    "share": "\\\\10.11.207.114\\共享名\\照片目录",
+    "share_candidates": [
+      "\\\\10.11.207.114\\D$",
+      "\\\\10.11.207.114\\C$"
+    ],
+    "user": "Administraytor",
+    "password_env": "JUSHEN_HIK_SMB_PASSWORD",
+    "dest": "../jushen_field_data/hik",
+    "suffixes": [".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".hibag"],
+    "interval_s": 5,
+    "stable_s": 2
+  },
+  "mech": {
+    "host": "10.11.207.111",
+    "label": "视觉托盘叉取（梅卡）",
+    "share": "\\\\10.11.207.111\\共享名\\照片目录",
+    "share_candidates": [
+      "\\\\10.11.207.111\\D$",
+      "\\\\10.11.207.111\\C$"
+    ],
+    "user": "",
+    "password_env": "JUSHEN_MECH_SMB_PASSWORD",
+    "dest": "../jushen_field_data/mech",
+    "suffixes": [".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff"],
+    "interval_s": 5,
+    "stable_s": 2
+  }
+}

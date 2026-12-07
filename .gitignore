@@ -4,3 +4,6 @@ __pycache__/
 
 /workdir/
 /logs/
+
+# 现场相机共享配置含账号占位与实测路径，现场各自填写，不入库
+scripts/field_camera_links.json
