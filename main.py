@@ -8,11 +8,13 @@ from PySide6.QtWidgets import QApplication, QMessageBox
 
 from config import DB_LABEL
 from ui import MainWindow
+from ui_style import interface_font
 
 
 def main() -> int:
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
+    app.setFont(interface_font())
     try:
         window = MainWindow()
     except Exception as exc:
@@ -24,7 +26,7 @@ def main() -> int:
             "请检查 MySQL 服务、账号密码，或设置 JUSHEN_MYSQL_* 环境变量。",
         )
         return 1
-    window.show()
+    window.showMaximized()
     return app.exec()
 
 

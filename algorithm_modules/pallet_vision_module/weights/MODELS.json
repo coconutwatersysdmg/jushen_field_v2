@@ -1,0 +1,31 @@
+{
+  "center": {
+    "mode": "roi",
+    "imgsz": 640,
+    "choice": "holes_roi640_unfreeze",
+    "selection": "validation_only_same_hole_reference"
+  },
+  "offset": {
+    "choice": "optimized",
+    "criterion": "validation_two_groups_MAE_and_missing_penalty"
+  },
+  "weights": {
+    "direct.pt": "3334df2c30a8b9fef4905e605904921c9fce135eefacbefe09f892280b8e95a3",
+    "holes.pt": "46b3eed4e4d387aec90da0609a2c17ecf62b208800f9d07746f629dc506d96f0",
+    "offset.pt": "33eaa4169f1993b388edb145dddf47c899ae02298582d50965e200f2f361b12c"
+  },
+  "note": "direct为既有20轮；offset按验证选择；holes为本轮局部候选，是否启用由center_config决定",
+  "edge_guard": {
+    "version": "20261204",
+    "weights_retrained": false,
+    "code": "common/wood_edges.py",
+    "scope": "central_wood_inner_edges_only",
+    "accuracy_certified": false
+  },
+  "release": {
+    "name": "original_hole_box_refinement",
+    "wood_support_lines_drawn": false,
+    "hole_bbox_refinement": true,
+    "weights_retrained": false
+  }
+}

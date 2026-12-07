@@ -66,7 +66,7 @@ DATETIME_COLUMNS = {
     "vehicle_run": {"start_time", "end_time"},
     "radar_measure": {"scan_time", "measured_at"},
     "hik_photo": {"captured_at"},
-    "pallet_task": {"started_at", "finished_at"},
+    "pallet_task": {"started_at", "finished_at", "pick_captured_at", "place_captured_at"},
     "verticality_check": {"captured_at"},
     "transfer_log": {"sent_at"},
 }
@@ -187,12 +187,52 @@ CREATE_SQL = {
 }
 
 EXTENSION_COLUMNS = {
+    "hik_photo": {
+        "capture_meta_json": "LONGTEXT NULL",
+        "capture_image_signature": "CHAR(64) NULL",
+        "world_result_json": "LONGTEXT NULL",
+        "world_calibration_signature": "CHAR(64) NULL",
+        "world_coordinate_frame": "VARCHAR(30) NULL",
+        "camera_geometry_status": "VARCHAR(64) NULL",
+        "pixel_u": "DOUBLE NULL COMMENT 'YOLO原图角点u像素'",
+        "pixel_v": "DOUBLE NULL COMMENT 'YOLO原图角点v像素'",
+        "pose_confidence": "DOUBLE NULL",
+        "pose_elapsed_s": "DOUBLE NULL",
+        "pose_status": "VARCHAR(20) NULL",
+        "pose_error": "TEXT NULL",
+        "pose_pixel_json": "LONGTEXT NULL",
+        "pose_image_signature": "CHAR(64) NULL",
+        "pose_model_signature": "CHAR(64) NULL",
+    },
     "radar_measure": {
+        "source_mode": "VARCHAR(12) NULL COMMENT 'automatic/manual'",
+        "source_file_name": "VARCHAR(255) NULL COMMENT '原始点云文件名'",
+        "file_signature": "CHAR(64) NULL COMMENT '提交时的文件版本'",
+        "processing_status": "VARCHAR(20) NULL COMMENT 'queued/running/completed/partial/failed'",
+        "processing_error": "TEXT NULL COMMENT '处理失败或复核原因'",
+        "result_json_path": "VARCHAR(500) NULL COMMENT '完整算法结果文件'",
+        "segmented_cloud_path": "VARCHAR(500) NULL COMMENT '完整分割点云文件'",
+        "algorithm_result_json": "LONGTEXT NULL COMMENT '本软件完整计算结果'",
+        "reference_result_json": "LONGTEXT NULL COMMENT '现场参考数据，未接入留空'",
+        "comparison_json": "LONGTEXT NULL COMMENT '同坐标系下的比对结果，未对齐留空'",
         "rough_corners_json": "VARCHAR(2000) NULL DEFAULT NULL COMMENT '雷达粗角点留底'",
         "hik_guide_json": "VARCHAR(2000) NULL DEFAULT NULL COMMENT '海康引导坐标留底'",
         "manual_compensation_json": "VARCHAR(500) NULL DEFAULT NULL COMMENT '人工补偿汇总留底'",
     },
     "pallet_task": {
+        "pick_capture_meta_json": "LONGTEXT NULL",
+        "place_capture_meta_json": "LONGTEXT NULL",
+        "pick_algorithm_result_json": "LONGTEXT NULL",
+        "place_algorithm_result_json": "LONGTEXT NULL",
+        "pick_algorithm_model_signature": "CHAR(64) NULL",
+        "place_algorithm_model_signature": "CHAR(64) NULL",
+        "pick_algorithm_image_signature": "CHAR(64) NULL",
+        "place_algorithm_image_signature": "CHAR(64) NULL",
+        "pick_site_xyzr_json": "VARCHAR(1000) NULL COMMENT '现场返回的插取点XYZR，与本软件结果分开'",
+        "pick_captured_at": "DATETIME(3) NULL",
+        "place_captured_at": "DATETIME(3) NULL",
+        "pick_image_signature": "CHAR(64) NULL",
+        "place_image_signature": "CHAR(64) NULL",
         "place_plc_json": "VARCHAR(1000) NULL DEFAULT NULL COMMENT '放货位PLC坐标'",
         "actual_pose_json": "VARCHAR(1000) NULL DEFAULT NULL COMMENT '货物实际位置'",
         "deviation_json": "VARCHAR(1000) NULL DEFAULT NULL COMMENT '实际位置与放货位偏差'",
@@ -201,6 +241,9 @@ EXTENSION_COLUMNS = {
         "step_code": "VARCHAR(30) NULL DEFAULT NULL COMMENT '对应流程图步骤'",
     },
 }
+
+for _table, _columns in EXTENSION_COLUMNS.items():
+    TABLES[_table].update(_columns)
 
 _ORDER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\s+(?:ASC|DESC))?$", re.I)
 

@@ -1,0 +1,424 @@
+"""Two linked Mech-Mind photo stages, ordered from the truck front, right first."""
+from pathlib import Path
+import uuid,json
+
+from math import isfinite
+from PySide6.QtCore import QObject, Qt, Signal, QSize, QRectF, QEvent, QTimer
+from PySide6.QtGui import QImage, QColor, QPainter, QFontMetricsF
+from PySide6.QtWidgets import (QFrame, QGridLayout, QLabel,
+    QScrollArea, QVBoxLayout, QHBoxLayout, QPushButton, QComboBox, QWidget)
+
+from services.camera_pose_runtime import image_signature
+from services.pallet_positions import pallet_number,pallet_slot,pallet_position,monitoring_edge
+
+
+class PalletPhotoCard(QFrame):
+    selected=Signal(int)
+
+    def __init__(self,number,image_view_factory,parent=None):
+        super().__init__(parent)
+        self.number=number;self.setObjectName('palletPhotoCard');self.setMinimumWidth(140)
+        self.setFixedHeight(220)
+        layout=QVBoxLayout(self);layout.setContentsMargins(0,0,0,0);layout.setSpacing(0)
+        self.setAccessibleName(pallet_position(number))
+        self.image=image_view_factory();self.image.max_image_size=None;self.image.caption_space=0
+        self.image.selected.connect(lambda:self.selected.emit(self.number));layout.addWidget(self.image,1)
+        self.state=QLabel('',self);self.state.hide()
+        self.set_selected(False)
+
+    def set_selected(self,selected):
+        color='#6f94b0' if selected else '#d8e1e8'
+        self.setStyleSheet(f'QFrame#palletPhotoCard {{background:transparent;border:1px solid {color};border-radius:5px;}}')
+
+    def clear(self):
+        self.image.set_image(QImage());self.image.source_path=None;self.image.source_signature=None;self.state.setText('');self.state.setToolTip('')
+
+
+class PalletStagePage(QWidget):
+    selected=Signal(int)
+    previewRequested=Signal()
+    previewEnded=Signal()
+    simulationRequested=Signal()
+
+    def __init__(self,image_view_factory,parent=None):
+        super().__init__(parent);self.cards={};self._image_view_factory=image_view_factory
+        layout=QVBoxLayout(self);layout.setContentsMargins(4,4,4,0);layout.setSpacing(2)
+        actions=QHBoxLayout()
+        self.notice=QLabel('从车头向车尾 · 先右后左');self.notice.setObjectName('mutedLabel');self.notice.setWordWrap(True)
+        actions.addWidget(self.notice,1)
+        self.preview_button=QPushButton('预览现场样本');self.preview_button.clicked.connect(self.previewRequested)
+        self.simulation_button=QPushButton('模拟10排流程');self.simulation_button.setObjectName('primary')
+        self.simulation_button.clicked.connect(self.simulationRequested)
+        self.pause_button=QPushButton('暂停模拟');self.pause_button.hide()
+        self.live_button=QPushButton('返回实时数据');self.live_button.hide();self.live_button.clicked.connect(self.previewEnded)
+        actions.addWidget(self.simulation_button);actions.addWidget(self.pause_button)
+        actions.addWidget(self.preview_button);actions.addWidget(self.live_button);layout.addLayout(actions)
+        algorithm_row=QHBoxLayout()
+        self.model_label=QLabel();self.model_label.setObjectName('mutedLabel');algorithm_row.addWidget(self.model_label)
+        self.material=QComboBox()
+        for text,value in (('自动复核','auto'),('木质','wood'),('白色塑料','white'),('黑色塑料','black')):self.material.addItem(text,value)
+        self.material.hide()
+        self.run_button=QPushButton('运行本页样本算法');self.run_button.setObjectName('primary');self.run_button.hide()
+        algorithm_row.addStretch();algorithm_row.addWidget(self.run_button);layout.addLayout(algorithm_row)
+        header=QGridLayout();header.setContentsMargins(0,2,12,2);header.setSpacing(2)
+        header.setColumnStretch(0,0);header.setColumnStretch(1,1);header.setColumnStretch(2,1)
+        for column,text in enumerate(('排数','左侧','右侧')):
+            label=QLabel(text);label.setObjectName('mutedLabel');label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            if column==0:label.setMinimumWidth(46)
+            header.addWidget(label,0,column)
+        layout.addLayout(header)
+        self.scroll=QScrollArea();self.scroll.setWidgetResizable(True);self.scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.scroll.viewport().installEventFilter(self)
+        self.body=QWidget();self.grid=QGridLayout(self.body);self.grid.setContentsMargins(0,0,0,0)
+        self.grid.setHorizontalSpacing(2);self.grid.setVerticalSpacing(0)
+        self.grid.setColumnStretch(0,0);self.grid.setColumnStretch(1,1);self.grid.setColumnStretch(2,1)
+        self.row_labels={}
+        self.grid.setAlignment(Qt.AlignmentFlag.AlignTop)
+        self.scroll.setWidget(self.body);layout.addWidget(self.scroll,1)
+
+    def eventFilter(self,watched,event):
+        if watched is self.scroll.viewport() and event.type()==QEvent.Type.Resize:self._fit_rows()
+        return super().eventFilter(watched,event)
+
+    def _fit_rows(self):
+        height=max(120,self.scroll.viewport().height()//3)
+        for card in self.cards.values():card.setFixedHeight(height)
+
+    def set_count(self,count):
+        row_count=(count+1)//2
+        for row in list(self.row_labels):
+            if row>=row_count:
+                label=self.row_labels.pop(row);self.grid.removeWidget(label);label.deleteLater()
+        for row in range(row_count):
+            if row not in self.row_labels:
+                label=QLabel(f'第 {row+1} 排');label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                label.setObjectName('mutedLabel');label.setMinimumWidth(46)
+                self.row_labels[row]=label;self.grid.addWidget(label,row,0)
+        for number in list(self.cards):
+            if number>count:
+                card=self.cards.pop(number);self.grid.removeWidget(card);card.hide();card.deleteLater()
+        for number in range(1,count+1):
+            if number not in self.cards:
+                card=PalletPhotoCard(number,self._image_view_factory)
+                card.selected.connect(self.selected);self.cards[number]=card
+                row,column=pallet_slot(number);self.grid.addWidget(card,row,column+1)
+        self._fit_rows()
+
+
+class MechCameraWorkspace(QObject):
+    selectionChanged=Signal(str,dict)
+    phaseChanged=Signal(str)
+    previewRequested=Signal()
+    simulationRequested=Signal()
+
+    def __init__(self,processor,image_view_factory,parent=None):
+        super().__init__(parent);self.processor=processor
+        self._scope=object();self._records={};self._jobs={};self._results={};self._received=set();self._selected_round=1
+        self._phase='pick'
+        self._preview_rows=None;self._preview_source=None;self._live_sync=([],None,3)
+        self._preview_epoch=None
+        self._preview_inference=set()
+        self._preview_generation={'pick':0,'place':0}
+        self._simulation_events=None;self._simulation_index=0;self._simulation_waiting=None;self._simulation_paused=False
+        self._simulation_timer=QTimer(self);self._simulation_timer.setSingleShot(True);self._simulation_timer.setInterval(700)
+        self._simulation_timer.timeout.connect(self.advance_simulation)
+        self.pages={}
+        for phase,title in (('pick','托盘插孔识别'),('place','货物动态监测')):
+            page=PalletStagePage(image_view_factory);page.selected.connect(self.select_round)
+            page.previewRequested.connect(self.previewRequested);page.previewEnded.connect(self.end_preview)
+            page.simulationRequested.connect(self.simulationRequested);page.pause_button.clicked.connect(self.toggle_simulation_pause)
+            self.pages[phase]=page
+            page.model_label.setText('识别模型：holes.pt' if phase=='pick' else '识别模型：direct.pt · 横向估算(mm)')
+            page.run_button.clicked.connect(lambda checked=False,p=phase:self.run_preview_algorithm(p))
+            page.material.currentIndexChanged.connect(lambda index,p=phase:self._material_changed(p))
+
+    @property
+    def preview_active(self):return self._preview_rows is not None
+
+    @property
+    def simulation_complete(self):
+        return self._simulation_events is not None and self._simulation_index==len(self._simulation_events) and self._simulation_waiting is None
+
+    def _begin_preview(self,source):
+        self._simulation_timer.stop();self._simulation_events=None;self._simulation_waiting=None;self._simulation_paused=False
+        if hasattr(self.processor,'cancel_mech_waiting'):self.processor.cancel_mech_waiting(preview_only=True)
+        self._preview_source=str(Path(source).resolve());self._preview_rows=[];self._preview_epoch=uuid.uuid4().hex
+        self._preview_inference=set()
+
+    @staticmethod
+    def _sample_row(number,sample,phases):
+        row=dict(pallet_id=number,run_id=None,round_no=number,_sample_preview=True,sample_bundle=sample)
+        for phase in phases:
+            row[phase+'_photo_path']=sample['photo_path'];row[phase+'_captured_at']=sample.get('captured_at')
+            pose=sample.get('capture_xyzr_mm_deg') or [None]*4
+            row.update({f'{phase}_capture_{axis}':v for axis,v in zip('xyzr',pose)})
+        return row
+
+    def show_preview(self,samples,*,source):
+        if not samples:raise ValueError('现场样本目录为空')
+        self._begin_preview(source)
+        for number,sample in enumerate(samples,1):
+            self._preview_rows.append(self._sample_row(number,sample,self.pages))
+        self.sync(*self._live_sync[:2],default_count=self._live_sync[2])
+
+    def start_simulation(self,samples,*,source):
+        if not samples:raise ValueError('模拟样本目录为空')
+        self._begin_preview(source)
+        self._preview_inference=set(self.pages)
+        self._simulation_events=[(phase,number,sample) for number,sample in enumerate(samples[:20],1) for phase in ('pick','place')]
+        self._simulation_index=0
+        self.advance_simulation()
+
+    def advance_simulation(self):
+        if self._simulation_events is None or self._simulation_paused or self._simulation_waiting is not None:return
+        if self._simulation_index>=len(self._simulation_events):self._update_simulation_controls();return
+        phase,number,sample=self._simulation_events[self._simulation_index]
+        self._simulation_index+=1;self._simulation_waiting=(phase,number)
+        fields=self._sample_row(number,sample,(phase,))
+        row=next((r for r in self._preview_rows if r['round_no']==number),None)
+        if row is None:self._preview_rows.append(fields)
+        else:row.update(fields)
+        self.sync(*self._live_sync[:2],default_count=self._live_sync[2])
+        # Arrivals update their own cards and jobs without moving the user's
+        # selected phase, row, or scroll position.
+        # Missing/invalid files must not stall the remaining simulated arrivals.
+        if (phase,number) not in self._jobs:self._finish_simulation_event((phase,number))
+
+    def toggle_simulation_pause(self):
+        if self._simulation_events is None or self.simulation_complete:return
+        self._simulation_paused=not self._simulation_paused
+        self._simulation_timer.stop()
+        if not self._simulation_paused and self._simulation_waiting is None:self._simulation_timer.start()
+        self._update_simulation_controls()
+
+    def _finish_simulation_event(self,key):
+        if self._simulation_events is None or self._simulation_waiting!=key:return
+        self._simulation_waiting=None
+        if not self._simulation_paused and not self.simulation_complete:self._simulation_timer.start()
+        self._update_simulation_controls()
+
+    def _update_simulation_controls(self):
+        for page in self.pages.values():
+            active=self._simulation_events is not None
+            page.pause_button.setVisible(active and not self.simulation_complete)
+            page.pause_button.setText('继续模拟' if self._simulation_paused else '暂停模拟')
+            page.run_button.setVisible(self.preview_active and (not active or self.simulation_complete))
+            page.material.setEnabled(not active or self.simulation_complete)
+            if active:
+                phase,number,_=self._simulation_events[max(0,self._simulation_index-1)]
+                state='完成' if self.simulation_complete else '已暂停' if self._simulation_paused else '模拟'
+                page.notice.setText(f'{state} {self._simulation_index}/{len(self._simulation_events)} · {pallet_position(number)} · '+('插孔识别' if phase=='pick' else '动态监测'))
+
+    def end_preview(self):
+        if not self.preview_active:return
+        self._simulation_timer.stop();self._simulation_events=None;self._simulation_waiting=None
+        if hasattr(self.processor,'cancel_mech_waiting'):self.processor.cancel_mech_waiting(preview_only=True)
+        self._preview_rows=None;self._preview_source=None
+        self._preview_inference=set()
+        self.sync(*self._live_sync[:2],default_count=self._live_sync[2])
+
+    @property
+    def phase(self):return self._phase
+
+    @property
+    def current_record(self):
+        record=dict(self._records.get(self._selected_round,{}))
+        record.update(camera_kind=self.phase,round_no=self._selected_round,
+                      photo_path=record.get(self.phase+'_photo_path') or '')
+        return record
+
+    @property
+    def current_path(self):return self.current_record['photo_path']
+
+    @property
+    def current_output(self):
+        from services.mech_field_samples import capture_context_signature
+        output=self._results.get((self.phase,self._selected_round),{})
+        record=self._records.get(self._selected_round,{})
+        try:
+            if output:
+                job=output['job']
+                if image_signature(job['path'])!=job['signature']:return {}
+                if job.get('context_signature')!=capture_context_signature(record,self.phase):return {}
+                if job.get('run_algorithm') and hasattr(self.processor,'mech_model_signature'):
+                    expected=self.processor.mech_model_signature(self.phase,self.pages[self.phase].material.currentData())
+                    if job.get('model_signature')!=expected:return {}
+                return output
+            if not self.preview_active:
+                from services.mech_capture_store import saved_prediction
+                expected=self.processor.mech_model_signature(self.phase,self.pages[self.phase].material.currentData()) if hasattr(self.processor,'mech_model_signature') else None
+                return saved_prediction(record,self.phase,expected_model=expected)
+        except (OSError,ValueError,KeyError):return {}
+        return {}
+
+    def set_phase(self,phase):
+        if phase not in self.pages:raise ValueError('拍照阶段必须为 pick/place')
+        if phase==self._phase:return
+        scroll=self.pages[self._phase].scroll.verticalScrollBar().value()
+        self._phase=phase;self.pages[phase].scroll.verticalScrollBar().setValue(scroll)
+        self.phaseChanged.emit(phase);self._emit_selection()
+
+    def shutdown(self):
+        self._simulation_timer.stop();self._simulation_events=None;self._simulation_waiting=None
+        for page in self.pages.values():page.close()
+
+    def _emit_selection(self):self.selectionChanged.emit(self.current_path,self.current_record)
+
+    def run_preview_algorithm(self,phase=None):
+        if not self.preview_active:return
+        if self._simulation_events is not None and not self.simulation_complete:return
+        phase=phase or self.phase
+        if hasattr(self.processor,'cancel_mech_waiting'):self.processor.cancel_mech_waiting(preview_only=True,phase=phase)
+        self._preview_generation[phase]+=1
+        self._preview_inference.add(phase)
+        self.sync(*self._live_sync[:2],default_count=self._live_sync[2])
+
+    def _material_changed(self,phase):
+        if self.preview_active:self._preview_inference.discard(phase)
+        self.sync(*self._live_sync[:2],default_count=self._live_sync[2])
+
+    def select_round(self,number,*,ensure_visible=False):
+        if number not in self.pages[self.phase].cards:return
+        self._selected_round=number
+        for page in self.pages.values():
+            for key,card in page.cards.items():card.set_selected(key==number)
+        if ensure_visible:
+            page=self.pages[self.phase];page.scroll.ensureWidgetVisible(page.cards[number],10,10)
+        self._emit_selection()
+
+    def receive_image(self,path):self._received.add(str(Path(path).resolve()))
+
+    def select_path(self,path):
+        target=Path(path).resolve();matches=[]
+        for number,record in self._records.items():
+            for phase in self.pages:
+                if record.get(phase+'_photo_path') and Path(record[phase+'_photo_path']).resolve()==target:
+                    matches.append((phase,number))
+        if len(matches)!=1:return False
+        phase,number=matches[0];self.set_phase(phase);self.select_round(number,ensure_visible=True);return True
+
+    def sync(self,rows,scope,*,default_count=3):
+        old_live_scope=self._live_sync[1]
+        if old_live_scope is not None and old_live_scope!=scope and hasattr(self.processor,'cancel_mech_waiting'):
+            self.processor.cancel_mech_waiting(scope=old_live_scope)
+        self._live_sync=(rows,scope,default_count)
+        if self.preview_active:rows=self._preview_rows;scope=('sample_preview',self._preview_source,self._preview_epoch)
+        if scope!=self._scope:
+            if self._scope!=self._live_sync[1] and hasattr(self.processor,'cancel_mech_waiting'):
+                self.processor.cancel_mech_waiting(scope=self._scope)
+            self._scope=scope;self._records={};self._jobs={};self._results={};self._selected_round=1
+            for page in self.pages.values():
+                for card in page.cards.values():card.clear()
+        records={}
+        for row in sorted(rows,key=lambda r:r.get('pallet_id') or 0):
+            number=pallet_number(row.get('round_no'))
+            if (self.preview_active or row.get('run_id')==scope) and number is not None:records[number]=dict(row)
+        self._records=records
+        count=max(24,pallet_number(default_count) or 1,max(records,default=0))
+        for page in self.pages.values():page.set_count(count)
+        if self._selected_round>count:self._selected_round=1
+        known={str(Path(row[phase+'_photo_path']).resolve()) for row in rows for phase in self.pages if row.get(phase+'_photo_path')}
+        self._received.difference_update(known)
+        active=set()
+        for number,record in records.items():
+            for phase,page in self.pages.items():
+                key=(phase,number);raw=record.get(phase+'_photo_path');card=page.cards[number]
+                if not raw:continue
+                path=Path(raw).resolve()
+                if not path.is_file():
+                    card.clear();card.state.setToolTip('照片文件不存在');continue
+                signature=image_signature(path);saved=record.get(phase+'_image_signature')
+                if saved and saved!=signature:
+                    card.clear();card.state.setText('照片已更新，需核对采集记录');continue
+                active.add(key)
+                run_algorithm=not self.preview_active or phase in self._preview_inference
+                material=page.material.currentData()
+                model_signature=(self.processor.mech_model_signature(phase,material)
+                    if run_algorithm and hasattr(self.processor,'mech_model_signature') else None)
+                from services.mech_field_samples import capture_context_signature
+                try:context=capture_context_signature(record,phase)
+                except (ValueError,OSError,TypeError) as exc:
+                    self._jobs.pop(key,None);self._results.pop(key,None);card.clear();card.image.setToolTip(str(exc));continue
+                generation=self._preview_generation[phase] if self.preview_active else 0
+                identity=(scope,record.get('pallet_id'),number,phase,str(path),signature,run_algorithm,material,model_signature,context,generation)
+                if self._jobs.get(key,{}).get('identity')==identity:continue
+                job=dict(device='mech',phase=phase,round_no=number,run_id=scope,path=str(path),
+                    signature=signature,identity=identity,token=uuid.uuid4().hex,record=dict(record,camera_kind=phase,photo_path=str(path)),
+                    run_algorithm=run_algorithm,material=material,model_signature=model_signature,context_signature=context)
+                job['focus_edge']=monitoring_edge(number) if phase=='place' else None
+                if record.get(phase+'_algorithm_image_signature')==signature and record.get(phase+'_algorithm_model_signature')==model_signature:
+                    try:
+                        saved_result=json.loads(record.get(phase+'_algorithm_result_json') or '{}')
+                        if saved_result.get('prediction'):job['cached_prediction']=saved_result['prediction']
+                    except (ValueError,TypeError):pass
+                self._jobs[key]=job;self._results.pop(key,None);card.clear();card.state.setText('读取中')
+                self.processor.submit(job)
+        for key in set(self._jobs)-active:
+            self._jobs.pop(key,None);self._results.pop(key,None)
+        for phase,page in self.pages.items():
+            for number,card in page.cards.items():
+                if (phase,number) not in active and not records.get(number,{}).get(phase+'_photo_path'):card.clear()
+            page.live_button.setVisible(self.preview_active)
+            page.run_button.setVisible(self.preview_active)
+            page.notice.setText('现场样本预览 · 临时排位，不保存' if self.preview_active else
+                '已收到图像，等待对应排位和拍照阶段' if self._received else '从车头向车尾 · 先右后左')
+        self.select_round(self._selected_round)
+        if self._simulation_waiting is not None and self._simulation_waiting not in self._jobs:
+            self._finish_simulation_event(self._simulation_waiting)
+        self._update_simulation_controls()
+
+    def on_processed(self,payload,image):
+        job=payload['job'];key=(job.get('phase'),job.get('round_no'))
+        if self._jobs.get(key,{}).get('token')!=job.get('token'):return
+        try:unchanged=image_signature(job['path'])==job['signature']
+        except OSError:unchanged=False
+        if not unchanged:
+            self._jobs.pop(key,None);self._results.pop(key,None)
+            card=self.pages[key[0]].cards[key[1]];card.clear();card.state.setText('照片已更新，需核对采集记录')
+            self._finish_simulation_event(key)
+            return
+        from services.mech_field_samples import capture_context_signature
+        try:context=capture_context_signature(self._records.get(key[1],{}),key[0])
+        except (ValueError,OSError,TypeError):context=None
+        if job.get('context_signature')!=context:
+            self._jobs.pop(key,None);self._results.pop(key,None)
+            self.pages[key[0]].cards[key[1]].clear();self._finish_simulation_event(key);return
+        self._results[key]=payload
+        card=self.pages[key[0]].cards[key[1]];card.image.source_path=job['path'];card.image.source_signature=job['signature'];card.image.set_image(image)
+        prediction=payload.get('prediction') or {}
+        state={'success':'识别完成','review':'需复核','partial':'部分结果','failed':'未识别'}.get(prediction.get('status'),'')
+        card.state.setText('读取失败' if payload.get('error') else state)
+        card.state.setToolTip(payload.get('error') or prediction.get('failure_reason') or job['path'])
+        card.image.setToolTip(card.state.toolTip()+'；双击放大')
+        if key==(self.phase,self._selected_round):self._emit_selection()
+        self._finish_simulation_event(key)
+
+
+class PoseCoordinatesGrid(QWidget):
+    """One XYZR pose; no corner or pallet numbering in the numeric row."""
+    def __init__(self,parent=None,*,axes='XYZR'):
+        super().__init__(parent);self.axes=tuple(axes);self.display_values=('---',)*len(self.axes);self.setFixedHeight(54)
+        self.setToolTip('XYZ：mm；R：度' if 'R' in self.axes else 'XYZ：mm')
+
+    def sizeHint(self):return QSize(160,54)
+
+    def set_pose(self,pose):
+        values=list(pose or [])[:len(self.axes)];values+=[None]*(len(self.axes)-len(values))
+        def fmt(value):
+            try:return f'{float(value):g}' if value is not None and isfinite(float(value)) else '---'
+            except (ValueError,TypeError,OverflowError):return '---'
+        self.display_values=tuple(map(fmt,values));self.update()
+
+    def paintEvent(self,event):
+        painter=QPainter(self);font=self.font();font.setPixelSize(15)
+        width=self.width()/len(self.axes);height=self.height()/2
+        longest=max(self.display_values,key=len)
+        while font.pixelSize()>8 and QFontMetricsF(font).horizontalAdvance(longest)>width-4:font.setPixelSize(font.pixelSize()-1)
+        painter.setFont(font)
+        for row,values in enumerate((self.axes,self.display_values)):
+            for column,text in enumerate(values):
+                rect=QRectF(column*width,row*height,width,height)
+                painter.fillRect(rect,QColor('#edf1f5' if row==0 else '#ffffff'))
+                painter.setPen(QColor('#e0e6ec'));painter.drawRect(rect)
+                painter.setPen(QColor('#536172' if row==0 else '#28323e'));painter.drawText(rect,Qt.AlignmentFlag.AlignCenter,text)

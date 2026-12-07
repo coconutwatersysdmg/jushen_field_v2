@@ -19,25 +19,14 @@ from typing import Any
 
 from PySide6.QtCore import QObject, Signal
 
-import simulator
-from config import (ACK_WAIT_SLICE_S, FLOW_USE_REAL_ALGORITHM, OFFLINE_COMPARE,
-                    PALLET_PAUSE_MS, STEP_PAUSE_MS, VEHICLE_PAUSE_MS)
+from config import (ACK_WAIT_SLICE_S, OFFLINE_COMPARE)
 from db200 import SimulatedDB200
 from storage import Database, now_text
-
-# 现场/模拟开关（config.FLOW_USE_REAL_ALGORITHM）：
-#   关（默认）→ simulator.fake_* 本机演练；开 → flow_algorithms 真调已迁移算法。
-# 只切换雷达/海康角点/梅卡插孔三块识别；放货等 PLC 动作不在开关范围内。
-if FLOW_USE_REAL_ALGORITHM:
-    import flow_algorithms as _algo
-else:
-    _algo = simulator
-
 
 STEPS: list[tuple[str, str]] = [
     ("S1", "① 开始一辆车装车，选择车型"),
     ("S2", "② 雷达扫描车底板（每车一次）"),
-    ("S3", "③ 计算粗角点与海康引导坐标（每车一次）"),
+    ("S3", "③ 粗角点与现场海康引导坐标（每车一次）"),
     ("S4", "④ PLC 到位，海康相机拍照（每车一次）"),
     ("S5", "⑤ 海康图像算四角点（每车一次）"),
     ("S6", "⑥ 梅卡相机拍托盘插孔（每托盘）"),
@@ -123,6 +112,19 @@ class FlowEngine(QObject):
             self.step_detail[key] = detail
         self.stepChanged.emit(key, status, self.step_detail.get(key, ""))
 
+    def _wait_site_guidance(self, measure_id: int, corner_count: int):
+        """Wait for an explicitly associated site packet; never derive guidance."""
+        self._step('S3','等待','待现场提供海康引导坐标')
+        while self._gate():
+            rows=self.db.fetch('radar_measure',where='measure_id=%s',params=(measure_id,),limit=1)
+            reference=(rows[0].get('reference_result_json') if rows else None) or {}
+            if isinstance(reference,str):reference=json.loads(reference)
+            guide=reference.get('hik_guide_plc_coordinates')
+            if isinstance(guide,list) and len(guide)==corner_count:
+                return guide
+            self.stop_event.wait(.2)
+        return None
+
     def _transfer(self, group: str, step_code: str, payload: dict[str, Any],
                   run_id: int, pallet_id: int | None = None) -> bool:
         # 离线对比：结果只留本地记录，不写 DB200、也不等 PLC ACK。
@@ -170,206 +172,166 @@ class FlowEngine(QObject):
         self._log(f"收到 {group} 接收数据，解析结果={rec.parse_status}（不挡流程）")
         return True
 
+    def _wait_record(self, table, where, params, ready, *, latest_only=False):
+        """Consume a real result bound to this workflow; never create sample input."""
+        keys = {'radar_measure': 'measure_id', 'hik_photo': 'photo_id',
+                'pallet_task': 'pallet_id', 'verticality_check': 'check_id'}
+        while self._gate():
+            rows = self.db.fetch(table, where=where, params=params,
+                                 order=keys[table] + ' DESC', limit=1 if latest_only else 30)
+            for row in (rows[:1] if latest_only else rows):
+                if ready(row):
+                    return row
+            self.stop_event.wait(.2)
+        return None
+
+    @staticmethod
+    def _world_ready(row, prefix='result_'):
+        from math import isfinite
+        try:
+            return all(isfinite(float(row[prefix + axis])) for axis in 'xyz')
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return False
+
+    def _required_record(self, table, where, params, ready, *, latest_only=False):
+        row = self._wait_record(table, where, params, ready, latest_only=latest_only)
+        if row is None:
+            raise InterruptedError('流程已停止')
+        return row
+
+    def _wait_corner_result(self, run_id, corner_no):
+        return self._required_record('hik_photo', 'run_id=%s AND corner_no=%s', (run_id, corner_no),
+            lambda r: r.get('pose_status') == 'completed' and r.get('world_coordinate_frame') == 'world'
+            and self._world_ready(r), latest_only=True)
+
+    def _send_result(self, group, step, payload, run_id, pallet_id=None):
+        if not self._transfer(group, step, payload, run_id, pallet_id):
+            raise InterruptedError('流程已停止')
+
+    @staticmethod
+    def _pick_result_ready(record):
+        from services.mech_capture_store import saved_prediction
+        result=saved_prediction(record,'pick');world=result.get('world_result') or {}
+        if not (result.get('prediction') or {}).get('success') or not world.get('world_ready') or world.get('unit')!='mm' or world.get('coordinate_frame')!='plc_base':return False
+        xyz=world.get('world_xyz_mm')
+        return (FlowEngine._world_ready(record,'pick_result_') and isinstance(xyz,list) and len(xyz)==3
+            and all(abs(float(record['pick_result_'+a])-float(xyz[i]))<1e-6 for i,a in enumerate('xyz')))
+
     def _run(self, vehicle_type: str, corner_count: int,
              pallet_count: int, vehicle_count: int) -> None:
+        run_id = None
         try:
             for vi in range(1, vehicle_count + 1):
                 if not self._gate():
                     break
                 for key, _ in STEPS:
-                    self._step(key, "等待")
-                self._log(f"===== 第 {vi}/{vehicle_count} 辆车开始 =====")
-
-                # ① 建车次，选车型
-                if not self._gate():
-                    break
-                self._step("S1", "进行中", f"车型={vehicle_type}")
-                run_id = self.db.insert("vehicle_run", {
-                    "vehicle_type": vehicle_type,
-                    "plate_no": f"模拟-{vi:03d}",
-                    "start_time": now_text(),
-                    "status": "进行中",
+                    self._step(key, '等待')
+                self._step('S1', '进行中', f'车型={vehicle_type}')
+                run_id = self.db.insert('vehicle_run', {
+                    'vehicle_type': vehicle_type, 'start_time': now_text(), 'status': '进行中',
                 })
                 self.current_run_id = run_id
-                self.db.set_state("current_run_id", run_id)
-                self._pause_ms(STEP_PAUSE_MS)
-                self._step("S1", "完成", f"run_id={run_id}，车型={vehicle_type}")
-                self.resultReady.emit("S1")
+                self.db.set_state('current_run_id', run_id)
+                self._step('S1', '完成', f'流程编号={run_id}')
+                self.resultReady.emit('S1')
 
-                # ② 雷达扫描
-                if not self._gate():
-                    break
-                self._step("S2", "进行中", "采集原始点云")
-                radar = _algo.fake_radar(vehicle_type, corner_count)
-                radar_row = {k: v for k, v in radar.items() if not k.startswith("_")}
-                measure_id = self.db.insert("radar_measure", {"run_id": run_id, **radar_row})
-                self.resultReady.emit("S2")
-                radar_payload = {
-                    "角点坐标": radar["corners_json"],
-                    "底板长": radar["length"], "底板宽": radar["width"], "底板高": radar["height"],
-                    "单板/高低板": "高低板" if radar["high_low_board_flag"] else "平板",
-                    "有无前挡板": radar["has_front_baffle"], "有无垫木": radar["has_dunnage"],
-                    "偏转角度": radar["deflection_angle"],
-                    "人工补偿": {"AxE1": radar["comp_axe1"], "AxE2": radar["comp_axe2"], "Ay": radar["comp_ay"]},
-                }
-                if not self._transfer("RADAR", "S2-雷达测量", radar_payload, run_id):
-                    break
-                self._pause_ms(STEP_PAUSE_MS)
-                self._step("S2", "完成", f"measure_id={measure_id}，结果已记录")
+                self._step('S2', '等待', '等待本流程真实雷达点云处理完成')
+                radar = self._required_record('radar_measure', 'run_id=%s', (run_id,),
+                    lambda r: r.get('processing_status') == 'completed' and bool(r.get('corners_json')))
+                measure_id = radar['measure_id']
+                corners = json.loads(radar['corners_json']) if isinstance(radar['corners_json'], str) else radar['corners_json']
+                count = len(corners) if len(corners) in (4, 8) else corner_count
+                self._send_result('RADAR', 'S2-雷达测量', {
+                    '角点坐标': corners, '底板长': radar.get('length'),
+                    '底板宽': radar.get('width'), '底板高': radar.get('height'),
+                    '单板/高低板': radar.get('high_low_board_flag'),
+                    '有无前挡板': radar.get('has_front_baffle'), '有无垫木': radar.get('has_dunnage'),
+                    '偏转角度': radar.get('deflection_angle'),
+                }, run_id)
+                self._step('S2', '完成', f'测量记录={measure_id}')
+                self.resultReady.emit('S2')
 
-                # ③ 粗角点与海康引导坐标
-                if not self._gate():
-                    break
-                self._step("S3", "进行中", "由点云计算引导坐标")
-                self.db.update("radar_measure", "measure_id", measure_id, {
-                    "rough_corners_json": radar["rough_corners_json"],
-                    "hik_guide_json": radar["hik_guide_json"],
-                    "manual_compensation_json": radar["manual_compensation_json"],
-                    "measured_at": now_text(),
-                })
-                self._pause_ms(STEP_PAUSE_MS)
-                self._step("S3", "完成", f"生成 {corner_count} 组海康引导坐标")
-                self.resultReady.emit("S3")
+                guide = self._wait_site_guidance(measure_id, count)
+                if guide is None:
+                    raise InterruptedError('流程已停止')
+                self._step('S3', '完成', f'收到现场 {count} 组海康引导坐标')
+                self.resultReady.emit('S3')
 
-                # ④ + ⑤ 海康逐角点拍照与解算
-                self._step("S4", "进行中", f"0/{corner_count} 角点")
-                self._step("S5", "进行中", f"0/{corner_count} 角点")
-                guide = radar["_guide"]
-                for ci in range(1, corner_count + 1):
-                    if not self._gate():
-                        break
+                for ci in range(1, count + 1):
                     self.current_corner = ci
-                    self.progress.emit(vi, 0, ci, corner_count)
-                    self._step("S4", "进行中", f"PLC 到位，拍照角点 {ci}/{corner_count}")
-                    hik = _algo.fake_hik_corner(run_id, ci, guide[ci - 1])
-                    photo_id = self.db.insert("hik_photo", hik)
-                    self.resultReady.emit("S4")
-                    self._pause_ms(STEP_PAUSE_MS)
-                    self._step("S5", "进行中", f"由图像算角点 {ci}/{corner_count}")
-                    capture = [hik["capture_x"], hik["capture_y"], hik["capture_z"], hik["capture_r"]]
-                    result = [hik["result_x"], hik["result_y"], hik["result_z"], hik["result_r"]]
-                    self.db.update("hik_photo", "photo_id", photo_id, {
-                        "result_x": result[0], "result_y": result[1],
-                        "result_z": result[2], "result_r": result[3],
-                    })
-                    self.resultReady.emit("S5")
-                    payload = {"角点编号": ci, "拍照位PLC坐标": capture, "角点PLC坐标": result}
-                    if not self._transfer("VISION_CORNER", f"S4-S5-角点{ci}", payload, run_id):
-                        break
-                    self._pause_ms(STEP_PAUSE_MS)
-                else:
-                    self._step("S4", "完成", f"{corner_count}/{corner_count} 角点拍照完成")
-                    self._step("S5", "完成", f"{corner_count}/{corner_count} 角点解算完成")
-                if self.stop_event.is_set():
-                    break
+                    self.progress.emit(vi, 0, ci, count)
+                    self._step('S4', '等待', f'等待 P{ci} 实拍图像与实际 PLC 拍照位')
+                    photo = self._required_record('hik_photo', 'run_id=%s AND corner_no=%s', (run_id, ci),
+                        lambda r: bool(r.get('photo_path')), latest_only=True)
+                    self._step('S4', '进行中', f'已收到 P{ci} 图像')
+                    self._step('S5', '等待', f'等待 P{ci} 世界坐标解算完成')
+                    photo = self._wait_corner_result(run_id, ci)
+                    self._send_result('VISION_CORNER', f'S4-S5-角点{ci}', {
+                        '角点编号': ci,
+                        '拍照位PLC坐标': [photo.get('capture_' + a) for a in 'xyzr'],
+                        '角点世界坐标': [photo['result_' + a] for a in 'xyz'],
+                    }, run_id)
+                    self.resultReady.emit('S5')
+                self._step('S4', '完成', f'{count} 个角点照片已记录')
+                self._step('S5', '完成', f'{count} 个角点世界坐标已记录')
 
-                # ⑥~⑩ 托盘循环
                 for pi in range(1, pallet_count + 1):
-                    if not self._gate():
-                        break
                     self.current_pallet = pi
-                    self.progress.emit(vi, pi, corner_count, corner_count)
+                    self.progress.emit(vi, pi, count, count)
+                    self._step('S6', '等待', f'等待第 {pi} 个实际插孔采集记录')
+                    pick = self._required_record('pallet_task', 'run_id=%s AND round_no=%s', (run_id, pi),
+                        lambda r: bool(r.get('pick_photo_path')))
+                    pallet_id = pick['pallet_id']
+                    self._step('S6', '完成', f'托盘记录={pallet_id}')
+                    self.resultReady.emit('S6')
+                    self._step('S7', '等待', '等待插孔算法输出实际三维插取坐标')
+                    pick = self._required_record('pallet_task', 'pallet_id=%s', (pallet_id,),
+                        self._pick_result_ready)
+                    self._send_result('VISION_FORK', f'S7-插取{pi}', {
+                        '托盘': pi, '拍照时PLC坐标': [pick.get('pick_capture_' + a) for a in 'xyzr'],
+                        '算法插取坐标': [pick['pick_result_' + a] for a in 'xyz'],
+                    }, run_id, pallet_id)
+                    self._step('S7', '完成', '实际插取坐标已记录')
+                    self.resultReady.emit('S7')
 
-                    # ⑥ 拍插孔
-                    self._step("S6", "进行中", f"第 {pi}/{pallet_count} 托盘")
-                    pick = _algo.fake_mech_pick(run_id, pi)
-                    pallet_id = self.db.insert("pallet_task", {"run_id": run_id, **pick})
-                    self.resultReady.emit("S6")
-                    self._pause_ms(STEP_PAUSE_MS)
-                    self._step("S6", "完成", f"pallet_id={pallet_id}")
+                    self._step('S8', '等待', '等待现场 PLC 插取及放货完成反馈')
+                    self._required_record('pallet_task', 'pallet_id=%s', (pallet_id,), lambda r: bool(r.get('pick_done')))
+                    self._step('S8', '完成', '收到现场完成反馈')
+                    self.resultReady.emit('S8')
+                    self._step('S9', '等待', '等待实际放货后图像及 PLC 拍照位')
+                    placed = self._required_record('pallet_task', 'pallet_id=%s', (pallet_id,),
+                        lambda r: bool(r.get('place_photo_path')) and self._world_ready(r, 'place_capture_')
+                        and r.get('place_capture_r') is not None)
+                    self._send_result('VISION_FORK', f'S9-放货拍照{pi}', {
+                        '托盘': pi, '放货后叉臂拍照位PLC坐标': [placed['place_capture_' + a] for a in 'xyzr'],
+                    }, run_id, pallet_id)
+                    self._step('S9', '完成', '实际放货后照片已记录')
+                    self.resultReady.emit('S9')
+                    self._step('S10', '等待', '等待货物动态监测算法结果，未接入时保持等待')
+                    self._required_record('pallet_task', 'pallet_id=%s', (pallet_id,),
+                        lambda r: bool(r.get('deviation_json')) and bool(r.get('finished_at')))
+                    check = self._required_record('verticality_check', 'run_id=%s AND pallet_id=%s', (run_id, pallet_id),
+                        lambda r: r.get('center_deflect_0') is not None and r.get('center_deflect_1') is not None)
+                    self._send_result('VERTICALITY', f'S10-垂直度{pi}', {
+                        '托盘': pi, '中心点偏转0(mm)': check['center_deflect_0'],
+                        '中心点偏转1(mm)': check['center_deflect_1'],
+                    }, run_id, pallet_id)
+                    self._step('S10', '完成', '实际监测结果已记录')
+                    self.resultReady.emit('S10')
 
-                    # ⑦ 算插取坐标 + 下传
-                    if not self._gate():
-                        break
-                    self._step("S7", "进行中", f"第 {pi}/{pallet_count} 托盘")
-                    payload = {
-                        "托盘": pi,
-                        "拍照时PLC坐标": [pick["pick_capture_x"], pick["pick_capture_y"],
-                                     pick["pick_capture_z"], pick["pick_capture_r"]],
-                        "算法插取坐标": [pick["pick_result_x"], pick["pick_result_y"],
-                                     pick["pick_result_z"], pick["pick_result_r"]],
-                    }
-                    if not self._transfer("VISION_FORK", f"S7-插取{pi}", payload, run_id, pallet_id):
-                        break
-                    self._pause_ms(STEP_PAUSE_MS)
-                    self._step("S7", "完成", "插取坐标已记录")
-                    self.resultReady.emit("S7")
-
-                    # ⑧ 插取 + PLC 放货（模拟）
-                    if not self._gate():
-                        break
-                    self._step("S8", "进行中", f"第 {pi}/{pallet_count} 托盘插取并放货")
-                    place = simulator.fake_mech_place(run_id, pi)
-                    self.db.update("pallet_task", "pallet_id", pallet_id, {
-                        "pick_done": 1,
-                        "place_plc_json": place["place_plc_json"],
-                    })
-                    self.resultReady.emit("S8")
-                    self._pause_ms(STEP_PAUSE_MS)
-                    self._step("S8", "完成", "插取完成，叉臂已到放货位")
-
-                    # ⑨ 放货后拍照 + 下传
-                    if not self._gate():
-                        break
-                    self._step("S9", "进行中", f"第 {pi}/{pallet_count} 托盘放货后拍照")
-                    self.db.update("pallet_task", "pallet_id", pallet_id, {
-                        "place_capture_x": place["place_capture_x"],
-                        "place_capture_y": place["place_capture_y"],
-                        "place_capture_z": place["place_capture_z"],
-                        "place_capture_r": place["place_capture_r"],
-                        "place_photo_path": place["place_photo_path"],
-                    })
-                    self.resultReady.emit("S9")
-                    payload = {
-                        "托盘": pi,
-                        "放货后叉臂拍照位PLC坐标": [place["place_capture_x"], place["place_capture_y"],
-                                            place["place_capture_z"], place["place_capture_r"]],
-                    }
-                    if not self._transfer("VISION_FORK", f"S9-放货拍照{pi}", payload, run_id, pallet_id):
-                        break
-                    self._pause_ms(STEP_PAUSE_MS)
-                    self._step("S9", "完成", "放货后照片已留底")
-
-                    # ⑩ 实际位置与偏差 + 垂直度
-                    if not self._gate():
-                        break
-                    self._step("S10", "进行中", f"第 {pi}/{pallet_count} 托盘")
-                    self.db.update("pallet_task", "pallet_id", pallet_id, {
-                        "actual_pose_json": place["actual_pose_json"],
-                        "deviation_json": place["deviation_json"],
-                        "finished_at": now_text(),
-                    })
-                    check_id = self.db.insert("verticality_check", {
-                        "run_id": run_id,
-                        "pallet_id": pallet_id,
-                        "center_deflect_0": place["center_deflect_0"],
-                        "center_deflect_1": place["center_deflect_1"],
-                        "captured_at": now_text(),
-                    })
-                    self.resultReady.emit("S10")
-                    payload = {
-                        "托盘": pi,
-                        "中心点偏转0(mm)": place["center_deflect_0"],
-                        "中心点偏转1(mm)": place["center_deflect_1"],
-                    }
-                    if not self._transfer("VERTICALITY", f"S10-垂直度{pi}", payload, run_id, pallet_id):
-                        break
-                    self._pause_ms(PALLET_PAUSE_MS)
-                    self._step("S10", "完成", f"check_id={check_id}，偏差={place['_deviation']} mm")
-                    self._log(f"第 {pi}/{pallet_count} 托盘装车完成")
-
-                # 收车
-                self.db.update("vehicle_run", "run_id", run_id, {
-                    "end_time": now_text(),
-                    "status": "已完成",
-                })
-                self._log(f"第 {vi}/{vehicle_count} 辆车装车完成")
-                self._pause_ms(VEHICLE_PAUSE_MS)
-
-            self._log("全部车辆流程结束")
+                self.db.update('vehicle_run', 'run_id', run_id, {'end_time': now_text(), 'status': '已完成'})
+                self._log(f'流程 {run_id} 已完成')
+                run_id = None
+        except InterruptedError:
+            if run_id is not None:
+                self.db.update('vehicle_run', 'run_id', run_id, {'end_time': now_text(), 'status': '已停止'})
+            self._log('流程已停止；实际采集记录保留')
         except Exception as exc:
-            self._log(f"流程异常：{type(exc).__name__}: {exc}")
+            if run_id is not None:
+                self.db.update('vehicle_run', 'run_id', run_id, {'status': '异常'})
+            self._log(f'流程异常：{type(exc).__name__}: {exc}')
         finally:
             self.running = False
             self.current_run_id = None
+            self.db.set_state('current_run_id', None)
             self.finished.emit()

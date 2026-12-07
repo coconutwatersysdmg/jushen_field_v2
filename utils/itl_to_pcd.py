@@ -20,8 +20,8 @@ from pathlib import Path
 import numpy as np
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-CONFIG_PATH = PROJECT_ROOT / "radar_config" / "itl_conversion.ini"
-TABLE_PATH = PROJECT_ROOT / "radar_config" / "itl_sensor_compensation.json"
+CONFIG_PATH = PROJECT_ROOT / "lidar_config" / "itl_conversion.ini"
+TABLE_PATH = PROJECT_ROOT / "lidar_config" / "itl_sensor_compensation.json"
 FRAME_BYTES = 2980
 RANGES_PER_FRAME = 1441
 VENDOR_PI = 3.141592653

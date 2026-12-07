@@ -18,7 +18,7 @@ from utils.measurement_rounding import round_measurement
 from services.vehicle_attribute_display import vehicle_attribute_summary
 from typing import Any, Dict, Mapping, Optional
 
-from vision_config.system_config import get_system_config
+from lidar.system_config import get_system_config
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -44,7 +44,7 @@ class PointCloudProcessingService:
         progress_callback=None,
     ) -> None:
         # config_path 保留仅为兼容旧调用；配置已改为 config/system_config.py
-        self.config_path = Path(config_path) if config_path else PROJECT_ROOT / "vision_config" / "system_config.py"
+        self.config_path = Path(config_path) if config_path else PROJECT_ROOT / "lidar" / "system_config.py"
         self.system_config = get_system_config()
         pc_cfg = self.system_config.get("point_cloud", {}) if isinstance(self.system_config, dict) else {}
 
@@ -313,8 +313,11 @@ class PointCloudProcessingService:
 
         output_dir = self._create_result_dir(result_tag or path.stem)
         pipeline = self._ensure_pipeline()
+        from services.lidar_runtime import DemoPreempted
         try:
             record = pipeline.process_file(path, output_dir)
+        except DemoPreempted:
+            raise
         except Exception as exc:
             raise RuntimeError(f"雷达点云处理失败：{type(exc).__name__}: {exc}") from exc
 

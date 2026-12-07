@@ -1,55 +1,54 @@
 # -*- coding: utf-8 -*-
-"""现场工控机界面：左侧流程 / 中间多 tab（数字孪生+数据）/ 右侧 DB200 / 底部日志。
-
-中间 tab 沿用老现场程序的 6 页结构；收到 PCD 或相机图像时自动跳到对应页。
-"""
+"""Native workbench: process and DB200 / visualization / contextual comparison."""
 from __future__ import annotations
 
 import json
-import time
+from math import isfinite
 from pathlib import Path
 
-from PySide6.QtCore import QPointF, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QColor, QFont, QPainter, QPixmap
+from PySide6.QtCore import Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QColor
 from PySide6.QtQuickWidgets import QQuickWidget
 from PySide6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QComboBox, QGroupBox, QHBoxLayout, QHeaderView, QLabel,
-    QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit, QPushButton,
+    QAbstractItemView, QComboBox, QGroupBox, QHBoxLayout, QHeaderView, QLabel,
+    QFileDialog, QMainWindow, QMessageBox, QPlainTextEdit, QPushButton,
     QRadioButton, QSpinBox, QSplitter, QStackedWidget, QTabBar, QTableWidget,
     QTableWidgetItem, QTableWidgetSelectionRange, QToolButton, QVBoxLayout, QWidget,
 )
 
 from twin.theme import twin_clear_color
 from twin.twin_bridge import TwinBridge
-from config import (AUTO_SWITCH_TAB, DEFAULT_CORNER_COUNT,
-                    DEFAULT_PALLET_COUNT, DEFAULT_VEHICLE_COUNT, MODE_LABEL,
-                    RUNTIME_MODE)
+from config import (DEFAULT_CORNER_COUNT,
+                    DEFAULT_PALLET_COUNT, DEFAULT_VEHICLE_COUNT, MODE_LABEL)
 from db200 import create_gateway
 from flow import STEPS, FlowEngine
-from radar_monitor import RadarMonitor
+from lidar_monitor import LidarMonitor
 try:
-    from radar_workspace import RadarWorkspace
+    from lidar_workspace import LidarWorkspace
 except Exception as _radar_view_import_exc:  # 缺 vtk 时退化为原有二维预览
-    RadarWorkspace = None
+    LidarWorkspace = None
 from storage import Database
+from lidar.records import build_result_fields
 from twin_state import build_state
-from utils.pcd_preview import render_cloudcompare_view
+from ui_style import WORKBENCH_STYLE, interface_font
+from coordinate_grid import CornerCoordinatesGrid
+from camera_workspace import CameraWorkspace
+from services.camera_capture_store import CameraCaptureStore
+from services.mech_capture_store import MechCaptureStore
+from mech_camera_workspace import PoseCoordinatesGrid,pallet_position
 
 QML_FILE = Path(__file__).resolve().parent / "twin" / "qml" / "TwinScene.qml"
-CENTER_TABS = ("数字孪生", "实时雷达", "本流程相机", "板面数据", "角点作业", "托盘循环", "下传记录")
+CENTER_TABS = ("数字孪生", "实时雷达", "角点精定位", "托盘插孔识别", "货物动态监测", "下传记录")
 # 左侧步骤 → 中间 tab（CENTER_TABS 的下标），点步骤时直接跳过去看结果
 STEP_TAB_INDEX = {
-    "S1": 3,   # 板面数据
-    "S2": 1,   # 实时雷达
-    "S3": 3,   # 板面数据
-    "S4": 2,   # 本流程相机
-    "S5": 4,   # 角点作业
-    "S6": 2,   # 本流程相机
-    "S7": 5,   # 托盘循环
-    "S8": 5,   # 托盘循环
-    "S9": 2,   # 本流程相机
-    "S10": 5,  # 托盘循环
+    "S1": 0, "S2": 1, "S3": 1, "S4": 2, "S5": 2,
+    "S6": 3, "S7": 3, "S8": 3, "S9": 4, "S10": 4,
 }
+STEP_DISPLAY_NAMES = (
+    '① 开始装车 / 选择车型', '② 雷达扫描车板', '③ 粗角点 / 现场引导',
+    '④ 海康相机拍照', '⑤ 海康四角点解算', '⑥ 梅卡插孔拍照',
+    '⑦ 插孔坐标解算', '⑧ 插取与 PLC 放货', '⑨ 放货后拍照', '⑩ 货物位置与偏差',
+)
 
 
 class CenterStage(QWidget):
@@ -58,139 +57,6 @@ class CenterStage(QWidget):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self.resized.emit()
-
-
-class PointCloudView(QLabel):
-    """点云预览：左键拖拽旋转、右键/中键拖拽平移、滚轮缩放、双击复位。"""
-
-    rotateRequested = Signal(float, float, bool)  # delta_az, delta_el, final
-    resetRequested = Signal()
-
-    def __init__(self, text: str = ""):
-        super().__init__(text)
-        self._source = QPixmap()
-        self._base = QPixmap()
-        self._base_key = None
-        self._zoom = 1.0
-        self._offset = QPointF(0, 0)
-        self._drag = None
-        self._last_rotate_emit = 0.0
-        self.setMouseTracking(True)
-        self.setCursor(Qt.CursorShape.OpenHandCursor)
-
-    # QLabel 接口保持兼容，内部自己绘制变换后的图像
-    def setText(self, text: str) -> None:
-        self._source = QPixmap()
-        self._base = QPixmap()
-        super().setText(text)
-        self.update()
-
-    def setPixmap(self, pixmap: QPixmap) -> None:
-        if pixmap is None or pixmap.isNull():
-            self.setText("尚无点云数据")
-            return
-        self._source = pixmap
-        self._base = QPixmap()
-        self._base_key = None
-        super().setPixmap(QPixmap())
-        self.update()
-
-    def reset_transform(self) -> None:
-        self._zoom = 1.0
-        self._offset = QPointF(0, 0)
-        self.update()
-
-    def _base_pixmap(self) -> QPixmap:
-        if self._source.isNull():
-            return QPixmap()
-        key = (self.width(), self.height())
-        if self._base_key != key or self._base.isNull():
-            self._base = self._source.scaled(
-                self.width(), self.height(),
-                Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation,
-            )
-            self._base_key = key
-        return self._base
-
-    def paintEvent(self, event) -> None:
-        if self._source.isNull():
-            super().paintEvent(event)
-            return
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-        painter.fillRect(self.rect(), QColor("#1c2026"))
-        base = self._base_pixmap()
-        if base.isNull():
-            return
-        w = max(1, int(base.width() * self._zoom))
-        h = max(1, int(base.height() * self._zoom))
-        draw = base.scaled(w, h, Qt.AspectRatioMode.IgnoreAspectRatio,
-                           Qt.TransformationMode.SmoothTransformation)
-        cx = self.width() / 2.0 + self._offset.x()
-        cy = self.height() / 2.0 + self._offset.y()
-        painter.drawPixmap(int(cx - draw.width() / 2), int(cy - draw.height() / 2), draw)
-
-    def mousePressEvent(self, event) -> None:
-        if self._source.isNull():
-            return
-        self._drag = {"pos": event.position(), "button": event.button()}
-        self.setCursor(Qt.CursorShape.ClosedHandCursor)
-        event.accept()
-
-    def mouseMoveEvent(self, event) -> None:
-        if not self._drag:
-            return
-        pos = event.position()
-        last = self._drag["pos"]
-        dx, dy = pos.x() - last.x(), pos.y() - last.y()
-        if self._drag["button"] == Qt.MouseButton.LeftButton:
-            now = time.monotonic()
-            if now - self._last_rotate_emit >= 0.10:
-                self._last_rotate_emit = now
-                self.rotateRequested.emit(dx * 0.35, -dy * 0.35, False)
-                self._drag["pos"] = pos
-        else:
-            self._offset = QPointF(self._offset.x() + dx, self._offset.y() + dy)
-            self._drag["pos"] = pos
-            self.update()
-        event.accept()
-
-    def mouseReleaseEvent(self, event) -> None:
-        if self._drag and self._drag["button"] == Qt.MouseButton.LeftButton:
-            pos = event.position()
-            last = self._drag["pos"]
-            dx, dy = pos.x() - last.x(), pos.y() - last.y()
-            self.rotateRequested.emit(dx * 0.35, -dy * 0.35, True)
-        self._drag = None
-        self.setCursor(Qt.CursorShape.OpenHandCursor)
-        event.accept()
-
-    def wheelEvent(self, event) -> None:
-        if self._source.isNull():
-            return
-        delta = event.angleDelta().y()
-        if delta == 0:
-            return
-        factor = 1.15 if delta > 0 else 1.0 / 1.15
-        zoom = min(8.0, max(0.25, self._zoom * factor))
-        if zoom == self._zoom:
-            return
-        pos = event.position()
-        cx, cy = self.width() / 2.0, self.height() / 2.0
-        rel_x = pos.x() - cx - self._offset.x()
-        rel_y = pos.y() - cy - self._offset.y()
-        ratio = zoom / self._zoom
-        self._offset = QPointF(pos.x() - cx - rel_x * ratio,
-                               pos.y() - cy - rel_y * ratio)
-        self._zoom = zoom
-        self.update()
-        event.accept()
-
-    def mouseDoubleClickEvent(self, event) -> None:
-        self.reset_transform()
-        self.resetRequested.emit()
-        event.accept()
 
 
 STATUS_COLOR = {
@@ -202,7 +68,15 @@ STATUS_COLOR = {
 
 
 def _cell(text, align=Qt.AlignmentFlag.AlignLeft) -> QTableWidgetItem:
-    item = QTableWidgetItem("" if text is None else str(text))
+    if text is None or text == '' or text == {} or text == []:
+        value = '---'
+    elif isinstance(text, (list, tuple)):
+        value = ' / '.join('---' if part is None else str(part) for part in text)
+    else:
+        value = str(text)
+    if all(part.strip() == '---' for part in value.split('/')):
+        value = '---'
+    item = QTableWidgetItem(value)
     item.setTextAlignment(align | Qt.AlignmentFlag.AlignVCenter)
     return item
 
@@ -215,65 +89,95 @@ def _fmt(value) -> str:
     return str(value)
 
 
-def _format_points(points, per_row: int = 2) -> str:
-    """把 XYZ 列表排成带 P 编号、X/Y/Z 列名的多行文本，避免一长串 JSON 挤在单元格里。"""
+def _json_value(value, fallback):
+    if isinstance(value, (dict, list)):
+        return value
+    try:
+        return json.loads(value) if value else fallback
+    except (ValueError, TypeError):
+        return fallback
+
+
+def _format_processing_time(result) -> str:
+    timing = result.get('timing') if isinstance(result, dict) else None
+    try:
+        seconds = float(timing.get('total_s')) if isinstance(timing, dict) else None
+        return f'{seconds:.2f} 秒' if seconds is not None and isfinite(seconds) and seconds >= 0 else '---'
+    except (TypeError, ValueError, OverflowError):
+        return '---'
+
+
+def _format_points(points, per_row: int = 1) -> str:
+    """Readable coordinate cells; retain an explicitly supplied fourth R value."""
     if not points:
-        return "—"
-    # 表头与数据行对齐："P1 " 占 3 字符，后接 3 个各 6 宽的 X/Y/Z。
-    header = "    ".join("   " + " ".join(f"{axis:>6}" for axis in "XYZ") for _ in range(per_row))
-    lines = [header]
-    for start in range(0, len(points), per_row):
-        parts = []
-        for index in range(start, min(start + per_row, len(points))):
-            point = points[index]
-            try:
-                xyz = " ".join(f"{int(round(float(v))):>6}" for v in point[:3])
-            except (TypeError, ValueError):
-                xyz = str(point)
-            parts.append(f"P{index + 1} {xyz}")
-        lines.append("    ".join(parts))
-    return "\n".join(lines)
+        return "---"
+    lines = []
+    for index, point in enumerate(points):
+        try:
+            values = [f'{float(value):g}' for value in point[:4]]
+            axes = [f'{axis} {value}' for axis, value in zip('XYZR', values)]
+            lines.append(f'P{index + 1}  ' + '  '.join(axes[:2]) +
+                         ('\n' + '  '.join(axes[2:]) if len(axes) > 2 else ''))
+        except (TypeError, ValueError):
+            lines.append(f'P{index + 1}  {point}')
+    return '\n\n'.join(lines)
 
 
 def _point_cell(text: str) -> QTableWidgetItem:
     item = _cell(text, Qt.AlignmentFlag.AlignTop)
-    font = QFont("Consolas")
-    font.setPointSize(9)
-    item.setFont(font)
+    item.setFont(interface_font())
     return item
 
 
 class MainWindow(QMainWindow):
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.setFont(interface_font())
         self.setWindowTitle("现场装车作业系统")
-        self.resize(1480, 900)
         self.db = Database()
+        self.camera_store = CameraCaptureStore(self.db)
+        self.mech_store = MechCaptureStore(self.db)
         self.db200 = create_gateway()
         self.engine = FlowEngine(self.db, self.db200, self)
         self.bridge = TwinBridge(self)
-        self.monitor = RadarMonitor(self.db, self)
+        self.monitor = LidarMonitor(self.db, self)
         self.latest_pcd = ""
         self.latest_camera = ""
+        self._latest_auto_result = {}; self._latest_auto_path = ""
+        self._latest_manual_result = {}; self._latest_manual_path = ""
+        self._display_lidar_result = {}
+        self.monitor.workflow_id_provider = lambda: (self.engine.current_run_id if self.engine.running else None)
         self._selected_step: str | None = None
-        self.view_az = 35.0
-        self.view_el = 25.0
         self._build_ui()
+        self._set_initial_window_geometry()
         self._connect()
         self.monitor.start()
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.refresh)
         self.timer.start(300)
         self.refresh()
-        self._log(f"系统就绪。当前：{MODE_LABEL}；本机演练可切手动 ACK 演练握手，流程与现场一致。")
+        self._log(f"系统就绪。当前：{MODE_LABEL}；实际结果按流程记录，未接通的通讯或算法环节保持等待。")
+
+    def _set_initial_window_geometry(self) -> None:
+        """Store a centered restore size before the entry point maximizes us."""
+        screen = self.screen()
+        if screen is None:
+            return
+        available = screen.availableGeometry()
+        minimum = self.minimumSizeHint()
+        width = max(minimum.width(), round(available.width() * 0.70))
+        height = max(minimum.height(), round(available.height() * 0.70))
+        self.resize(width, height)
+        self.move(available.x() + (available.width() - self.width()) // 2,
+                  available.y() + (available.height() - self.height()) // 2)
 
     # ------------------------------------------------------------------ 构建界面
     def _build_ui(self) -> None:
         central = QWidget(self)
         self.setCentralWidget(central)
         root = QVBoxLayout(central)
-        root.setContentsMargins(10, 10, 10, 10)
-        root.setSpacing(8)
+        root.setContentsMargins(12, 12, 12, 12)
+        root.setSpacing(10)
 
         # 顶部控制栏
         bar = QGroupBox("运行控制")
@@ -290,7 +194,7 @@ class MainWindow(QMainWindow):
         bar_layout.addWidget(self.cb_corner)
         bar_layout.addWidget(QLabel("每车托盘数"))
         self.sp_pallet = QSpinBox()
-        self.sp_pallet.setRange(1, 20)
+        self.sp_pallet.setRange(1, 200)
         self.sp_pallet.setValue(DEFAULT_PALLET_COUNT)
         bar_layout.addWidget(self.sp_pallet)
         bar_layout.addWidget(QLabel("车辆数"))
@@ -305,39 +209,46 @@ class MainWindow(QMainWindow):
         for b in (self.btn_start, self.btn_pause, self.btn_stop, self.btn_reset):
             b.setMinimumHeight(30)
             bar_layout.addWidget(b)
-        self.cb_autotab = QCheckBox("数据到达自动跳页")
-        self.cb_autotab.setChecked(AUTO_SWITCH_TAB)
-        self.cb_autotab.setToolTip("收到雷达 PCD / 相机图像时自动跳到对应 tab")
-        bar_layout.addWidget(self.cb_autotab)
         self.lb_status = QLabel("状态：未开始")
-        self.lb_status.setStyleSheet("color:#1565c0;font-weight:600;")
+        self.lb_status.setObjectName('statusLabel')
         bar_layout.addWidget(self.lb_status)
         bar_layout.addStretch(1)
         root.addWidget(bar)
 
         # 主体三栏
         splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.main_splitter = splitter
+        splitter.setChildrenCollapsible(False)
+        splitter.setHandleWidth(8)
         root.addWidget(splitter, 1)
 
         # 左：流程步骤
         left = QWidget()
+        self.left_column = left
+        left.setMinimumWidth(270)
         left_layout = QVBoxLayout(left)
         left_layout.setContentsMargins(0, 0, 0, 0)
-        title = QLabel("现场装车作业流程（①~⑩）")
-        title.setStyleSheet("font-weight:600;padding:4px;")
+        left_layout.setSpacing(8)
+        title = QLabel("装车作业流程")
+        title.setObjectName('sectionTitle')
         left_layout.addWidget(title)
         self.step_list = QTableWidget(len(STEPS), 2)
-        self.step_list.setHorizontalHeaderLabels(["步骤", "状态 / 说明"])
-        self.step_list.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        self.step_list.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.step_list.setHorizontalHeaderLabels(["步骤", "状态"])
+        self.step_list.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.step_list.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+        self.step_list.setColumnWidth(1, 70)
         self.step_list.verticalHeader().setVisible(False)
         self.step_list.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.step_list.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.step_list.setWordWrap(True)
+        self.step_list.verticalHeader().setMinimumSectionSize(34)
         for i, (_, name) in enumerate(STEPS):
-            self.step_list.setItem(i, 0, _cell(name))
+            item = _cell(STEP_DISPLAY_NAMES[i])
+            item.setToolTip(name)
+            self.step_list.setItem(i, 0, item)
             self.step_list.setItem(i, 1, _cell("等待"))
-            self.step_list.setRowHeight(i, 42)
-        left_layout.addWidget(self.step_list)
+            self.step_list.setRowHeight(i, 44)
+        left_layout.addWidget(self.step_list, 3)
         self.lb_progress = QLabel("车次 - / -　托盘 -　角点 -")
         self.lb_progress.setWordWrap(True)
         left_layout.addWidget(self.lb_progress)
@@ -345,10 +256,13 @@ class MainWindow(QMainWindow):
 
         # 中：老项目的多 tab 结构（孪生常驻底层，其它页用不透明遮罩盖住）
         center_wrap = QWidget()
+        self.center_column = center_wrap
+        center_wrap.setMinimumWidth(540)
         center_wrap_l = QVBoxLayout(center_wrap)
         center_wrap_l.setContentsMargins(0, 0, 0, 0)
-        center_wrap_l.setSpacing(0)
+        center_wrap_l.setSpacing(8)
         self.center_tab_bar = QTabBar()
+        self.center_tab_bar.setObjectName('mainNavigation')
         self.center_tab_bar.setExpanding(False)
         self.center_tab_bar.setDocumentMode(True)
         for name in CENTER_TABS:
@@ -368,101 +282,43 @@ class MainWindow(QMainWindow):
         # 各遮罩页
         self.center_overlay = QStackedWidget(self.center_stage)
 
-        # 1 实时雷达：点云俯视图 + 需求清单字段
+        # 1 实时雷达：预览占据中央，比较字段放在右侧。
         radar_page = QWidget()
         radar_l = QVBoxLayout(radar_page)
-        radar_l.setContentsMargins(4, 4, 4, 4)
-        head = QHBoxLayout()
-        head.addWidget(QLabel("最新点云 3D 视图（左键旋转 / 右键平移 / 滚轮缩放 / 双击复位）"))
-        head.addStretch(1)
-        for text, tip, az, el in (("↺", "向左旋转", -15, 0), ("↻", "向右旋转", 15, 0),
-                                  ("↑", "抬高视角", 0, 10), ("↓", "降低视角", 0, -10)):
-            button = QPushButton(text)
-            button.setToolTip(tip)
-            button.setFixedWidth(30)
-            button.clicked.connect(lambda _=False, a=az, e=el: self._rotate_view(a, e))
-            head.addWidget(button)
-        self.btn_reset_view = QPushButton("复位")
-        self.btn_reset_view.setToolTip("恢复默认视角与缩放")
-        head.addWidget(self.btn_reset_view)
-        self.btn_refresh_pcd = QPushButton("刷新")
-        head.addWidget(self.btn_refresh_pcd)
-        radar_l.addLayout(head)
-        if RadarWorkspace is not None:
-            self.radar_preview = RadarWorkspace()
+        radar_l.setContentsMargins(0, 0, 0, 0)
+        if LidarWorkspace is not None:
+            self.radar_preview = LidarWorkspace()
             self.radar_preview.set_auto_mode(True)
+            self.radar_preview.submit_processing = self.monitor.submit_manual
             self.radar_preview.status_changed.connect(lambda text: self._log(text))
         else:
-            self.radar_preview = PointCloudView("缺少 vtk，无法加载三维点云视图\n请安装 vtk>=9.3 后重启")
+            self.radar_preview = QLabel("缺少 vtk，无法加载三维点云视图\n请安装 vtk>=9.3 后重启")
             self.radar_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
             self.radar_preview.setMinimumHeight(230)
             self.radar_preview.setStyleSheet("background:#1c2026;color:#9fb0c0;border:1px solid #d6dce5;")
-        # 垂直分割：点云占大头，下方数据表只露几行，其余靠滚动条下拉查看。
-        radar_split = QSplitter(Qt.Orientation.Vertical)
-        radar_split.addWidget(self.radar_preview)
-        self.tb_radar = self._make_table(["字段", "值"])
-        radar_split.addWidget(self.tb_radar)
-        radar_split.setStretchFactor(0, 7)
-        radar_split.setStretchFactor(1, 3)
-        radar_split.setSizes([720, 300])
-        radar_split.setChildrenCollapsible(False)
-        radar_l.addWidget(radar_split, 1)
+        radar_l.addWidget(self.radar_preview, 1)
         self.center_overlay.addWidget(radar_page)
 
-        # 2 本流程相机：缩略图墙 + 大图
-        camera_page = QWidget()
-        camera_l = QVBoxLayout(camera_page)
-        camera_l.setContentsMargins(4, 4, 4, 4)
-        camera_l.addWidget(QLabel("本流程相机（海康角点 / 梅卡插孔 / 放货后照片）"))
-        camera_split = QSplitter(Qt.Orientation.Horizontal)
-        self.camera_list = QListWidget()
-        self.camera_list.setViewMode(QListWidget.ViewMode.IconMode)
-        self.camera_list.setIconSize(QPixmap(112, 84).size())
-        self.camera_list.setResizeMode(QListWidget.ResizeMode.Adjust)
-        self.camera_list.setSpacing(8)
-        self.camera_list.itemClicked.connect(self._on_camera_item)
-        camera_split.addWidget(self.camera_list)
-        self.camera_preview = QLabel("点击左侧缩略图查看大图")
-        self.camera_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.camera_preview.setStyleSheet("background:#f0f2f5;border:1px solid #d6dce5;")
-        camera_split.addWidget(self.camera_preview)
-        camera_split.setSizes([320, 380])
-        camera_l.addWidget(camera_split, 1)
-        self.center_overlay.addWidget(camera_page)
+        # 2/3/4 角点、插孔、动态监测分别显示，共用后台图像处理器。
+        self.camera_workspace = CameraWorkspace(self)
+        self.camera_workspace.selectionChanged.connect(self._on_camera_selection)
+        self.camera_workspace.contextChanged.connect(self._on_camera_context)
+        self.camera_workspace.captureProcessed.connect(self._on_camera_processed)
+        self.camera_workspace.mech.previewRequested.connect(self._choose_mech_samples)
+        self.camera_workspace.mech.simulationRequested.connect(self.start_mech_demo)
+        self.center_overlay.addWidget(self.camera_workspace.hik_page)
+        self.center_overlay.addWidget(self.camera_workspace.mech.pages['pick'])
+        self.center_overlay.addWidget(self.camera_workspace.mech.pages['place'])
 
-        # 3 板面数据
-        board_page = QWidget()
-        board_l = QVBoxLayout(board_page)
-        board_l.setContentsMargins(4, 4, 4, 4)
-        board_l.addWidget(QLabel("车板几何与角点坐标"))
-        self.tb_board = self._make_table(["车板", "角点 XYZ(mm)【算法结果】", "长(mm)", "宽(mm)", "高(mm)"])
-        board_l.addWidget(self.tb_board)
-        self.center_overlay.addWidget(board_page)
-
-        # 4 角点作业
-        corner_page = QWidget()
-        corner_l = QVBoxLayout(corner_page)
-        corner_l.setContentsMargins(4, 4, 4, 4)
-        corner_l.addWidget(QLabel("海康四角点拍照位 / 解算结果"))
-        self.tb_hik = self._make_table([
-            "角点", "结果X【算法】", "结果Y【算法】", "结果Z【算法】", "结果R【算法】",
-            "拍照位X", "拍照位Y", "拍照位Z", "拍照位R", "拍照时间"])
-        corner_l.addWidget(self.tb_hik)
-        self.center_overlay.addWidget(corner_page)
-
-        # 5 托盘循环
-        pallet_page = QWidget()
-        pallet_l = QVBoxLayout(pallet_page)
-        pallet_l.setContentsMargins(4, 4, 4, 4)
-        pallet_l.addWidget(QLabel("梅卡插孔 / 插取 / 放货 / 偏差"))
-        self.tb_mech = self._make_table([
-            "托盘", "算法插取坐标【算法】", "货物实际位置【算法】", "偏差(mm)【算法】",
-            "拍插孔PLC坐标", "放货后拍照位", "完成", "开始时间"])
-        pallet_l.addWidget(self.tb_mech, 2)
-        pallet_l.addWidget(QLabel("垂直度检测"))
-        self.tb_vert = self._make_table(["托盘", "中心点偏转0(mm)【算法】", "中心点偏转1(mm)【算法】", "检测时间"])
-        pallet_l.addWidget(self.tb_vert, 1)
-        self.center_overlay.addWidget(pallet_page)
+        # Keep workflow record backing tables while their separate pages are hidden.
+        self._record_tables=QWidget(self);self._record_tables.hide()
+        self.tb_board=self._make_table(["车板","角点 XYZ(mm)【算法结果】","长(mm)","宽(mm)","高(mm)"])
+        self.tb_hik=self._make_table(["角点","结果X【算法】","结果Y【算法】","结果Z【算法】","结果R【算法】",
+            "拍照位X","拍照位Y","拍照位Z","拍照位R","拍照时间"])
+        self.tb_mech=self._make_table(["托盘","算法插取坐标【算法】","货物实际位置【算法】","偏差(mm)【算法】",
+            "拍插孔PLC坐标","放货后拍照位","完成","开始时间"])
+        self.tb_vert=self._make_table(["托盘","中心点偏转0(mm)【算法】","中心点偏转1(mm)【算法】","检测时间"])
+        for table in (self.tb_board,self.tb_hik,self.tb_mech,self.tb_vert):table.setParent(self._record_tables)
 
         # 6 下传记录
         transfer_page = QWidget()
@@ -477,17 +333,21 @@ class MainWindow(QMainWindow):
         self.center_stage.resized.connect(self._layout_center_stage)
         splitter.addWidget(center_wrap)
 
-        # 右：DB200 交换区
-        right = QWidget()
-        right_layout = QVBoxLayout(right)
-        right_layout.setContentsMargins(0, 0, 0, 0)
-        gb = QGroupBox("DB200 交换区（send / rev）")
+        # DB200 fills the lower left, directly below the process list.
+        gb = QGroupBox("DB200 交换区")
+        self.db200_group = gb
         gb_layout = QVBoxLayout(gb)
-        self.tb_db200 = self._make_table(["数据组", "开始处理", "处理完毕", "当前步骤", "数据摘要", "解析(仅记录)"])
-        for col in range(6):
-            self.tb_db200.horizontalHeader().setSectionResizeMode(col, QHeaderView.ResizeMode.Stretch)
-        self.tb_db200.setRowHeight(0, 46)
-        gb_layout.addWidget(self.tb_db200)
+        gb_layout.setContentsMargins(8, 18, 8, 8)
+        gb_layout.setSpacing(8)
+        self.tb_db200 = self._make_table(["数据组", "开始", "完毕", "步骤 / 摘要"])
+        self.tb_db200.setObjectName('db200Table')
+        self.tb_db200.horizontalHeader().setStretchLastSection(False)
+        self.tb_db200.horizontalHeader().setMinimumSectionSize(24)
+        for column, width in ((0, 98), (1, 34), (2, 34)):
+            self.tb_db200.horizontalHeader().setSectionResizeMode(column, QHeaderView.ResizeMode.Fixed)
+            self.tb_db200.setColumnWidth(column, width)
+        self.tb_db200.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        gb_layout.addWidget(self.tb_db200, 1)
         mode_row = QHBoxLayout()
         self.rb_auto = QRadioButton("自动 ACK")
         self.rb_manual = QRadioButton("手动 ACK")
@@ -495,11 +355,48 @@ class MainWindow(QMainWindow):
         mode_row.addWidget(self.rb_auto)
         mode_row.addWidget(self.rb_manual)
         gb_layout.addLayout(mode_row)
-        self.btn_ack = QPushButton("模拟接收数据（手动 ACK）")
+        self.btn_ack = QPushButton("模拟接收（手动 ACK）")
         gb_layout.addWidget(self.btn_ack)
-        right_layout.addWidget(gb, 1)
+        left_layout.addWidget(gb, 2)
+
+        # Right: Hik results and capture inputs; other contexts compare software/site.
+        right = QWidget()
+        self.right_column = right
+        right.setMinimumWidth(380)
+        right_layout = QVBoxLayout(right)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+        right_layout.setSpacing(8)
+        self.comparison_title = QLabel('数字孪生 · 数据对比')
+        self.comparison_title.setObjectName('sectionTitle')
+        right_layout.addWidget(self.comparison_title)
+        self.comparison_note = QLabel('现场列仅显示已提供的参考数据')
+        self.comparison_note.setObjectName('mutedLabel')
+        right_layout.addWidget(self.comparison_note)
+        self.comparison_stack = QStackedWidget()
+        comparison_tables = []
+        for _name in CENTER_TABS:
+            headers = ['字段', '数据'] if _name in ('角点精定位','货物动态监测') else ['字段', '本软件', '现场']
+            table = self._make_table(headers)
+            table.setObjectName('comparisonTable')
+            table.setWordWrap(True)
+            table.setTextElideMode(Qt.TextElideMode.ElideNone)
+            table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+            table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+            if len(headers) == 3:
+                table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+            table.horizontalHeader().setMinimumSectionSize(40)
+            table.setColumnWidth(0, 78)
+            self.comparison_stack.addWidget(table)
+            comparison_tables.append(table)
+        (self.tb_overview_compare, self.tb_radar, self.tb_hik_camera_compare,
+         self.tb_pick_compare, self.tb_monitor_compare,
+         self.tb_transfer_compare) = comparison_tables
+        right_layout.addWidget(self.comparison_stack, 1)
         splitter.addWidget(right)
-        splitter.setSizes([330, 700, 420])
+        splitter.setStretchFactor(0, 0)
+        splitter.setStretchFactor(1, 1)
+        splitter.setStretchFactor(2, 0)
+        splitter.setSizes([280, 810, 540])
 
         # 底部日志：箭头按钮折叠，默认收起
         self.log_toggle = QToolButton()
@@ -515,25 +412,10 @@ class MainWindow(QMainWindow):
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
         self.log.setMaximumHeight(140)
-        self.log.setStyleSheet("font-family:Consolas;font-size:11px;")
         self.log.setVisible(False)
         root.addWidget(self.log)
 
-        self.setStyleSheet("""
-            QWidget { background:#f4f6f9; color:#1f2329; font-family:'Microsoft YaHei UI'; font-size:12px; }
-            QGroupBox { background:#ffffff; border:1px solid #d6dce5; border-radius:6px; margin-top:8px; }
-            QGroupBox::title { subcontrol-origin:margin; left:10px; padding:0 4px; font-weight:600; }
-            QTableWidget { background:#ffffff; alternate-background-color:#f8fafc; gridline-color:#e3e8ef; border:1px solid #d6dce5; }
-            QHeaderView::section { background:#eaf0f7; border:1px solid #d6dce5; padding:4px; font-weight:600; }
-            QTabWidget::pane { background:#ffffff; border:1px solid #d6dce5; }
-            QTabBar::tab { background:#e8edf4; padding:6px 12px; border:1px solid #d6dce5; }
-            QTabBar::tab:selected { background:#ffffff; font-weight:600; }
-            QPushButton { background:#ffffff; border:1px solid #b8c6d8; border-radius:4px; padding:4px 10px; }
-            QPushButton:hover { background:#eef4ff; }
-            QPushButton:disabled { color:#9aa4b2; background:#f1f3f6; }
-            QComboBox, QSpinBox { background:#ffffff; border:1px solid #b8c6d8; border-radius:4px; padding:3px; }
-            QPlainTextEdit { background:#ffffff; border:1px solid #d6dce5; }
-        """)
+        self.setStyleSheet(WORKBENCH_STYLE)
 
     def _make_table(self, headers: list[str]) -> QTableWidget:
         table = QTableWidget(0, len(headers))
@@ -542,6 +424,9 @@ class MainWindow(QMainWindow):
         table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         table.setAlternatingRowColors(True)
+        table.setWordWrap(True)
+        table.verticalHeader().setMinimumSectionSize(32)
+        table.verticalHeader().setDefaultSectionSize(36)
         table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
         table.horizontalHeader().setStretchLastSection(True)
         return table
@@ -559,14 +444,17 @@ class MainWindow(QMainWindow):
         self.btn_reset.clicked.connect(self._reset)
         self.btn_ack.clicked.connect(self._manual_ack)
         self.rb_auto.toggled.connect(self._mode_changed)
-        self.cb_autotab.toggled.connect(self.monitor.set_auto_switch)
-        self.btn_refresh_pcd.clicked.connect(lambda: self._refresh_radar_preview(force=True))
-        self.btn_reset_view.clicked.connect(self._reset_radar_view)
-        if hasattr(self.radar_preview, 'rotateRequested'):
-            self.radar_preview.rotateRequested.connect(self._on_preview_rotate)
-            self.radar_preview.resetRequested.connect(self._reset_radar_view)
         self.center_tab_bar.currentChanged.connect(self._on_center_tab)
         self.monitor.radarPcdReady.connect(self._on_radar_ready)
+        self.monitor.manualPcdReady.connect(self._on_manual_lidar_ready)
+        self.monitor.jobQueued.connect(self._on_lidar_queued)
+        if hasattr(self.monitor, 'processingProgress'):
+            self.monitor.processingProgress.connect(self._on_source_progress)
+        else:
+            self.monitor.algorithmProgress.connect(self._on_lidar_progress)
+        if hasattr(self.radar_preview, 'source_changed'):
+            self.radar_preview.source_changed.connect(self._on_lidar_source_changed)
+            self.radar_preview.result_ready.connect(self._on_workspace_manual_result)
         self.monitor.cameraImageReady.connect(self._on_camera_ready)
         self.monitor.monitorLog.connect(self._log)
         self.log_toggle.toggled.connect(self._on_log_toggled)
@@ -574,10 +462,15 @@ class MainWindow(QMainWindow):
         self._layout_center_stage()
 
     def closeEvent(self, event):
+        workspace = getattr(self, 'radar_preview', None)
+        if hasattr(workspace, 'has_running_threads') and workspace.has_running_threads():
+            self._log('正在完成点云读取，请稍后关闭窗口')
+            event.ignore()
+            return
+        self.camera_workspace.shutdown()
         self.monitor.stop()
-        view = getattr(getattr(self, 'radar_preview', None), 'view', None)
-        if view is not None:
-            view.shutdown()
+        if hasattr(workspace, 'shutdown'):
+            workspace.shutdown()
         super().closeEvent(event)
 
     def _layout_center_stage(self) -> None:
@@ -586,6 +479,12 @@ class MainWindow(QMainWindow):
         self.center_overlay.setGeometry(rect)
 
     def _on_center_tab(self, index: int) -> None:
+        self.comparison_stack.setCurrentIndex(index)
+        self.comparison_title.setText(f'{CENTER_TABS[index]} · '+('结果与拍照记录' if index==2 else '数据对比'))
+        self.comparison_note.setText('世界坐标由本软件计算；现场提供图像和 PLC 拍照位' if index==2 else '现场列仅显示已提供的参考数据')
+        self.comparison_note.setWordWrap(True)
+        for table in (self.comparison_stack.currentWidget(),):
+            table.resizeRowsToContents()
         if index <= 0:
             self.center_overlay.hide()
         else:
@@ -594,32 +493,93 @@ class MainWindow(QMainWindow):
             self.center_overlay.setCurrentIndex(index - 1)
             if index == 1:
                 self._refresh_radar_preview()
-            elif index == 2:
+            elif index in (2,3,4):
+                if index in (3,4):self.camera_workspace.mech.set_phase('pick' if index==3 else 'place')
+                self.camera_workspace.set_device('hik' if index==2 else 'mech')
                 self._refresh_camera_gallery()
+                self._refresh_camera_comparison(getattr(self,'_active_reference',{}))
 
-    def _jump_to_tab(self, index: int, reason: str) -> None:
-        if not self.monitor.auto_switch:
-            return
-        if self.center_tab_bar.currentIndex() == index:
-            self._on_center_tab(index)
-            return
-        self.center_tab_bar.setCurrentIndex(index)
-        self._log(f"[自动跳页] {reason} → {CENTER_TABS[index]}")
+    def _show_lidar_result(self, path: str, result: dict) -> None:
+        self.latest_pcd = path
+        self._display_lidar_result = result
+        if hasattr(self.radar_preview, 'set_input_path'):
+            self.radar_preview.set_input_path(path, force=True)
+            if result:
+                self.radar_preview.set_result(result)
+        self.refresh()
 
     def _on_radar_ready(self, path: str, result: dict) -> None:
-        self.latest_pcd = path
-        self.refresh()
-        self._refresh_radar_preview(force=True)
-        if result and hasattr(self.radar_preview, 'set_result'):
-            self.radar_preview.set_result(result)  # 有分割结果时显示带标签的三维点云
-        msg = result.get("error") if result.get("error") else result.get("message", "")
-        self._jump_to_tab(1, f"收到点云 {Path(path).name}" + (f"（{msg}）" if msg else ""))
+        # A previous automatic job may finish after a newer file has queued.
+        # Its record is already saved; keep the newest submission on screen.
+        latest_id=self._latest_auto_result.get('lidar_measure_id')
+        completed_id=result.get('lidar_measure_id')
+        if isinstance(latest_id,int) and isinstance(completed_id,int) and completed_id<latest_id:
+            return
+        self._latest_auto_path = path; self._latest_auto_result = result
+        if hasattr(self.radar_preview, 'set_input_path'):
+            self.radar_preview.set_input_path(path, mode='automatic')
+            self.radar_preview.set_result(result, mode='automatic')
+        if getattr(self.radar_preview, 'auto_mode', True):
+            self._show_lidar_result(path, result)
+        else:
+            self.refresh()
 
-    def _on_camera_ready(self, path: str, kind: str) -> None:
+    def _on_manual_lidar_ready(self, path: str, result: dict) -> None:
+        result = dict(result, pcd_path=path, input_source='manual')
+        if hasattr(self.radar_preview, '_processing_result'):
+            self.radar_preview._processing_result(result)
+        else:
+            self._on_workspace_manual_result(dict(result,pcd_path=path))
+
+    def _on_workspace_manual_result(self, result: dict) -> None:
+        result=dict(result)
+        path=result.get('pcd_path') or getattr(self.radar_preview,'_input_path','')
+        result.setdefault('pcd_path',path);result.setdefault('input_source','manual')
+        self._latest_manual_path = path; self._latest_manual_result = result
+        if hasattr(self.radar_preview, 'set_result'):
+            self.radar_preview.set_result(result, mode='manual')
+        if not getattr(self.radar_preview, 'auto_mode', True):
+            self._show_lidar_result(path, result)
+
+    def _on_lidar_source_changed(self, automatic: bool) -> None:
+        path = self._latest_auto_path if automatic else self._latest_manual_path
+        result = self._latest_auto_result if automatic else self._latest_manual_result
+        self._show_lidar_result(path, result)
+
+    def _on_lidar_queued(self, path: str, job: dict) -> None:
+        automatic = job['source_mode'] == 'automatic'
+        pending = dict(success=False, pcd_path=path, input_source=job['source_mode'],
+            workflow_run_id=job.get('run_id'), lidar_measure_id=job.get('measure_id'),
+            scan_time=job.get('scan_time'), processing_status='queued',
+            message='自动点云已到达，等待处理' if automatic else '演示已提交，等待计算')
+        if automatic:
+            self._latest_auto_path=path; self._latest_auto_result=pending
+            if hasattr(self.radar_preview, 'set_input_path'):
+                self.radar_preview.set_input_path(path, mode='automatic')
+                self.radar_preview.set_result(pending, mode='automatic')
+        else:
+            self._latest_manual_path=path; self._latest_manual_result=pending
+            if hasattr(self.radar_preview, 'set_result'):
+                self.radar_preview.set_result(pending, mode='manual')
+        if automatic == getattr(self.radar_preview, 'auto_mode', True):
+            self._show_lidar_result(path, pending)
+
+    def _on_lidar_progress(self, path: str, value: int, message: str) -> None:
+        if path == self.latest_pcd and hasattr(self.radar_preview, '_progress'):
+            self.radar_preview._progress(value, message)
+
+    def _on_source_progress(self, mode: str, path: str, value: int, message: str) -> None:
+        if hasattr(self.radar_preview, 'set_source_progress'):
+            self.radar_preview.set_source_progress(mode, path, value, message)
+
+    def _on_camera_ready(self, path: str, kind: str, *, mech_selection=None) -> None:
         self.latest_camera = path
+        mech=self.camera_workspace.mech
+        self.camera_workspace.receive_image(path, kind)
         self._refresh_camera_gallery()
-        label = "海康" if kind == "hik" else "梅卡"
-        self._jump_to_tab(2, f"收到{label}图像 {Path(path).name}")
+        if kind=='mech' and mech_selection and mech.preview_active and mech_selection[0]==mech._live_sync[1]:mech.end_preview()
+        if kind=='mech' and mech_selection and mech_selection[0]!=self.camera_workspace.mech._scope:
+            return
 
     def _on_qml_status(self, status) -> None:
         if status == QQuickWidget.Status.Error:
@@ -640,7 +600,8 @@ class MainWindow(QMainWindow):
     def _on_step(self, key: str, status: str, detail: str) -> None:
         for i, (k, _) in enumerate(STEPS):
             if k == key:
-                self.step_list.item(i, 1).setText(f"{status}｜{detail}" if detail else status)
+                self.step_list.item(i, 1).setText(status)
+                self.step_list.item(i, 1).setToolTip(f'{status} · {detail}' if detail else status)
                 color = STATUS_COLOR.get(status, QColor("#ffffff"))
                 self.step_list.item(i, 0).setBackground(color)
                 self.step_list.item(i, 1).setBackground(color)
@@ -667,6 +628,9 @@ class MainWindow(QMainWindow):
         if tab is not None:
             self.center_tab_bar.setCurrentIndex(tab)
             self._on_center_tab(tab)
+        if key in ('S4','S5'):self.camera_workspace.set_device('hik')
+        elif key in ('S6','S7','S8','S9','S10'):
+            self.camera_workspace.set_device('mech')
         self.refresh()
         if key in ("S4", "S6", "S9"):
             self._refresh_camera_gallery()
@@ -691,18 +655,6 @@ class MainWindow(QMainWindow):
         key = self._selected_step
         if not key:
             return
-        camera_keyword = {
-            "S4": "海康角点", "S5": "海康角点",
-            "S6": "梅卡插孔", "S7": "梅卡插孔", "S8": "梅卡插孔",
-            "S9": "放货后",
-        }.get(key)
-        if camera_keyword:
-            self.camera_list.clearSelection()
-            for i in range(self.camera_list.count()):
-                item = self.camera_list.item(i)
-                if camera_keyword in item.text():
-                    item.setSelected(True)
-                    self.camera_list.scrollToItem(item)
         if key in ("S2", "S3"):
             radar_rows = []
             for r in range(self.tb_radar.rowCount()):
@@ -774,61 +726,12 @@ class MainWindow(QMainWindow):
         self.refresh()
 
     # ------------------------------------------------------------------ 预览
-    def _pixmap_from_path(self, path: str) -> QPixmap:
-        try:
-            import cv2
-            import numpy as np
-            from PySide6.QtGui import QImage
-            if not path or Path(path).stat().st_size < 16:
-                return QPixmap()
-            # imdecode + fromfile 支持中文路径，且不会对坏文件刷屏告警。
-            bgr = cv2.imdecode(np.fromfile(path, dtype=np.uint8), cv2.IMREAD_COLOR)
-            if bgr is None:
-                return QPixmap()
-            rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-            h, w, _ = rgb.shape
-            return QPixmap.fromImage(QImage(rgb.data, w, h, 3 * w, QImage.Format.Format_RGB888).copy())
-        except Exception:
-            return QPixmap(path)
-
-    def _rotate_view(self, delta_az: float, delta_el: float, quick: bool = False) -> None:
-        radar_view = getattr(self.radar_preview, 'view', None)
-        if radar_view is not None:
-            name = ('左视' if delta_az < 0 else '右视' if delta_az > 0 else
-                    '顶视' if delta_el > 0 else '前视' if delta_el < 0 else '立体')
-            radar_view.set_view(name)
-            return
-        self.view_az = (self.view_az + delta_az) % 360
-        self.view_el = min(80.0, max(-10.0, self.view_el + delta_el))
-        self._refresh_radar_preview(force=True, quick=quick)
-
-    def _on_preview_rotate(self, delta_az: float, delta_el: float, final: bool) -> None:
-        if delta_az or delta_el:
-            self._rotate_view(delta_az, delta_el, quick=not final)
-        elif final:
-            self._refresh_radar_preview(force=True)
-
-    def _reset_radar_view(self) -> None:
-        self.view_az = 35.0
-        self.view_el = 25.0
-        radar_view = getattr(self.radar_preview, 'view', None)
-        if radar_view is not None:
-            radar_view.set_view('立体')
-            return
-        self.radar_preview.reset_transform()
-        self._refresh_radar_preview(force=True)
-
-    def _refresh_radar_preview(self, force: bool = False, quick: bool = False) -> None:
+    def _refresh_radar_preview(self, force: bool = False) -> None:
         path = self.latest_pcd
-        if not path and RUNTIME_MODE == "field":
-            # 现场模式：数据库里是真实算法写入的点云路径，可作兜底。
-            radars = self.db.fetch("radar_measure", order="measure_id DESC", limit=1)
-            path = (radars[0].get("point_cloud_path") if radars else "") or ""
-        if not path and RUNTIME_MODE == "simulation":
-            # 演练模式：DB 里的 point_cloud_path 是流程生成的假 PCD，
-            # 绝不能拿它覆盖启动时示例点云算出的真结果。
-            from config import REAL_PCD_SOURCE
-            path = str(REAL_PCD_SOURCE) if REAL_PCD_SOURCE.is_file() else ""
+        if not path and getattr(self.radar_preview, 'auto_mode', True):
+            records = self.db.fetch("radar_measure", where="source_mode=%s", params=("automatic",),
+                                    order="measure_id DESC", limit=1)
+            path = (records[0].get("point_cloud_path") if records else "") or ""
         if not path or not Path(path).is_file():
             if hasattr(self.radar_preview, 'setText'):
                 self.radar_preview.setText("尚无点云数据")
@@ -838,67 +741,223 @@ class MainWindow(QMainWindow):
         if hasattr(self.radar_preview, 'set_input_path'):
             self.radar_preview.set_input_path(path, force=force)
             return
-        bgr, meta = render_cloudcompare_view(
-            path,
-            size=360 if quick else max(360, self.radar_preview.width() or 500),
-            max_points=20_000 if quick else 80_000,
-            azimuth_deg=self.view_az,
-            elevation_deg=self.view_el,
-        )
-        if bgr is None:
-            self.radar_preview.setText(f"点云预览失败：{meta.get('error', '未知错误')}")
-            return
-        try:
-            import cv2
-            from PySide6.QtGui import QImage
-            rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-            h, w, _ = rgb.shape
-            pix = QPixmap.fromImage(QImage(rgb.data, w, h, 3 * w, QImage.Format.Format_RGB888).copy())
-            self.radar_preview.setPixmap(pix.scaled(self.radar_preview.size(),
-                                                   Qt.AspectRatioMode.KeepAspectRatio,
-                                                   Qt.TransformationMode.SmoothTransformation))
-        except Exception as exc:
-            self.radar_preview.setText(f"点云预览异常：{exc}")
+        self.radar_preview.setText('仅显示最终分割结果；三维显示组件不可用，请安装 vtk 后重启')
 
     def _refresh_camera_gallery(self) -> None:
-        self.camera_list.clear()
-        items: list[tuple[str, str]] = []
-        for row in self.db.fetch("hik_photo", order="photo_id"):
-            if row.get("photo_path"):
-                items.append((row["photo_path"], f"海康角点{row['corner_no']}"))
-        for row in self.db.fetch("pallet_task", order="pallet_id"):
-            if row.get("pick_photo_path"):
-                items.append((row["pick_photo_path"], f"梅卡插孔T{row['round_no']}"))
-            if row.get("place_photo_path"):
-                items.append((row["place_photo_path"], f"放货后T{row['round_no']}"))
-        items = [(p, l) for p, l in items if Path(p).is_file() and Path(p).stat().st_size >= 16]
-        for path, label in items:
-            pix = self._pixmap_from_path(path)
-            item = QListWidgetItem(pix, label)
-            item.setData(Qt.ItemDataRole.UserRole, path)
-            item.setToolTip(path)
-            self.camera_list.addItem(item)
-        # 大图：优先最新到达的图像；历史演练文件被清理时回退到第一张有效图。
-        preview_path = self.latest_camera if self.latest_camera and Path(self.latest_camera).is_file() else ""
-        if not preview_path:
-            preview_path = next((p for p, _ in reversed(items) if Path(p).is_file()), "")
-        if preview_path:
-            self.camera_preview.setPixmap(self._pixmap_from_path(preview_path).scaled(
-                480, 340, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+        self._sync_camera_workspace()
 
-    def _on_camera_item(self, item: QListWidgetItem) -> None:
-        path = item.data(Qt.ItemDataRole.UserRole)
-        if path:
-            self.camera_preview.setPixmap(self._pixmap_from_path(path).scaled(
-                480, 340, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+    def _sync_camera_workspace(self, hik_rows=None, pallet_rows=None):
+        hik_rows = self.db.fetch('hik_photo', order='photo_id') if hik_rows is None else hik_rows
+        pallet_rows = self.db.fetch('pallet_task', order='pallet_id') if pallet_rows is None else pallet_rows
+        run_id = self.engine.current_run_id if self.engine.running else None
+        if run_id is None:
+            scopes=[row['run_id'] for row in hik_rows+pallet_rows if row.get('run_id') is not None]
+            run_id=max(scopes) if scopes else None
+        board = self._latest_auto_result
+        if run_id is not None and board.get('workflow_run_id') != run_id:board = {}
+        if not board:
+            where, params = ('run_id=%s AND source_mode=%s',(run_id,'automatic')) if run_id is not None else ('source_mode=%s',('automatic',))
+            rows = self.db.fetch('radar_measure',where=where,params=params,order='measure_id DESC',limit=1)
+            rows = [row for row in rows if run_id is None or row.get('run_id') == run_id]
+            if rows:
+                board = _json_value(rows[0].get('algorithm_result_json'),{})
+                if not board:board = {'is_high_low_board':rows[0].get('high_low_board_flag')}
+        self.camera_workspace.sync(hik_rows,pallet_rows,run_id=run_id,board_result=board,default_count=int(self.cb_corner.currentText()),pallet_count=self.sp_pallet.value())
+
+    def receive_hik_capture(self, path, point_id, *, run_id, capture_pose=None, captured_at=None, capture_meta=None):
+        """Communication adapter: associate the provided Pn before inference."""
+        row=self.camera_store.register_hik(path,point_id,run_id=run_id,capture_pose=capture_pose,captured_at=captured_at,capture_meta=capture_meta)
+        self._on_camera_ready(row['photo_path'],'hik')
+        return row['photo_id']
+
+    def receive_mech_capture(self,path,phase,*,run_id,row_no,side,capture_pose=None,site_pick_pose=None,captured_at=None,capture_meta=None):
+        """Site adapter: bind phase + row + side before displaying a Mech photo."""
+        row=self.mech_store.register(path,phase,run_id=run_id,row_no=row_no,side=side,
+            capture_pose=capture_pose,site_pick_pose=site_pick_pose,captured_at=captured_at,capture_meta=capture_meta)
+        self._on_camera_ready(row[phase+'_photo_path'],'mech',mech_selection=(row['run_id'],phase,row['round_no']))
+        return row['pallet_id']
+
+    def _choose_mech_samples(self):
+        from services.mech_field_samples import default_demo_folder
+        folder=QFileDialog.getExistingDirectory(self,'选择现场样本目录或 -color 文件夹',str(default_demo_folder()))
+        if not folder:return
+        try:self.preview_mech_folder(folder)
+        except Exception as exc:QMessageBox.warning(self,'现场样本预览',str(exc))
+
+    def start_mech_demo(self):
+        from services.mech_field_samples import default_demo_folder,load_field_samples
+        folder=default_demo_folder()
+        try:
+            samples=load_field_samples(folder)[:20]
+            if len(samples)!=20:raise ValueError('10排模拟需要20张原始照片，请检查模拟样本目录')
+            self.camera_workspace.set_device('mech')
+            self.center_tab_bar.setCurrentIndex(3)
+            self.camera_workspace.mech.start_simulation(samples,source=folder)
+            self._log('[梅卡模拟] 20张/10排/40次显示：插孔右→监测右→插孔左→监测左；不写入数据库')
+        except Exception as exc:QMessageBox.warning(self,'模拟现场流程',str(exc))
+
+    def preview_mech_folder(self,folder):
+        from services.mech_field_samples import load_field_samples
+        samples=load_field_samples(folder)
+        self.camera_workspace.mech.show_preview(samples,source=folder)
+        self._refresh_camera_comparison(getattr(self,'_active_reference',{}))
+        self._log(f'[梅卡预览] {len(samples)} 组现场样本，仅显示验证，未写入数据库')
+        return samples
+
+    def receive_hik_capture_pose(self, photo_id, point_id, *, run_id, capture_pose):
+        self.camera_store.attach_plc_pose(photo_id,point_id,run_id=run_id,capture_pose=capture_pose)
+        self._refresh_camera_gallery()
+
+    def _on_camera_selection(self, device, path, record):
+        self._selected_camera_path=path
+        self._refresh_camera_comparison(getattr(self,'_active_reference',{}))
+
+    def _on_camera_context(self, device):
+        self._refresh_camera_comparison(getattr(self,'_active_reference',{}))
+
+    def _on_camera_processed(self, payload):
+        try:
+            if payload['job']['device']=='mech':self.mech_store.save_prediction(payload)
+            else:self.camera_store.save_prediction(payload)
+        except Exception as exc:self._log(f'[相机] 像素结果保存失败：{exc}')
+
+    def _refresh_camera_comparison(self, reference):
+        workspace=self.camera_workspace;record=workspace.current_record
+        path=workspace.current_path;site=reference.get('camera') if isinstance(reference.get('camera'),dict) else {}
+        table=self.tb_hik_camera_compare if workspace.device=='hik' else self.tb_pick_compare if workspace.mech.phase=='pick' else self.tb_monitor_compare
+        if workspace.device=='hik':
+            count=8 if workspace._kind=='high_low' else 4
+            names=[f'P{i}' for i in range(1,count+1)]
+            output=workspace.current_prediction
+            pairs=[['角点世界坐标',''],['拍照位 PLC 坐标',''],
+                ['当前角点',workspace._selected_point],
+                ['图像文件',Path(path).name if path else None],
+                ['拍照时间',record.get('captured_at')],
+                ['单张耗时',f"{output['elapsed_s']:.2f} 秒" if output.get('elapsed_s') is not None else None],
+                ['流程编号',record.get('run_id')],
+                ['当前标定',workspace.processor.calibration_source() if hasattr(workspace.processor,'calibration_source') else '第二组.mfa']]
+            self._fill_table(table,pairs)
+            for row,column,axes in ((0,1,('X','Y','Z')),(1,1,('X','Y','Z','R'))):
+                grid=table.cellWidget(row,column)
+                if grid is None:
+                    grid=CornerCoordinatesGrid(table,slot_count=count,axes=axes);table.setCellWidget(row,column,grid)
+                grid.set_slot_count(count)
+            ours=[]
+            for name in names:
+                world=(workspace._results.get(name) or {}).get('world_result') or {}
+                ours.append(world.get('world_xyz_mm') if world.get('world_ready') else [None]*3)
+            table.cellWidget(0,1).set_points(ours,names)
+            poses=[[workspace._bindings.get(name,{}).get(f'capture_{axis}') for axis in 'xyzr'] for name in names]
+            table.cellWidget(1,1).set_points(poses,names)
+            table.cellWidget(1,1).setToolTip('每个角点照片对应的实际PLC拍照位姿；XYZ：mm，R：度')
+            table.resizeRowsToContents()
+            for row in (0,1):table.setRowHeight(row,table.cellWidget(row,1).sizeHint().height()+16)
+            table.item(3,1).setToolTip(path)
+            table.item(5,1).setToolTip('所选单张图像的后台处理耗时：读取/解码、YOLO 检测和三维换算；首张含模型加载与初始化，不含排队时间。')
+        else:
+            phase=workspace.mech.phase
+            output=workspace.current_prediction or {}
+            prediction=output.get('prediction') or {};world=output.get('world_result') or {}
+            status={'success':'识别完成','review':'需复核','partial':'部分结果','failed':'未识别'}.get(prediction.get('status'),'---')
+            if output.get('error'):status='处理失败'
+            elapsed=output.get('elapsed_s')
+            elapsed_text=f'{float(elapsed):.2f} 秒' if elapsed is not None else '---'
+            position=pallet_position(workspace.mech._selected_round)
+            capture=[record.get(f'{phase}_capture_{axis}') for axis in 'xyzr']
+            captured_at=record.get(phase+'_captured_at')
+            if phase=='pick':
+                captured_at=captured_at or record.get('started_at')
+                pairs=[['当前排位',position,''],['拍照位 PLC 坐标','',''],
+                    ['插取点坐标','',''],['图像文件',Path(path).name if path else None,''],
+                    ['拍照时间',captured_at,''],['流程编号',record.get('run_id'),''],
+                    ['来源','现场样本预览 · 不保存' if record.get('_sample_preview') else '实时数据','']]
+                pose_cells=[(1,1,capture,'XYZR'),(2,1,[None,None,None],'XYZ'),
+                    (2,2,_json_value(record.get('pick_site_xyzr_json'),[]),'XYZ')]
+                if world.get('world_ready') and prediction.get('success'):pose_cells[1]=(2,1,world['world_xyz_mm'],'XYZ')
+                pairs += [['识别模型','holes.pt','---'],['识别状态',status,'---'],
+                    ['处理耗时',elapsed_text,'---'],['三维状态',world.get('message'),'---'],
+                    ['复核说明',output.get('error') or prediction.get('failure_reason') or '---','---']]
+                spans=(0,1,3,4,5,6)
+            else:
+                monitoring_status={'ready':'候选估算完成','not_ready':'参考深度不可用'}.get(world.get('status'),'---')
+                pairs=[['当前排位',position],['拍照位 PLC 坐标',''],
+                    ['图像文件',Path(path).name if path else None],['拍照时间',captured_at],
+                    ['横向估算状态',monitoring_status],['流程编号',record.get('run_id')],
+                    ['来源','现场样本预览 · 不保存' if record.get('_sample_preview') else '实时数据']]
+                pose_cells=[(1,1,capture,'XYZR')];spans=()
+                from services.pallet_positions import monitoring_edge
+                focus=monitoring_edge(workspace.mech._selected_round)
+                pairs += [['识别模型','direct.pt'],['关注边缘','转正图左侧（右侧放置）' if focus=='left' else '转正图右侧（左侧放置）'],
+                    ['比较基准','随货上车的下方托盘' if prediction.get('pallet_box') else '---'],['方向 / 单位','基准托盘宽度方向 / mm']]
+                measured=world.get('objects') or []
+                value=world.get('candidate_outward_mm');pixels=world.get('two_d_protrusion_px')
+                estimate=f'约 {value:.2f}' if value is not None else '---'
+                kind=world.get('selected_object_kind');index=world.get('selected_object_index')
+                location=(f'货物第{index}层' if kind=='cargo' else f'上层托盘{index}') if kind and index else '---'
+                decision='候选有外伸' if world.get('has_outward') else '候选未外伸' if world.get('has_outward') is False else '---'
+                pairs += [['二维重点对象',location],['二维外伸(px)',f'{pixels:.2f}' if pixels is not None else '---'],
+                    ['候选外伸估算(mm)',estimate],['候选判断',decision]]
+                failures=[obj['key']+'：'+obj.get('message','') for obj in measured if not obj.get('success')]
+                pairs += [['处理耗时',elapsed_text],['估算说明',world.get('message')],
+                    ['处理说明',output.get('error') or '；'.join(failures) or prediction.get('failure_reason') or '---']]
+            self._fill_table(table,pairs)
+            for row in spans:table.setSpan(row,1,1,2)
+            for row,column,pose,axes in pose_cells:
+                grid=table.cellWidget(row,column)
+                if grid is None:grid=PoseCoordinatesGrid(table,axes=axes);table.setCellWidget(row,column,grid)
+                grid.set_pose(pose)
+            table.resizeRowsToContents()
+            for row in {r for r,_,_,_ in pose_cells}:table.setRowHeight(row,70)
+            table.item(3 if phase=='pick' else 2,1).setToolTip(path)
+            if self.center_tab_bar.currentIndex() in (3,4):
+                self.comparison_title.setText(('托盘插孔识别' if phase=='pick' else '货物动态监测')+' · 结果与拍照记录')
+                self.comparison_note.setText('holes.pt · 同步深度、标定及实际拍照位换算XYZ' if phase=='pick' else '二维最大外伸候选 · 内部深度换算 · 仅估算宽度方向(mm)')
 
     # ------------------------------------------------------------------ 表格刷新
     def _fill_table(self, table: QTableWidget, rows: list[list]) -> None:
         table.setRowCount(len(rows))
         for r, row in enumerate(rows):
             for c, value in enumerate(row):
-                table.setItem(r, c, _cell(value, Qt.AlignmentFlag.AlignLeft))
+                item = _cell(value, Qt.AlignmentFlag.AlignLeft)
+                if c == 0 and table.objectName() == 'comparisonTable':
+                    field_font = interface_font()
+                    field_font.setPixelSize(13)
+                    item.setFont(field_font)
+                item.setToolTip('' if value is None else str(value))
+                table.setItem(r, c, item)
         table.resizeRowsToContents()
+
+    def _refresh_context_comparisons(self, reference: dict, radar: list, display: dict) -> None:
+        """Keep the right panel useful in each tab without inventing site values."""
+        def text(table, row, column):
+            item = table.item(row, column) if row >= 0 else None
+            return item.text() if item is not None and item.text() else '---'
+
+        def fill(table, rows):
+            self._fill_table(table, [[label, _fmt(ours) if ours is not None else '---',
+                _fmt(site) if site is not None and site != '' else '---'] for label, ours, site in rows])
+
+        site_guide = _format_points(reference.get('hik_guide_plc_coordinates') or [])
+        self._refresh_camera_comparison(reference)
+
+        transfer_reference = reference.get('transfer') if isinstance(reference.get('transfer'), dict) else {}
+        fill(self.tb_transfer_compare, [
+            ['最近发送时间', text(self.tb_transfer, 0, 0) if self.tb_transfer.rowCount() else '---', transfer_reference.get('sent_at')],
+            ['数据组 / 步骤', ' / '.join(text(self.tb_transfer, 0, column) for column in (1, 2)) if self.tb_transfer.rowCount() else '---',
+             transfer_reference.get('group_step')],
+            ['发送内容', text(self.tb_transfer, 0, 4) if self.tb_transfer.rowCount() else '---', transfer_reference.get('payload')],
+            ['ACK（记录）', text(self.tb_transfer, 0, 5) if self.tb_transfer.rowCount() else '---', transfer_reference.get('ack')],
+            ['解析结果（记录）', text(self.tb_transfer, 0, 6) if self.tb_transfer.rowCount() else '---', transfer_reference.get('parse_status')],
+        ])
+        fill(self.tb_overview_compare, [
+            ['当前流程', self.engine.current_run_id or '未开始', reference.get('workflow_run_id')],
+            ['当前托盘', self.engine.current_pallet or '---', None],
+            ['当前角点', self.engine.current_corner or '---', None],
+            ['点云来源', '实时自动' if getattr(self.radar_preview, 'auto_mode', True) else '手动演示 · 不保存', reference.get('source')],
+            ['处理状态', display.get('message') or ('已有自动记录' if radar else '等待现场点云'), reference.get('message')],
+            ['海康引导坐标', '---', site_guide],
+            ['现场参考', '已接入' if reference else '---', reference.get('coordinate_frame')],
+        ])
 
     def refresh(self) -> None:
         # 把新流程的数据推给原项目的数字孪生场景
@@ -913,63 +972,114 @@ class MainWindow(QMainWindow):
             f"当前托盘 {self.engine.current_pallet or '-'}　"
             f"当前角点 {self.engine.current_corner or '-'}")
 
-        # 雷达（需求清单字段）
-        radar = self.db.fetch("radar_measure", order="measure_id DESC", limit=1)
-        if radar:
-            r = radar[0]
-            corners = json.loads(r.get("corners_json") or "[]")
-            guide = json.loads(r.get("hik_guide_json") or "[]")
-            # 算法结果放最上面，坐标单独排版成点号+换行，避免一长串 JSON。
-            pairs = [
-                ("雷达角点 XYZ(mm)【算法结果】", ""),
-                ("海康引导坐标【算法结果】", ""),
-                ("人工补偿 AxE1 / AxE2 / Ay【算法结果】",
-                 f"{r.get('comp_axe1')} / {r.get('comp_axe2')} / {r.get('comp_ay')}"),
-                ("测量编号 / 车次", f"{r['measure_id']} / {r['run_id']}"),
-                ("单板/高低板", "高低板" if r.get("high_low_board_flag") else "平板"),
-                ("有无前挡板", r.get("has_front_baffle")),
-                ("有无垫木", r.get("has_dunnage")),
-                ("底板长 / 宽 / 高(mm)", f"{r.get('length')} / {r.get('width')} / {r.get('height')}"),
-                ("偏转角度", r.get("deflection_angle")),
-                ("原始点云路径", r.get("point_cloud_path")),
-                ("扫描 / 完成时间", f"{r.get('scan_time')} / {r.get('measured_at')}"),
-            ]
-        else:
-            pairs = [("提示", "尚无雷达数据，点击“开始装车”后自动生成")]
-        self._fill_table(self.tb_radar, [[k, v] for k, v in pairs])
-        if radar:
-            self.tb_radar.setItem(0, 1, _point_cell(_format_points(corners)))
-            self.tb_radar.setItem(1, 1, _point_cell(_format_points(guide)))
-            self.tb_radar.resizeRowsToContents()
+        # The demo remains entirely in RAM; only automatic records are queried.
+        automatic = getattr(self.radar_preview, 'auto_mode', True)
+        radar = self.db.fetch("radar_measure", where="source_mode=%s", params=("automatic",),
+                              order="measure_id DESC", limit=1) if automatic else []
+        display = self._display_lidar_result
+        if display:
+            saved = self.db.fetch('radar_measure', where='measure_id=%s',
+                                  params=(display['lidar_measure_id'],), limit=1) if display.get('lidar_measure_id') else []
+            row = dict(saved[0]) if saved else {}
+            # Private payloads contain RAM cloud arrays and never belong in JSON.
+            public_result = {key: value for key, value in display.items() if not key.startswith('_')}
+            row.update(build_result_fields(public_result))
+            row.update(measure_id=display.get('lidar_measure_id'), run_id=display.get('workflow_run_id'),
+                source_mode=display.get('input_source', 'automatic' if automatic else 'manual'),
+                point_cloud_path=display.get('pcd_path'), scan_time=display.get('scan_time'),
+                measured_at=display.get('measured_at') or row.get('measured_at'),
+                processing_status=display.get('processing_status') or ('completed' if display.get('success') else 'failed'))
+            radar = [row]
+        r = radar[0] if radar else {}
+        corners = _json_value(r.get('corners_json'), [])
+        reference = _json_value(r.get('reference_result_json'), {})
+        if not isinstance(reference, dict):
+            reference = {}
+        # Legacy hik_guide_json has no guaranteed site provenance and is ignored.
+        site_guide = reference.get('hik_guide_plc_coordinates') or []
+        normalized = build_result_fields(reference) if reference else {}
+        states = {'queued': '等待处理', 'running': '正在计算', 'completed': '已完成',
+                  'partial': '需复核', 'failed': '失败', 'preempted': '已中断，自动任务优先'}
+        missing = '---'
+        dims = lambda values, fallback: (' / '.join(str(value) if value is not None else fallback for value in values)
+                                         if any(value is not None for value in values) else fallback)
+        kind = lambda value, fallback: {1: '高低板', 0: '单板'}.get(value, fallback)
+        flag = lambda value, fallback: {1: '有', 0: '无'}.get(value, fallback)
+        def board_dims(values,low):
+            if low:
+                if values.get('high_low_board_flag')==0:return '---'
+                keys=('rear_board_length','rear_board_width','rear_board_height')
+            else:
+                keys=('front_board_length','front_board_width','front_board_height')
+                if values.get('high_low_board_flag')==0 or not any(values.get(key) is not None for key in keys):keys=('length','width','height')
+            return dims([values.get(key) for key in keys],'---')
+        stored_result = _json_value(r.get('algorithm_result_json'), {})
+        pairs = [
+            ['雷达角点坐标', '', ''],
+            ['板型', kind(r.get('high_low_board_flag'), missing), kind(normalized.get('high_low_board_flag'), '---')],
+            ['前挡板', flag(r.get('has_front_baffle'), missing), flag(normalized.get('has_front_baffle'), '---')],
+            ['垫木', '---' if r.get('high_low_board_flag') == 0 else flag(r.get('has_dunnage'), missing),
+             '---' if normalized.get('high_low_board_flag') == 0 else flag(normalized.get('has_dunnage'), '---')],
+            ['单／高板\n长宽高\n(mm)', board_dims(r,False),board_dims(normalized,False)],
+            ['低板\n长宽高\n(mm)',board_dims(r,True),board_dims(normalized,True)],
+            ['方向偏角\n(°)', r.get('deflection_angle') if r.get('deflection_angle') is not None else missing,
+             normalized.get('deflection_angle') if normalized.get('deflection_angle') is not None else '---'],
+            ['补偿 AxE1', r.get('comp_axe1'), normalized.get('comp_axe1')],
+            ['补偿 AxE2', r.get('comp_axe2'), normalized.get('comp_axe2')],
+            ['补偿 Ay', r.get('comp_ay'), normalized.get('comp_ay')],
+            ['处理状态', states.get(r.get('processing_status'), '等待点云'), reference.get('processing_status', '---')],
+            ['处理耗时', _format_processing_time(display or stored_result), _format_processing_time(reference)],
+
+            ['来源', '实时自动' if automatic else '手动演示 · 不保存', reference.get('source', '---')],
+            ['记录 / 流程', f"{r.get('measure_id') or '---'} / {r.get('run_id') or '---'}" if automatic else '演示，不保存', '---'],
+            ['扫描 / 完成', dims([r.get('scan_time'), r.get('measured_at')], '---'), reference.get('scan_time', '---')],
+            ['点云文件', r.get('point_cloud_path') or '---', reference.get('pcd_path', '---')],
+        ]
+        self._fill_table(self.tb_radar, pairs)
+        for column in (1, 2):
+            if self.tb_radar.cellWidget(0, column) is None:
+                self.tb_radar.setCellWidget(0, column, CornerCoordinatesGrid(self.tb_radar))
+        corner_ids = display.get('corner_ids') or stored_result.get('corner_ids')
+        self.tb_radar.cellWidget(0, 1).set_points(corners, corner_ids)
+        self.tb_radar.cellWidget(0, 2).set_points(reference.get('corner_points_xyz_mm') or [], reference.get('corner_ids'))
+        self.tb_radar.resizeRowsToContents()
+        # Include the comparison table's item padding around all eight slots.
+        self.tb_radar.setRowHeight(0, self.tb_radar.cellWidget(0, 1).sizeHint().height()+16)
 
         # 板面数据
         boards: list[list] = []
-        if radar:
-            r = radar[0]
-            corners = json.loads(r.get("corners_json") or "[]")
-            boards.append(["主车板", _format_points(corners),
-                           r.get("length"), r.get("width"), r.get("height")])
-            if r.get("high_low_board_flag"):
-                boards.append(["高板", "", r.get("front_board_length"), r.get("front_board_width"),
-                               r.get("front_board_height")])
-                boards.append(["低板", "", r.get("rear_board_length"), r.get("rear_board_width"),
-                               r.get("rear_board_height")])
+        detailed = display
+        if not detailed and radar:
+            try:detailed=json.loads(radar[0].get('algorithm_result_json') or '{}')
+            except (ValueError,TypeError):detailed={}
+        if detailed.get('boards'):
+            for board in detailed['boards']:
+                name=('低板' if board.get('board_label')=='label_3' else '高板' if detailed.get('is_high_low_board') else '单板')
+                boards.append([name,_format_points(board.get('corners_xyz_mm') or []),
+                               board.get('length_mm'),board.get('width_mm'),board.get('height_mean_mm')])
+        elif radar:
+            r=radar[0];corners=json.loads(r.get('corners_json') or '[]')
+            boards.append(['底板',_format_points(corners),r.get('length'),r.get('width'),r.get('height')])
         self._fill_table(self.tb_board, boards)
         if boards:
             self.tb_board.setItem(0, 1, _point_cell(boards[0][1]))
             self.tb_board.resizeRowsToContents()
 
-        # 海康
+        # 海康：主图按对应流程/Pn显示，二维识别不冒充三维坐标。
+        hik_rows = self.db.fetch('hik_photo',order='photo_id')
+        pallet_rows = self.db.fetch('pallet_task',order='pallet_id')
+        self._active_reference = reference
+        self._sync_camera_workspace(hik_rows,pallet_rows)
         self._fill_table(self.tb_hik, [[
             h["corner_no"],
-            h["result_x"], h["result_y"], h["result_z"], h["result_r"],
-            h["capture_x"], h["capture_y"], h["capture_z"], h["capture_r"],
-            h["captured_at"],
-        ] for h in self.db.fetch("hik_photo", order="photo_id")])
+            h.get("result_x"), h.get("result_y"), h.get("result_z"), h.get("result_r"),
+            h.get("capture_x"), h.get("capture_y"), h.get("capture_z"), h.get("capture_r"),
+            h.get("captured_at"),
+        ] for h in hik_rows])
 
         # 梅卡
         mech_rows = []
-        for p in self.db.fetch("pallet_task", order="pallet_id"):
+        for p in pallet_rows:
             actual = json.loads(p.get("actual_pose_json") or "{}").get("货物实际位置", "")
             dev = json.loads(p.get("deviation_json") or "{}")
             mech_rows.append([
@@ -1002,8 +1112,9 @@ class MainWindow(QMainWindow):
         # DB200 状态
         rows, history = self.db200.snapshot()
         self._fill_table(self.tb_db200, [[
-            r["label"], r["start_flag"], r["done_flag"], r["step"], r["payload"], r["parse_status"]
+            r["label"], r["start_flag"], r["done_flag"], f"{r['step']} · {r['payload']}"
         ] for r in rows])
         pending = [r for r in rows if r["pending"]]
         self.btn_ack.setEnabled(bool(pending) and not self.rb_auto.isChecked())
+        self._refresh_context_comparisons(reference, radar, display)
         self._apply_step_selection()

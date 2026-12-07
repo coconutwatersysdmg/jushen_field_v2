@@ -1,97 +1,57 @@
-# 现场装车作业系统 v2
+# 现场装车作业系统
 
 ## 启动
 
-1. 启动 MySQL，准备好库 `jushen_field_test`。
-2. 安装依赖：PySide6、PyMySQL、numpy、opencv-python、torch 等（雷达算法依赖老项目同款环境）。
-3. 在项目根目录运行：
+双击外层或本目录的 `启动软件.bat`，使用软件自带 `.venv`；打开前确保 MySQL80 服务运行。
+启动默认最大化；点击标题栏的还原按钮后，窗口居中，宽高约为屏幕可用区域的 70%，并保留界面所需最小尺寸。
+`启动软件.bat --check` 仅检查启动导入，不连接设备或改数据库。
+数据库连接支持 `JUSHEN_MYSQL_HOST/PORT/DB/USER/PASSWORD` 环境变量。
 
-   ```bash
-   python main.py
-   ```
+## 当前功能
 
-   默认 `RUNTIME_MODE=simulation`，无需 bat、无需额外参数。连接参数可用 `JUSHEN_MYSQL_HOST/PORT/DB/USER/PASSWORD` 覆盖。
+- 雷达：工控机共享目录监听 → ITL 转 PCD → 卡车提取 → RANSAC 板型判断 → 单板/高低板各自模型 → 投影、边线与高度拟合 → 真实角点及尺寸结果。
+- 角点精定位：最新 YOLO Pose → 图像小绿点 → 同步深度与实际 PLC 拍照 XYZR → 世界 XYZ；暂用 `camera_config/hik_hand_eye.json` 标定。
+- 托盘插孔识别、货物动态监测：两页按 12 排左右位置显示实拍照片，记录实际拍照 PLC 位；插孔页另外记录现场插取 XYZ。
+- 两个托盘算法已经接入：插孔识别调用 `detect_center`，动态监测调用 `detect_offset`。沿用交付的三份权重（托盘检测、ROI孔精修、货物监测）及默认640/.25参数。完整原图转正后推理，叠加结果后才生成界面缩略图。
+- 数字孪生、流程、DB200 交换区、下传记录和 MySQL 记录保留。
 
-## 工作流程
+## 现用算法与配置
 
-一辆车（`run_id`）从雷达扫描开始，逐角点拍照，再按托盘循环放货：
+- 雷达：`algorithm_modules/lidar_point_cloud_module`，单板/高低板每组 98,304 点；模型及参数保持已确认版本。
+- 雷达统一算法配置：`lidar/system_config.py`；车头横线超出 ±3° 后限角重拟合、卡车 Z 轴旋转 -1°、高度取点区等原有设置不变。
+- 雷达共享接收：`lidar_config/lidar_pipeline.json`；ITL 标定：`lidar_config/itl_conversion.ini`、`itl_sensor_compensation.json`。
+- 角点：`algorithm_modules/truck_corner_yolo_module`，保留当前 best.pt、HIBAG 读取与二维转三维方法。
+- 托盘：`algorithm_modules/pallet_vision_module`；`common/legacy_measurement.py` 是新交付算法正在调用的测量函数，属于当前核心。
 
-```text
-① 选择车型、建车次
-② 雷达扫车板（每车一次）
-③ 算粗角点与海康引导坐标（每车一次）
-④ PLC 到位，海康逐角点拍照
-⑤ 由图像解算角点坐标
-   ┌──────── 每个托盘循环 ────────┐
-   ⑥ 梅卡相机拍插孔
-   ⑦ 由图像算插取坐标
-   ⑧ 按插孔坐标插取，PLC 放货
-   ⑨ 放货后拍照
-   ⑩ 算货物实际位置与偏差、垂直度检测
-   └────────────────────────────┘
-车次结束 → 下一辆车
-```
+## 数据接收与流程
 
-流程是**单线程顺序执行**的：一步算完、结果落库并进入下一步，不会并行抢跑；每辆车、每个角点、每个托盘都按这个节奏走。
+真实文件统一保存在外层同级 `jushen_field_data/itl`、`pcd`、`hik`、`mech`。
+默认实时自动处理雷达新文件；手动选择真实文件用于演示，结果不入库。原始几百万点不预览，只显示最终分割结果。
 
-当前默认是**离线对比模式**（`JUSHEN_OFFLINE_COMPARE=1`）：各步结果只写本地库和下传记录，**不真正下传 PLC、也不等 ACK**。需要演练 DB200 握手时设 `JUSHEN_OFFLINE_COMPARE=0`，此时写 send 区并等对方在 rev 区置「处理完毕」才放行；「解析结果」只记录，不挡流程。
+“开始装车”建立流程后等待与本流程明确关联的实际记录，不再生成模拟照片、随机角点、插取点或偏差。
+海康引导坐标只接受现场提供的数据。未到达的照片、PLC 拍照位或三维结果保持等待；停止后不标记为完成。
+已接通的图像与点位关联、后台识别、四/八角点表格、世界 XYZ 及处理耗时显示保留。
 
-## 模拟模式怎么用
+当前 `JUSHEN_OFFLINE_COMPARE=1` 只做本地结果留档，不向 PLC 下发运动。DB200 真实协议仍需现场接入；本地交换区占位不代表通信已打通。
 
-- 顶栏选车型、角点数（4/8）、每车托盘数、车辆数，点「开始装车」，流程自动往下跑。
-- 每步算法结果**一算完就刷新对应表格**（不再等 300ms 轮询）；角点在「角点作业」、板面/引导坐标在「板面数据」、托盘与偏差在「托盘循环」、照片在「本流程相机」。
-- **点左侧任一步骤**，中间会自动跳到对应 tab 并高亮该步骤的历史数据与计算结果，随时回看。
-- 「暂停 / 停止 / 清空数据」控制流程；清空只删车牌以 `模拟-` 开头的车次。
-- 收到假 PCD / 假相机图像会自动跳到「实时雷达」/「本流程相机」页；顶栏勾选框可关闭自动跳页。
-- 「实时雷达」点云视图可像 CloudCompare 一样操作：**左键拖拽旋转、右键/中键拖拽平移、滚轮缩放、双击复位**；也保留箭头按钮和「复位」按钮。
-- 底部「运行日志」默认收起，点箭头展开。
+海康采集入口为 `receive_hik_capture`；梅卡入口为 `receive_mech_capture(path, phase, run_id=..., row_no=..., side=..., capture_pose=[X,Y,Z,R], site_pick_pose=[X,Y,Z], captured_at=..., capture_meta=...)`。
+梅卡 phase 为 pick/place，side 为 left/right；动态监测不接收现场计算结果。每排先右后左，不通过文件名猜测真实排位或阶段。
 
-数据文件统一放在**项目外**的平级目录 `jushen_field_data/`（本机演练存模拟数据，现场直接存实际数据），不往仓库里堆：
+“预览现场样本”只验证显示，不运行算法、不写数据库；正式数据到达时按当前流程更新。横置梅卡图仅显示时顺时针转正，不修改源图。
 
-```text
-jushen_field_data/
-├── hik/          海康角点模拟照片
-├── mech/         梅卡插孔/放货后模拟照片
-├── pcd/          本次演练复制出的车板点云（真实点云素材的硬链接）
-├── pcd_source/   用户提供的真实车板点云 + 算法实测结果模板
-└── itl/          ITL→PCD 的输入目录
-```
+预览中点击“运行本页样本算法”可明确选择插孔或监测阶段测试，结果仅在内存中；重复点击支持重跑，返回实时数据会取消尚未开始的预览任务。材质默认自动复核，可按实际底部子托盘选择木质、白塑料或黑塑料。
 
-雷达演练素材是从用户已有车板点云里选的 `20261014_173750_board.pcd`（6417×2383×978mm，4 个算法实测角点），不再是随机生成的矩形点云。业务结果仍写进 MySQL 六张表。
+正式接收的照片按流程、排位与pick/place阶段自动识别和保存。右侧展示定位/偏移、复核原因和单张耗时；现场插取XYZ独立保存，不充当本软件计算结果。历史不带照片/模型/上下文签名的XYZ不作为当前定位结果。
 
-## 雷达文件夹监控（已完整迁移）
+插孔通过交付算法的复核后，读取同时间戳深度、内参、外参与实际拍照位，输出PLC基坐标XYZ(mm)。当前默认标定在 `camera_config/mech_calibration.json`，来自用户测试集2026-10-19；原彩色尺寸2000×1500、深度2048×1536。RGB和深度使用各自内参及两相机变换重投影，不按图像尺寸比例直接索引深度。深度使用Mech-Vision 8UC4浮点编码(mm)，标定位姿为米+WXYZ四元数；EyeInHand还需同步法兰位姿。模型未通过、资料缺失或版本不一致时XYZ保持---，不会合成位置。
 
-`radar_monitor.py` 每 700ms 扫描本地目录，复刻老程序的现场链路：
+监测模型当前输出的是货物/上层托盘的左右边缘投影偏移(px)，正值为向外超出；不会把像素写入毫米偏差字段或假造现场未反馈的监测值。
 
-- `scripts/radar_sync.ps1`：现场模式下从工控机 SMB 共享目录拉 `.itl` 文件到 `workdir/存itl`；
-- `radar/itl_conversion_service.py`：ITL→PCD 后台常驻转换（同原程序，不受算法开关影响）；
-- `radar/point_cloud_processing_service.py`：PCD → PointNet++ 几何/角点（现场模式自动运行，本机可用 `JUSHEN_RADAR_AUTO_ALG=1` 打开）；
-- `utils/pcd_preview.py`：PCD 预览，「实时雷达」页显示类似 CloudCompare 的**彩色 3D 点云视图**（按高度着色、带地面网格和 XYZ 轴，支持左键旋转/右键平移/滚轮缩放/双击复位）；ITL 转成 PCD 的代码在 `radar/itl_conversion_service.py` + `utils/itl_to_pcd.py`，配置在 `radar_config/itl_conversion.ini`，均包含在本项目内；
-- 新 PCD / 新图像到达时发信号给界面，自动跳 tab。
+数据包支持原始拍照子文件夹，按相机+完整时间戳唯一配对。现场适配器应在RGB、深度和拍照位齐备后调用接收入口；后续补齐资料可重新提交同一张照片的capture_meta。`capture_meta`可包含depth_path、camera_id、intri_param/extri_param及flange_pose_xyz_wxyz_m；缺内外参时使用软件内当前相机标定。文件签名、模型、深度/标定或实际拍照位变化会使旧结果失效。
 
-相机照片的 SMB 拉取地址用 `JUSHEN_HIK_SHARE` / `JUSHEN_MECH_SHARE` 配置，留空则只扫本地目录。
+厂商格式依据：[内外参含义](https://community.mech-mind.com/t/topic/2457)、[深度PNG浮点编码](https://community.mech-mind.com/t/topic/1701)。当前计算使用该标定的PLC基坐标，数值精度需以现场对应插取点比对确认；不自动建立与雷达坐标系之间的新变换。
 
-## 目录
+## 目录整理
 
-```text
-main.py            入口
-config.py          MySQL / 运行模式 / 目录与演示参数
-storage.py         MySQL 读写与六张业务表
-db200.py           DB200 send/rev 网关（模拟 + 现场占位）
-flow.py            ①~⑩ 十步流程引擎
-simulator.py       本机演练假数据
-radar_monitor.py   文件夹监控、ITL→PCD、算法调度、自动跳页
-ui.py              主界面（流程 / 多 tab / DB200 / 日志）
-twin/              数字孪生 QML 与状态桥
-radar/  radar_config/  utils/  algorithm_modules/   迁移来的雷达算法链路
-scripts/           文件夹同步 PowerShell 脚本
-self_check.py      开机自检
-```
-
-## 现场接入改动点
-
-- `db200.py` 的 `FieldDB200`：填入真实 OPC UA / Web API 地址和 send/rev 变量定义；
-- `simulator.py`：各 `fake_*` 函数替换为真实算法/设备调用，返回字段名保持不变；
-- `config.py` 或环境变量：设置 `JUSHEN_RUNTIME_MODE=field`、雷达 SMB 与相机共享目录。
-
-`flow.py` 和 `ui.py` 不需要改动。自检：`python self_check.py`。
+旧实验室模式、重复点云算法、旧蓝托盘/OpenCV 算法、旧模型、废弃适配层、自检造数脚本、过程计划和缓存已移除。
+业务数据库、现场原始文件及数据库仍引用的结果文件保留；软件目录内不保留旧代码备份。

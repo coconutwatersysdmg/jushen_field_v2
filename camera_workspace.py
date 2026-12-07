@@ -1,0 +1,269 @@
+"""Separate Hik corner-photo board and Mech-Mind image gallery."""
+from pathlib import Path
+import json
+import uuid
+
+from PySide6.QtCore import QObject,QPointF,QRectF,Qt,Signal,Slot
+from PySide6.QtGui import QColor,QImage,QPainter,QPen
+from PySide6.QtWidgets import QDialog,QGridLayout,QLabel,QVBoxLayout,QWidget
+
+from mech_camera_workspace import MechCameraWorkspace
+from lidar_view_overlays import board_kind
+from services.camera_pose_runtime import CameraImageProcessor,image_signature,point_name
+
+
+class CornerImageView(QWidget):
+    selected=Signal()
+
+    def __init__(self,parent=None):
+        super().__init__(parent);self.image=QImage();self.pixel=None
+        self.point_id=None;self.side=None;self.chosen=False;self.max_image_size=(210,120)
+        self.source_path=None;self.source_signature=None;self.caption_space=24
+        self.setStyleSheet('background:transparent;')
+        self.setMinimumSize(90,56);self.setToolTip('双击放大二维图像')
+
+    def set_image(self,image,pixel=None):
+        self.image=image;self.pixel=pixel;self.update()
+
+    def image_rect(self):
+        if self.image.isNull():return QRectF()
+        available_w,available_h=self.width(),max(1,self.height()-self.caption_space)
+        if self.max_image_size:
+            available_w=min(available_w,self.max_image_size[0]);available_h=min(available_h,self.max_image_size[1])
+        scale=min(available_w/self.image.width(),available_h/self.image.height())
+        w,h=self.image.width()*scale,self.image.height()*scale
+        x=self.width()-w if self.side=='left' else 0 if self.side=='right' else (self.width()-w)/2
+        return QRectF(x,(self.height()-h)/2+(8 if self.caption_space else 0),w,h)
+
+    def marker_position(self):
+        if self.pixel is None or self.image.isNull():return None
+        rect=self.image_rect()
+        return QPointF(rect.left()+self.pixel[0]*rect.width()/self.image.width(),
+                       rect.top()+self.pixel[1]*rect.height()/self.image.height())
+
+    def paintEvent(self,event):
+        painter=QPainter(self)
+        if self.image.isNull():
+            painter.setPen(QColor('#a0acb7'));painter.drawText(self.rect(),Qt.AlignmentFlag.AlignCenter,'---');return
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        painter.drawImage(self.image_rect(),self.image)
+        if self.point_id:
+            rect=self.image_rect();font=painter.font();font.setPixelSize(12);font.setBold(self.chosen);painter.setFont(font)
+            painter.setPen(QColor('#315f85' if self.chosen else '#536b7c'))
+            painter.drawText(QRectF(rect.left(),rect.top()-21,40,18),Qt.AlignmentFlag.AlignLeft,self.point_id)
+        point=self.marker_position()
+        if point is not None:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setPen(QPen(QColor('#effff4'),.6));painter.setBrush(QColor('#00ce58'))
+            painter.drawEllipse(point,2.4,2.4)
+
+    def mousePressEvent(self,event):self.selected.emit();event.accept()
+
+    def full_image(self):
+        # Enlarge the accepted decoded frame, never re-read a mutable IPC file.
+        return self.image
+
+    def mouseDoubleClickEvent(self,event):
+        if self.image.isNull():return
+        dialog=QDialog(self);dialog.setWindowTitle('角点二维图像');dialog.resize(1100,780)
+        layout=QVBoxLayout(dialog);layout.setContentsMargins(8,8,8,8)
+        display=self.full_image()
+        if self.source_path:
+            dialog.setWindowTitle('二维图像')
+        view=CornerImageView(dialog);view.max_image_size=None;view.set_image(display,self.pixel);layout.addWidget(view)
+        dialog.exec()
+
+
+class CornerPhotoCard(QWidget):
+    selected=Signal(str)
+
+    def __init__(self,name,parent=None):
+        super().__init__(parent);self.point_id=name;self.setObjectName('cornerPhotoCard')
+        layout=QVBoxLayout(self);layout.setContentsMargins(0,0,0,0);layout.setSpacing(0)
+        self.state=QLabel('---',self);self.state.hide()
+        self.view=CornerImageView();layout.addWidget(self.view,1)
+        self.view.point_id=name;self.view.side='left' if int(name[1:])%2 else 'right'
+        self.view.selected.connect(lambda:self.selected.emit(name));self.set_selected(False)
+
+    def set_selected(self,selected):
+        self.view.chosen=selected;self.view.update()
+
+    def clear(self):self.view.set_image(QImage());self.state.setText('---')
+
+
+class CameraBoardDiagram(QWidget):
+    def __init__(self,parent=None):super().__init__(parent);self.kind='high_low';self.setFixedWidth(280)
+
+    def paintEvent(self,event):
+        painter=QPainter(self);painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w,h=self.width(),self.height();left,right=44.,w-44.
+        model_height=min(h*.9,560.);offset=(h-model_height)/2
+        def py(fraction):return offset+model_height*fraction
+        font=painter.font();font.setPixelSize(11);painter.setFont(font)
+        high=self.kind=='high_low'
+        points=[(.15,1),(.34,3),(.46,5),(.88,7)] if high else [(.25,1),(.78,3)]
+        first=py(points[0][0])
+        cab=QRectF(left+3,max(4,first-48),right-left-6,32)
+        painter.setPen(QPen(QColor('#a8bac9'),1));painter.setBrush(QColor('#e7edf3'));painter.drawRoundedRect(cab,5,5)
+        painter.setPen(QColor('#536b7d'));painter.drawText(cab,Qt.AlignmentFlag.AlignCenter,'车头')
+        def deck(top,bottom,title,start,color,fill):
+            rect=QRectF(left,py(top),right-left,model_height*(bottom-top))
+            painter.setPen(QPen(QColor(color),1.5));painter.setBrush(QColor(fill));painter.drawRect(rect)
+            painter.drawText(rect,Qt.AlignmentFlag.AlignCenter,title)
+            for offset,(x,y,is_left) in enumerate(((left,py(top),True),(right,py(top),False),(left,py(bottom),True),(right,py(bottom),False))):
+                painter.setPen(Qt.PenStyle.NoPen);painter.setBrush(QColor(color));painter.drawEllipse(QPointF(x,y),2.8,2.8)
+                painter.setPen(QColor('#405b70'));painter.drawText(QRectF(x-35 if is_left else x+5,y-9,30,18),Qt.AlignmentFlag.AlignCenter,f'P{start+offset}')
+        if high:
+            deck(.15,.34,'高板',1,'#258466','#e5f3ec')
+            deck(.46,.88,'低板',5,'#a77e2d','#fcf2d9')
+        else:deck(.25,.78,'单板',1,'#258466','#e5f3ec')
+
+
+class CameraWorkspace(QObject):
+    selectionChanged=Signal(str,str,dict)
+    contextChanged=Signal(str)
+    captureProcessed=Signal(dict)
+
+    def __init__(self,parent=None,processor=None):
+        super().__init__(parent)
+        self.processor=processor or CameraImageProcessor(self)
+        self.processor.completed.connect(self._on_processed)
+        self._scope=object();self._bindings={};self._results={};self._jobs={}
+        self._received_hik=set()
+        self._selected_point='P1';self._kind='high_low'
+        self._device='hik'
+        self.hik_page=QWidget();hik_layout=QVBoxLayout(self.hik_page);hik_layout.setContentsMargins(8,8,8,8);hik_layout.setSpacing(8)
+        self.hik_status=QLabel('---');self.hik_status.setObjectName('mutedLabel');hik_layout.addWidget(self.hik_status)
+        board=QWidget();self.board_grid=QGridLayout(board);self.board_grid.setContentsMargins(0,0,0,0);self.board_grid.setSpacing(8)
+        self.diagram=CameraBoardDiagram();self.cards={}
+        for i in range(1,9):
+            name=f'P{i}';card=CornerPhotoCard(name);card.selected.connect(self.select_point);self.cards[name]=card
+        self._arrange();hik_layout.addWidget(board,1)
+        self.mech=MechCameraWorkspace(self.processor,CornerImageView,self)
+        self.mech.selectionChanged.connect(self._on_mech_selection)
+        self.mech.phaseChanged.connect(self._on_mech_phase)
+
+    def _arrange(self):
+        while self.board_grid.count():self.board_grid.takeAt(0)
+        count=8 if self._kind=='high_low' else 4
+        for index,(name,card) in enumerate(self.cards.items()):
+            card.setVisible(index<count)
+            if index<count:self.board_grid.addWidget(card,index//2,0 if index%2==0 else 2)
+        self.board_grid.addWidget(self.diagram,0,1,count//2,1)
+        self.board_grid.setColumnStretch(0,1);self.board_grid.setColumnStretch(1,0);self.board_grid.setColumnStretch(2,1)
+        for row in range(4):self.board_grid.setRowStretch(row,1 if row<count//2 else 0)
+        self.diagram.kind=self._kind;self.diagram.update()
+
+    @property
+    def device(self):return self._device
+
+    @property
+    def current_record(self):
+        if self.device=='hik':return self._bindings.get(self._selected_point,{})
+        return self.mech.current_record
+
+    @property
+    def current_prediction(self):return self._results.get(self._selected_point,{}) if self.device=='hik' else self.mech.current_output
+
+    @property
+    def current_path(self):
+        return self.current_record.get('photo_path','') if self.device=='hik' else self.mech.current_path
+
+    def set_device(self,device):
+        if device not in ('hik','mech'):raise ValueError('Unknown camera device')
+        if device!=self._device:
+            self._device=device;self.contextChanged.emit(device)
+
+    def select_point(self,name):
+        if name not in self.cards:return
+        self._selected_point=name
+        for key,card in self.cards.items():card.set_selected(key==name)
+        self.selectionChanged.emit('hik',self.current_record.get('photo_path',''),dict(self.current_record))
+
+    def receive_image(self,path,device):
+        if device=='hik':self._received_hik.add(str(Path(path).resolve()))
+        else:self.mech.receive_image(path)
+
+    def sync(self,hik_rows,pallet_rows,*,run_id=None,board_result=None,default_count=8,pallet_count=3):
+        # Scope all cards to one explicit workflow; never mix different trucks.
+        scope=run_id
+        if scope is None:
+            available=[row.get('run_id') for row in hik_rows if row.get('run_id') is not None]
+            available += [row.get('run_id') for row in pallet_rows if row.get('run_id') is not None]
+            scope=max(available) if available else None
+        if scope!=self._scope:
+            if not self.mech.preview_active:self.processor.cancel_waiting()
+            self._scope=scope;self._bindings={};self._results={};self._jobs={}
+            self._selected_point='P1'
+            for card in self.cards.values():card.clear()
+        selected=[row for row in hik_rows if row.get('run_id')==scope]
+        kind=board_kind(board_result or {})
+        if kind is None:kind='high_low' if default_count==8 or any((point_name(row.get('corner_no')) or 'P0')>'P4' for row in selected) else 'single'
+        if kind!=self._kind:self._kind=kind;self._arrange()
+        latest={}
+        for row in sorted(selected,key=lambda value:value.get('photo_id') or 0):
+            name=point_name(row.get('corner_no'))
+            if name and row.get('photo_path') and (self._kind=='high_low' or int(name[1:])<=4):latest[name]=dict(row)
+        self._bindings=latest
+        for name in self.cards:
+            if name not in latest:
+                self.cards[name].clear();self._jobs.pop(name,None);self._results.pop(name,None)
+        conflicts=[]
+        for name,record in latest.items():
+            path=Path(record['photo_path'])
+            if not path.is_file():
+                self.cards[name].clear();self._jobs.pop(name,None);self._results.pop(name,None);continue
+            signature=image_signature(path)
+            capture_signature=record.get('capture_image_signature') or record.get('pose_image_signature')
+            if capture_signature and capture_signature!=signature:
+                self.cards[name].clear();self._jobs.pop(name,None);self._results.pop(name,None);conflicts.append(name)
+                self.cards[name].view.setToolTip('图像已改变，需关联本次拍照记录和实际PLC位置')
+                continue
+            geometry_signature=self.processor.geometry_signature(record) if hasattr(self.processor,'geometry_signature') else ''
+            identity=(str(path.resolve()),signature,record.get('photo_id'),record.get('run_id'),self.processor.model_signature,geometry_signature)
+            if self._jobs.get(name,{}).get('identity')==identity:continue
+            token=uuid.uuid4().hex
+            job=dict(device='hik',point_id=name,path=str(path.resolve()),signature=signature,
+                     token=token,identity=identity,record=record,model_signature=self.processor.model_signature,geometry_signature=geometry_signature)
+            if (record.get('pose_status') in ('completed','not_detected') and record.get('pose_image_signature')==signature
+                    and record.get('pose_model_signature')==self.processor.model_signature):
+                try:job['cached_prediction']=json.loads(record.get('pose_pixel_json') or 'null')
+                except (TypeError,ValueError):pass
+            self._jobs[name]=job;self._results.pop(name,None);self.cards[name].clear();self.cards[name].state.setText('识别中')
+            self.processor.submit(job)
+        bound={str(Path(row['photo_path']).resolve()) for row in hik_rows if row.get('photo_path')}
+        unbound=self._received_hik-bound
+        self.hik_status.setText('图像已更新，等待本次拍照记录' if conflicts else '已收到图像，等待对应角点编号' if unbound else f"{'高低板 · 8' if self._kind=='high_low' else '单板 · 4'} 个角点")
+        self.mech.sync(pallet_rows,scope,default_count=pallet_count)
+        if self._kind=='single' and int(self._selected_point[1:])>4:self._selected_point='P1'
+        if self.device=='hik':self.select_point(self._selected_point)
+
+    def _on_mech_selection(self,path,record):
+        if self.device=='mech':self.selectionChanged.emit('mech',path,record)
+
+    def _on_mech_phase(self,phase):
+        if self.device=='mech':self.contextChanged.emit('mech')
+
+    @Slot(dict)
+    def _on_processed(self,payload):
+        job=payload['job'];self.captureProcessed.emit(payload)
+        image=QImage();rgb=payload.get('rgb')
+        if rgb is not None:
+            h,w,_=rgb.shape;image=QImage(rgb.data,w,h,rgb.strides[0],QImage.Format.Format_RGB888).copy()
+        if job['device']=='mech':
+            self.mech.on_processed(payload,image)
+            return
+        name=job['point_id']
+        if self._jobs.get(name,{}).get('token')!=job['token']:return
+        self._results[name]=payload
+        prediction=payload.get('prediction') or {};best=next(iter(prediction.get('detections') or []),{})
+        self.cards[name].view.set_image(image,best.get('pixel_xy'))
+        self.cards[name].state.setText('失败' if payload.get('error') else '已识别' if best else '未检出')
+        self.cards[name].state.setToolTip(payload.get('error') or prediction.get('message') or '')
+        world=payload.get('world_result') or {}
+        self.cards[name].view.setToolTip(payload.get('error') or world.get('message') or '双击放大二维图像')
+        if name==self._selected_point:self.selectionChanged.emit('hik',job['path'],dict(job['record']))
+
+    def shutdown(self):
+        self.processor.shutdown()
+        self.hik_page.close();self.mech.shutdown()

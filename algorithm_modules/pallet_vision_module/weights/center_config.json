@@ -1,0 +1,6 @@
+{
+  "mode": "roi",
+  "imgsz": 640,
+  "choice": "holes_roi640_unfreeze",
+  "selection": "validation_only_same_hole_reference"
+}
