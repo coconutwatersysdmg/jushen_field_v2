@@ -20,7 +20,7 @@ from twin.theme import twin_clear_color
 from twin.twin_bridge import TwinBridge
 from config import (DEFAULT_CORNER_COUNT,
                     DEFAULT_PALLET_COUNT, DEFAULT_VEHICLE_COUNT, MODE_LABEL)
-from db200 import create_gateway
+from db200 import FieldDB200, create_gateway
 from flow import STEPS, FlowEngine
 from lidar_monitor import LidarMonitor
 try:
@@ -137,7 +137,8 @@ class MainWindow(QMainWindow):
         self.db = Database()
         self.camera_store = CameraCaptureStore(self.db)
         self.mech_store = MechCaptureStore(self.db)
-        self.db200 = create_gateway()
+        self.db200 = create_gateway(self.db)
+        self.field_receiver = self.db200 if isinstance(self.db200, FieldDB200) else None
         self.engine = FlowEngine(self.db, self.db200, self)
         self.bridge = TwinBridge(self)
         self.monitor = LidarMonitor(self.db, self)
@@ -152,6 +153,8 @@ class MainWindow(QMainWindow):
         self._set_initial_window_geometry()
         self._connect()
         self.monitor.start()
+        if self.field_receiver:
+            self.field_receiver.start()
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.refresh)
         self.timer.start(300)
@@ -225,7 +228,6 @@ class MainWindow(QMainWindow):
         # 左：流程步骤
         left = QWidget()
         self.left_column = left
-        left.setMinimumWidth(270)
         left_layout = QVBoxLayout(left)
         left_layout.setContentsMargins(0, 0, 0, 0)
         left_layout.setSpacing(8)
@@ -324,7 +326,8 @@ class MainWindow(QMainWindow):
         transfer_page = QWidget()
         transfer_l = QVBoxLayout(transfer_page)
         transfer_l.setContentsMargins(4, 4, 4, 4)
-        transfer_l.addWidget(QLabel("DB200 下传记录（send / ACK / 解析结果）"))
+        transfer_l.addWidget(QLabel("装车流程结果留档" if self.field_receiver
+                                    else "DB200 下传记录（send / ACK / 解析结果）"))
         self.tb_transfer = self._make_table(["时间", "数据组", "步骤", "事件", "详情", "ACK", "解析结果"])
         transfer_l.addWidget(self.tb_transfer)
         self.center_overlay.addWidget(transfer_page)
@@ -334,19 +337,14 @@ class MainWindow(QMainWindow):
         splitter.addWidget(center_wrap)
 
         # DB200 fills the lower left, directly below the process list.
-        gb = QGroupBox("DB200 交换区")
+        gb = QGroupBox(f"DB200 · {self.field_receiver.protocol_label} 接收" if self.field_receiver else "DB200 模拟交换区")
         self.db200_group = gb
         gb_layout = QVBoxLayout(gb)
         gb_layout.setContentsMargins(8, 18, 8, 8)
         gb_layout.setSpacing(8)
-        self.tb_db200 = self._make_table(["数据组", "开始", "完毕", "步骤 / 摘要"])
+        summary_header = "最近入库" if self.field_receiver else "步骤 / 摘要"
+        self.tb_db200 = self._make_table(["数据组", "开始", "完毕", summary_header])
         self.tb_db200.setObjectName('db200Table')
-        self.tb_db200.horizontalHeader().setStretchLastSection(False)
-        self.tb_db200.horizontalHeader().setMinimumSectionSize(24)
-        for column, width in ((0, 98), (1, 34), (2, 34)):
-            self.tb_db200.horizontalHeader().setSectionResizeMode(column, QHeaderView.ResizeMode.Fixed)
-            self.tb_db200.setColumnWidth(column, width)
-        self.tb_db200.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
         gb_layout.addWidget(self.tb_db200, 1)
         mode_row = QHBoxLayout()
         self.rb_auto = QRadioButton("自动 ACK")
@@ -357,6 +355,13 @@ class MainWindow(QMainWindow):
         gb_layout.addLayout(mode_row)
         self.btn_ack = QPushButton("模拟接收（手动 ACK）")
         gb_layout.addWidget(self.btn_ack)
+        if self.field_receiver:
+            for control in (self.rb_auto, self.rb_manual, self.btn_ack):
+                control.hide()
+            self.plc_status = QLabel()
+            self.plc_status.setWordWrap(True)
+            gb_layout.addWidget(self.plc_status)
+            self._plc_notice = None
         left_layout.addWidget(gb, 2)
 
         # Right: Hik results and capture inputs; other contexts compare software/site.
@@ -417,6 +422,24 @@ class MainWindow(QMainWindow):
 
         self.setStyleSheet(WORKBENCH_STYLE)
 
+        # Size once with the display font, so polling preserves operator adjustments.
+        self.tb_db200.ensurePolished()
+        header = self.tb_db200.horizontalHeader()
+        header.setStretchLastSection(False)
+        header.setMinimumSectionSize(24)
+        header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        header.resizeSection(0, 98)
+        metrics = self.tb_db200.fontMetrics()
+        flag_width = max(metrics.horizontalAdvance(text) for text in ("True", "False", "---")) + 20
+        for column in (1, 2):
+            header.resizeSection(column, max(flag_width, header.sectionSizeHint(column)))
+        last_width = max(header.sectionSizeHint(3), metrics.horizontalAdvance("00:00:00") + 20)
+        self.tb_db200.setMinimumWidth(
+            sum(header.sectionSize(column) for column in range(3)) + last_width
+            + 2 * self.tb_db200.frameWidth() + self.tb_db200.verticalScrollBar().sizeHint().width()
+        )
+
     def _make_table(self, headers: list[str]) -> QTableWidget:
         table = QTableWidget(0, len(headers))
         table.setHorizontalHeaderLabels(headers)
@@ -466,6 +489,10 @@ class MainWindow(QMainWindow):
         if hasattr(workspace, 'has_running_threads') and workspace.has_running_threads():
             self._log('正在完成点云读取，请稍后关闭窗口')
             event.ignore()
+            return
+        if self.field_receiver and not self.field_receiver.stop():
+            event.ignore()
+            QTimer.singleShot(250, self.close)
             return
         self.camera_workspace.shutdown()
         self.monitor.stop()
@@ -677,6 +704,8 @@ class MainWindow(QMainWindow):
         self.refresh()
 
     def _mode_changed(self) -> None:
+        if self.field_receiver:
+            return
         auto = self.rb_auto.isChecked()
         self.btn_ack.setEnabled(not auto)
         self.db200.set_mode(auto_ack=auto)
@@ -1103,18 +1132,30 @@ class MainWindow(QMainWindow):
         # 下传记录
         transfers = self.db.fetch("transfer_log", order="transfer_id DESC", limit=120)
         self._fill_table(self.tb_transfer, [[
-            t["sent_at"], t["group_code"], t["step_code"], "发送",
+            t["sent_at"], t["group_code"], t["step_code"],
+            "本地留档" if t.get("parse_status") == "仅本地记录" else "发送",
             _fmt(json.loads(t.get("payload_json") or "{}"))[:90],
-            "已接收" if t.get("ack_received") else "等待",
+            ("—" if t.get("parse_status") == "仅本地记录" else
+             "已接收" if t.get("ack_received") else "等待"),
             t.get("parse_status"),
         ] for t in transfers])
 
         # DB200 状态
         rows, history = self.db200.snapshot()
         self._fill_table(self.tb_db200, [[
-            r["label"], r["start_flag"], r["done_flag"], f"{r['step']} · {r['payload']}"
+            r["label"], r["start_flag"], r["done_flag"],
+            r["payload"] if self.field_receiver else f"{r['step']} · {r['payload']}"
         ] for r in rows])
-        pending = [r for r in rows if r["pending"]]
-        self.btn_ack.setEnabled(bool(pending) and not self.rb_auto.isChecked())
+        if self.field_receiver:
+            status, detail = self.field_receiver.status()
+            self.plc_status.setText(status)
+            self.plc_status.setToolTip(f"{self.field_receiver.connection_info}\n{detail}".rstrip())
+            if detail and self._plc_notice != detail:
+                self._log(f"[DB200] {status}　{detail}")
+            if detail or status.startswith("采集中"):
+                self._plc_notice = detail
+        else:
+            pending = [r for r in rows if r["pending"]]
+            self.btn_ack.setEnabled(bool(pending) and not self.rb_auto.isChecked())
         self._refresh_context_comparisons(reference, radar, display)
         self._apply_step_selection()

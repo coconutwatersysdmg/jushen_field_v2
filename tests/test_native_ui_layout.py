@@ -13,7 +13,7 @@ import numpy as np
 from PySide6.QtCore import QObject, QThread, Signal
 from PySide6.QtTest import QTest
 from PySide6.QtGui import QColor, QPixmap
-from PySide6.QtWidgets import QApplication, QWidget
+from PySide6.QtWidgets import QApplication, QHeaderView, QWidget
 
 
 class FakeCloudView(QWidget):
@@ -120,6 +120,22 @@ class NativeLayoutTests(unittest.TestCase):
         self.windows.append(window)
         return window
 
+    def test_field_receiver_starts_with_window_and_shows_read_only_status(self):
+        import ui
+        receiver = ui.FieldDB200(self.db, endpoint="127.0.0.1", protocol="s7")
+        with patch.object(ui, "create_gateway", return_value=receiver), patch.object(receiver, "start") as start:
+            window = self.window()
+        start.assert_called_once()
+        self.assertEqual(window.tb_db200.rowCount(), 4)
+        self.assertEqual(window.plc_status.text(), "等待连接")
+        self.assertEqual(window.db200_group.title(), "DB200 · S7 接收")
+        self.assertIn("127.0.0.1", window.plc_status.toolTip())
+        self.assertIn(f"Rack {receiver.rack} / Slot {receiver.slot}", window.plc_status.toolTip())
+        self.assertEqual(receiver.endpoint, f"s7://127.0.0.1:{receiver.port}/rack/{receiver.rack}/slot/{receiver.slot}/db/200")
+        self.assertTrue(window.btn_ack.isHidden())
+        self.assertTrue(window.rb_auto.isHidden())
+        self.assertEqual(window.tb_db200.item(0, 1).text(), "---")
+
     def test_automatic_and_demo_have_separate_pages_and_ram_clouds(self):
         from lidar_workspace import LidarWorkspace
         view = LidarWorkspace()
@@ -221,8 +237,26 @@ class NativeLayoutTests(unittest.TestCase):
         self.app.processEvents()
         self.assertGreaterEqual(window.step_list.columnWidth(1), 70)
         self.assertEqual(window.tb_db200.horizontalScrollBar().maximum(), 0)
+        self.assertTrue(window.db200_group.contentsRect().contains(window.tb_db200.geometry()))
         self.assertNotIn('（', window.step_list.item(2, 0).text())
         self.assertIn('（', window.step_list.item(2, 0).toolTip())
+
+    def test_db200_flags_fit_and_keep_operator_width_after_refresh(self):
+        window = self.window()
+        table = window.tb_db200
+        header = table.horizontalHeader()
+        row = dict(label="雷达数据", start_flag=False, done_flag=True, step="", payload="", pending=False)
+        with patch.object(window.db200, "snapshot", return_value=([row], [])):
+            window.refresh()
+            for column, value in ((1, "False"), (2, "True")):
+                self.assertEqual(table.item(0, column).text(), value)
+                self.assertEqual(header.sectionResizeMode(column), QHeaderView.ResizeMode.Interactive)
+                self.assertGreaterEqual(table.columnWidth(column), table.sizeHintForColumn(column))
+            widths = [table.columnWidth(column) + 25 for column in (1, 2)]
+            for column, width in enumerate(widths, start=1):
+                header.resizeSection(column, width)
+            window.refresh()
+            self.assertEqual([table.columnWidth(1), table.columnWidth(2)], widths)
 
     def test_selected_camera_and_comparison_survive_gallery_refresh(self):
         with TemporaryDirectory() as folder:

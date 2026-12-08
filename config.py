@@ -19,7 +19,7 @@ RADAR_PCD_DIR = DATA_ROOT / "pcd"
 for _folder in (CAMERA_HIK_DIR, CAMERA_MECH_DIR, RADAR_ITL_DIR, RADAR_PCD_DIR):
     _folder.mkdir(parents=True, exist_ok=True)
 
-# MySQL（现场库：jushen_field_test，六张业务表）
+# MySQL（业务记录和 DB200 采集表）
 MYSQL_HOST = os.getenv("JUSHEN_MYSQL_HOST", "127.0.0.1")
 MYSQL_PORT = int(os.getenv("JUSHEN_MYSQL_PORT", "3306"))
 MYSQL_DATABASE = os.getenv("JUSHEN_MYSQL_DB", "jushen_field_test")
@@ -27,12 +27,31 @@ MYSQL_USER = os.getenv("JUSHEN_MYSQL_USER", "root")
 MYSQL_PASSWORD = os.getenv("JUSHEN_MYSQL_PASSWORD", "123456")
 DB_LABEL = f"{MYSQL_DATABASE}@{MYSQL_HOST}:{MYSQL_PORT}"
 
-# 此开关仅保留 DB200 接口兼容性；算法均处理真实文件，不再有假数据演练。
-# simulation=本地交换区占位；field=待现场协议实现后启用。
-RUNTIME_MODE = os.getenv("JUSHEN_RUNTIME_MODE", "simulation").strip().lower()
+# 现场只读采集默认随软件启动；显式 simulation 可演练本地握手。
+RUNTIME_MODE = os.getenv("JUSHEN_RUNTIME_MODE", "field").strip().lower()
 if RUNTIME_MODE not in ("simulation", "field"):
-    RUNTIME_MODE = "simulation"
-MODE_LABEL = "真实文件处理 · 等待现场数据；PLC 通讯待接入"
+    raise ValueError("JUSHEN_RUNTIME_MODE 须为 field 或 simulation")
+PLC_PROTOCOL = os.getenv("JUSHEN_PLC_PROTOCOL", "s7").strip().lower()
+if PLC_PROTOCOL not in ("s7", "opcua"):
+    raise ValueError("JUSHEN_PLC_PROTOCOL 须为 s7 或 opcua")
+PLC_PROTOCOL_LABEL = {"s7": "S7", "opcua": "OPC UA"}[PLC_PROTOCOL]
+MODE_LABEL = (f"真实文件处理 · DB200 {PLC_PROTOCOL_LABEL} 只读采集" if RUNTIME_MODE == "field"
+              else "真实文件处理 · 本地 DB200 模拟")
+
+# 装车 2 的机架、槽号沿用旧版实时坐标配置。
+S7_IP = os.getenv("JUSHEN_S7_IP", "10.11.207.100").strip()
+S7_RACK = os.getenv("JUSHEN_S7_RACK", "0")
+S7_SLOT = os.getenv("JUSHEN_S7_SLOT", "1")
+S7_PORT = os.getenv("JUSHEN_S7_PORT", "102")
+S7_POLL_S = os.getenv("JUSHEN_S7_POLL_S", "1")
+
+# 切换到 opcua 时使用以下地址和凭据。
+OPCUA_ENDPOINT = os.getenv("JUSHEN_OPCUA_ENDPOINT", "10.11.207.100").strip()
+OPCUA_ROOT_NODEID = os.getenv("JUSHEN_OPCUA_ROOT_NODEID", "").strip()
+OPCUA_USER = os.getenv("JUSHEN_OPCUA_USER", "")
+OPCUA_PASSWORD = os.getenv("JUSHEN_OPCUA_PASSWORD", "")
+OPCUA_SECURITY = os.getenv("JUSHEN_OPCUA_SECURITY", "").strip()
+OPCUA_POLL_S = os.getenv("JUSHEN_OPCUA_POLL_S", "1")
 
 # DB200 四组数据（与 PLC数据需求清单 / DB200 文档一致）
 GROUPS = ("RADAR", "VISION_CORNER", "VISION_FORK", "VERTICALITY")

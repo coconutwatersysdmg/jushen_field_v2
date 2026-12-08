@@ -2,11 +2,24 @@ import json
 import threading
 import unittest
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from flow import FlowEngine
 
 
 class FieldFlowTests(unittest.TestCase):
+    def test_field_transfer_only_archives_local_result_even_with_simulated_ack_requested(self):
+        from db200 import FieldDB200
+        db = Mock()
+        receiver = FieldDB200(db, endpoint="opc.tcp://127.0.0.1:4840")
+        engine = FlowEngine(db, receiver)
+        with patch("flow.OFFLINE_COMPARE", False):
+            self.assertTrue(engine._transfer("RADAR", "S3", {"value": 0}, run_id=7))
+        table, row = db.insert.call_args.args
+        self.assertEqual(table, "transfer_log")
+        self.assertIsNone(row["ack_received"])
+        self.assertEqual(row["parse_status"], "仅本地记录")
+
     def test_waits_for_completed_result_in_exact_workflow(self):
         calls=[];stop=threading.Event()
         def fetch(table,**kw):
