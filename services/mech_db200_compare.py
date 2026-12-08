@@ -1,31 +1,39 @@
 # -*- coding: utf-8 -*-
-"""梅卡本机计算结果与 DB200 现场记录的配对比对。
+"""梅卡本机插取点与 DB200 现场插取点的比对（先到先存、后到补更新）。
 
-配对规则（现场两台机器时钟不同步，故不直接按绝对时间硬配）：
-  1. time  模式：照片工控机时间 + 可配偏移 与 DB200 received_at 就近匹配，
-               超出窗口视为匹配失败。偏移用 JUSHEN_DB200_CLOCK_OFFSET_S 配置，
-               现场标定一次即可（本机时间 - 工控机时间，秒）。
-  2. order 模式：窗口内找不到时按时间先后一一对应（丢图/丢记录会错位）。
+两路各自独立落库到 mech_db200_compare，互不等待：
+  - 本机侧：照片算完 → upsert_our()，按 60 秒分组取最后一张，
+            match_time = 照片工控机时间 + 偏移，补 our_x/y/z
+  - DB 侧：采集写库后 → upsert_db200()，match_time = received_at，
+            补 site_x/y/z（取"拍照结果坐标"，现场确认即插取点）
 
-比对表只存 10 个字段：run_id/pallet_id/photo_path + 本机插取点 our_x/y/z
-+ 现场 DB200 插取点 site_x/y/z（取"拍照结果坐标"，现场已确认它就是插取点）。
-配对时钟、偏差、备注等过程量不入库，偏差在界面按 our-site 现算。
-不改现有业务表。DB200 表不存在时容错返回提示。
+任一方到达时，都在 match_time ± 窗口内找"自己这半边还空着"的记录：
+  找到 → UPDATE 补上（对方先到，这是后到方）
+  没找到且窗口里也没有记录 → INSERT 一条半条（自己先到）
+  窗口里有记录但半边都填了 → 跳过（已比对过，重复触发不写重）
+
+match_time 是统一到本机时钟的时间轴：工控机钟 + 偏移 = 本机钟，
+DB 的 received_at 本来就是本机钟（采集程序跑在本机），所以两路可比。
+偏移默认 420 秒（现场看表约 7 分钟，实际在 6~8 分钟之间浮动），
+窗口默认 90 秒（覆盖 5.5~8.5 分钟）——容忍 6~8 分钟的浮动和少量上报延迟，
+不要求偏差正好等于 420 秒，但也不会宽到把相邻托盘配混。
 """
 from __future__ import annotations
 
 import os
 from datetime import datetime, timedelta
-from math import dist, isfinite
-from pathlib import Path
+from math import isfinite
 from typing import Any
 
-from services.mech_photo_groups import group_photos, photo_time, stamp_of
+from services.mech_photo_groups import group_photos, photo_time
 
 DB200_TABLE = "plc_db200_fork_send"
-OFFSET_S = float(os.getenv("JUSHEN_DB200_CLOCK_OFFSET_S", "0") or 0)
-MATCH_WINDOW_S = float(os.getenv("JUSHEN_DB200_MATCH_WINDOW_S", "300") or 300)
+COMPARE_TABLE = "mech_db200_compare"
+OFFSET_S = float(os.getenv("JUSHEN_DB200_CLOCK_OFFSET_S", "420") or 420)
+MATCH_WINDOW_S = float(os.getenv("JUSHEN_DB200_MATCH_WINDOW_S", "90") or 90)
 GAP_S = float(os.getenv("JUSHEN_PHOTO_GROUP_GAP_S", "60") or 60)
+
+_TIME_FMT = "%Y-%m-%d %H:%M:%S.%f"
 
 
 def _num(value: Any) -> float | None:
@@ -42,7 +50,7 @@ def _dt(value: Any) -> datetime | None:
     if value is None:
         return None
     text = str(value).strip()
-    for fmt in ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S"):
+    for fmt in (_TIME_FMT, "%Y-%m-%d %H:%M:%S"):
         try:
             return datetime.strptime(text, fmt)
         except ValueError:
@@ -77,119 +85,100 @@ def _site_pose(row: dict) -> list[float | None]:
     return [_num(row.get(f"拍照结果坐标{axis}")) for axis in "XYZ"]
 
 
-def pair_records(groups: list[dict], db200_rows: list[dict],
-                 offset_s: float = OFFSET_S, window_s: float = MATCH_WINDOW_S) -> list[dict]:
-    """把每组最后一张照片与 DB200 记录配对。不碰数据库，可离线自测。
-
-    返回按 group_no 排序的配对列表，每项含 group/db/pair_mode/time_gap_s/note。
-    """
-    used_db: set[int] = set()
-    pairs: list[dict] = []
-    ordered_db = list(enumerate(db200_rows))
-
-    for group in groups:
-        captured = group.get("captured_at") or photo_time(group["last"])
-        adjusted = captured + timedelta(seconds=offset_s) if captured else None
-        best_index, best_gap = None, None
-        if adjusted is not None:
-            for index, row in ordered_db:
-                if index in used_db:
-                    continue
-                received = _dt(row.get("received_at"))
-                if received is None:
-                    continue
-                gap = abs((received - adjusted).total_seconds())
-                if gap <= window_s and (best_gap is None or gap < best_gap):
-                    best_index, best_gap = index, gap
-
-        note = ""
-        chosen_index = best_index
-        if best_index is not None:
-            used_db.add(best_index)
-            mode, gap = "time", best_gap
-        else:
-            # 顺序兜底：取最早一条还没用过的 DB 记录
-            mode, gap = "order", None
-            for index, row in ordered_db:
-                if index not in used_db:
-                    used_db.add(index)
-                    chosen_index = index
-                    note = "时间窗口内无匹配，按顺序配对，需人工核对"
-                    break
-            if not note:
-                note = "无可用 DB200 记录"
-        pairs.append(dict(
-            group=group, db=db200_rows[chosen_index] if chosen_index is not None else None,
-            pair_mode=mode, time_gap_s=gap, note=note,
-        ))
-    return pairs
+def _window(db, match_time: datetime) -> list[dict]:
+    """取 match_time ± 窗口内的比对记录。"""
+    lo = (match_time - timedelta(seconds=MATCH_WINDOW_S)).strftime(_TIME_FMT)
+    hi = (match_time + timedelta(seconds=MATCH_WINDOW_S)).strftime(_TIME_FMT)
+    return db.fetch(COMPARE_TABLE, where="match_time BETWEEN %s AND %s", params=(lo, hi))
 
 
-def _already_compared(db, photo_path: str | None) -> bool:
-    """按照片路径去重：同一张照片只比对入库一次。"""
-    if not photo_path:
-        return False
-    rows = db.fetch("mech_db200_compare", where="photo_path=%s", params=(photo_path,), limit=1)
-    return bool(rows)
+def _upsert_half(db, *, match_time: datetime, our: dict | None = None,
+                 site: dict | None = None, verbose: bool = False) -> str:
+    """把一路结果补进比对表。返回 inserted / updated / skipped / no-data。"""
+    side = "our" if our is not None else "site"
+    values = our if our is not None else site
+    if not values or all(v is None for v in values.values()):
+        return "no-data"
+
+    nearby = _window(db, match_time)
+    key_col = "our_x" if side == "our" else "site_x"
+    empty = [row for row in nearby if row.get(key_col) is None]
+    if empty:
+        # 对方先到，找到空着的半条 → 补上（时间最近的一条）
+        target = min(empty, key=lambda r: abs((_dt(r.get("match_time")) - match_time).total_seconds()))
+        db.update(COMPARE_TABLE, "compare_id", target["compare_id"], values)
+        if verbose:
+            print(f"[比对] {side} 补入已有记录 #{target['compare_id']}")
+        return "updated"
+    if nearby:
+        # 窗口内这一半都已填 → 已比对过，重复触发不写重
+        return "skipped"
+
+    # 窗口内没有记录 → 自己先到，新建半条
+    payload = dict(match_time=match_time.strftime(_TIME_FMT))
+    payload.update(values)
+    db.insert(COMPARE_TABLE, payload)
+    if verbose:
+        print(f"[比对] {side} 先到，新建半条 @ {match_time.strftime('%H:%M:%S')}")
+    return "inserted"
 
 
-def compare_and_store(db, *, run_id: int | None = None, verbose: bool = False) -> dict:
-    """主入口：分组 -> 配对 -> 算偏差 -> 入库。返回统计信息，不抛异常到界面。"""
-    stats = dict(groups=0, compared=0, skipped=0, inserted=0, error="")
-    db200_rows, err = fetch_db200(db)
+def upsert_our(db, *, run_id: int | None = None, verbose: bool = False) -> dict:
+    """本机照片算完后调用：分组取最后一张，补本机插取点。"""
+    stats = dict(groups=0, inserted=0, updated=0, skipped=0, no_data=0, error="")
+    try:
+        our_rows = fetch_our_results(db, run_id)
+        items = [dict(r, photo_path=r.get("pick_photo_path"), captured_at=r.get("pick_captured_at"))
+                 for r in our_rows]
+        groups = group_photos(items, GAP_S)
+        stats["groups"] = len(groups)
+        for group in groups:
+            last = group["last"] if isinstance(group["last"], dict) else {}
+            xyz = [_num(last.get(f"pick_result_{axis}")) for axis in "xyz"]
+            captured = group.get("captured_at") or photo_time(last)
+            if captured is None:
+                stats["skipped"] += 1
+                continue
+            match_time = captured + timedelta(seconds=OFFSET_S)
+            our = dict(our_x=xyz[0], our_y=xyz[1], our_z=xyz[2],
+                       photo_path=str(last.get("photo_path") or last.get("pick_photo_path") or ""),
+                       pallet_id=last.get("pallet_id"), run_id=run_id)
+            result = _upsert_half(db, match_time=match_time, our=our, verbose=verbose)
+            stats[result] = stats.get(result, 0) + 1
+    except Exception as exc:
+        stats["error"] = f"本机侧比对失败：{type(exc).__name__}: {exc}"
+    return stats
+
+
+def upsert_db200(db, *, verbose: bool = False) -> dict:
+    """DB200 写库成功后调用：补现场插取点。"""
+    stats = dict(rows=0, inserted=0, updated=0, skipped=0, no_data=0, error="")
+    rows, err = fetch_db200(db)
     if err:
         stats["error"] = err
         return stats
-
-    # 本机组：优先用 pallet_task 里已算出的结果；没有结果时按照片目录分组
-    our_rows = fetch_our_results(db, run_id)
-    if our_rows:
-        items = [dict(r, photo_path=r.get("pick_photo_path"), captured_at=r.get("pick_captured_at")) for r in our_rows]
-    else:
-        from config import CAMERA_MECH_DIR
-        folder = CAMERA_MECH_DIR
-        items = []
-        if folder.is_dir():
-            for path in sorted(folder.rglob("rgb_image_*.jpg")):
-                items.append(dict(photo_path=str(path), timestamp=stamp_of(path)))
-
-    groups = group_photos(items, GAP_S)
-    stats["groups"] = len(groups)
-    if not groups:
-        return stats
-
-    pairs = pair_records(groups, db200_rows, offset_s=OFFSET_S, window_s=MATCH_WINDOW_S)
-    for pair in pairs:
-        group, site_row = pair["group"], pair["db"]
-        last = group["last"]
-        photo_path = str(last.get("photo_path") or getattr(last, "name", "") or "")
-        if site_row is None:
-            stats["skipped"] += 1
-            continue
-        if _already_compared(db, photo_path):
-            stats["skipped"] += 1
-            continue
-
-        our = last if isinstance(last, dict) else {}
-        our_xyz = [_num(our.get(f"pick_result_{axis}")) for axis in "xyz"]
-        site = _site_pose(site_row)
-
-        diff_norm = None
-        if all(v is not None for v in our_xyz) and all(v is not None for v in site):
-            diff_norm = round(dist(our_xyz, site), 3)
-
-        values = dict(
-            run_id=run_id, pallet_id=our.get("pallet_id"), photo_path=photo_path,
-            our_x=our_xyz[0], our_y=our_xyz[1], our_z=our_xyz[2],
-            site_x=site[0], site_y=site[1], site_z=site[2],
-        )
-        try:
-            db.insert("mech_db200_compare", values)
-            stats["inserted"] += 1
-            if verbose:
-                print(f"[比对] 组{group['group_no']:2d} {Path(photo_path).name} 偏差={diff_norm}")
-        except Exception as exc:
-            stats["skipped"] += 1
-            stats["error"] = f"写入比对表失败：{type(exc).__name__}: {exc}"
-    stats["compared"] = stats["inserted"]
+    stats["rows"] = len(rows)
+    try:
+        for row in rows:
+            received = _dt(row.get("received_at"))
+            if received is None:
+                stats["skipped"] += 1
+                continue
+            pose = _site_pose(row)
+            site = dict(site_x=pose[0], site_y=pose[1], site_z=pose[2])
+            result = _upsert_half(db, match_time=received, site=site, verbose=verbose)
+            stats[result] = stats.get(result, 0) + 1
+    except Exception as exc:
+        stats["error"] = f"DB200侧比对失败：{type(exc).__name__}: {exc}"
     return stats
+
+
+def compare_and_store(db, *, run_id: int | None = None, verbose: bool = False) -> dict:
+    """兼容旧入口：两路各跑一次 upsert（顺序无关）。"""
+    a = upsert_db200(db, verbose=verbose)
+    b = upsert_our(db, run_id=run_id, verbose=verbose)
+    return dict(inserted=a["inserted"] + b["inserted"],
+                updated=a["updated"] + b["updated"],
+                skipped=a["skipped"] + b["skipped"],
+                rows=a["rows"], groups=b["groups"],
+                error=a["error"] or b["error"])

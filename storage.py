@@ -64,7 +64,7 @@ TABLES = {
         "sent_at", "ack_received", "parse_status",
     },
     "mech_db200_compare": {
-        "compare_id", "run_id", "pallet_id", "photo_path",
+        "compare_id", "run_id", "pallet_id", "photo_path", "match_time",
         "our_x", "our_y", "our_z",
         "site_x", "site_y", "site_z",
     },
@@ -77,7 +77,7 @@ DATETIME_COLUMNS = {
     "pallet_task": {"started_at", "finished_at", "pick_captured_at", "place_captured_at"},
     "verticality_check": {"captured_at"},
     "transfer_log": {"sent_at"},
-    "mech_db200_compare": set(),
+    "mech_db200_compare": {"match_time"},
 }
 
 CREATE_SQL = {
@@ -199,13 +199,14 @@ CREATE_SQL = {
           `run_id` INT NULL COMMENT '车次',
           `pallet_id` INT NULL COMMENT '托盘',
           `photo_path` VARCHAR(500) NULL COMMENT '本次计算用的照片',
+          `match_time` DATETIME(3) NULL COMMENT '对齐到本机时钟的匹配时间：本机侧=照片工控机时间+偏移，DB侧=received_at',
           `our_x` DOUBLE NULL COMMENT '本机算的插取点X(mm)',
           `our_y` DOUBLE NULL COMMENT '本机算的插取点Y(mm)',
           `our_z` DOUBLE NULL COMMENT '本机算的插取点Z(mm)',
           `site_x` DOUBLE NULL COMMENT 'DB200拍照结果坐标X(插取点,mm)',
           `site_y` DOUBLE NULL COMMENT 'DB200拍照结果坐标Y(插取点,mm)',
           `site_z` DOUBLE NULL COMMENT 'DB200拍照结果坐标Z(插取点,mm)',
-          PRIMARY KEY (`compare_id`), KEY `idx_cmp_run` (`run_id`)
+          PRIMARY KEY (`compare_id`), KEY `idx_cmp_run` (`run_id`), KEY `idx_cmp_time` (`match_time`)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
         COMMENT='梅卡本机插取点与DB200现场插取点比对：一个托盘一条'
     """,

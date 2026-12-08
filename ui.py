@@ -149,6 +149,7 @@ class MainWindow(QMainWindow):
         self._display_lidar_result = {}
         self._last_compare_ts = 0.0
         self._compare_warning = ""
+        self._last_db200_payload = ""
         self.monitor.workflow_id_provider = lambda: (self.engine.current_run_id if self.engine.running else None)
         self._selected_step: str | None = None
         self._build_ui()
@@ -865,13 +866,12 @@ class MainWindow(QMainWindow):
             else:self.camera_store.save_prediction(payload)
         except Exception as exc:self._log(f'[相机] 像素结果保存失败：{exc}')
         if payload.get('job',{}).get('device')=='mech':
-            self._run_compare()
+            self._run_our_side()
 
-    def _run_compare(self, *, force: bool = False) -> None:
-        """梅卡本机结果与 DB200 现场记录比对（60秒分组取最后一张）。
+    def _run_our_side(self, *, force: bool = False, verbose: bool = False) -> None:
+        """本机照片算完 → 先到先存：补 our 那半，不碰 DB200 侧。
 
-        梅卡照片算完或手动点击时触发；节流避免每张照片都重扫全表。
-        DB200 表不在本机库时只提示一次，不挡其它功能。
+        先到的写半条，DB 后到时再补 site。重复触发会被去重跳过。
         """
         import time as _time
         now = _time.monotonic()
@@ -879,17 +879,42 @@ class MainWindow(QMainWindow):
             return
         self._last_compare_ts = now
         try:
-            from services.mech_db200_compare import compare_and_store
-            stats = compare_and_store(self.db, run_id=self.engine.current_run_id)
-            if stats.get('error'):
-                if stats['error'] != self._compare_warning:
-                    self._compare_warning = stats['error']
-                    self._log(f'[DB200比对] {stats["error"]}')
-            elif stats.get('inserted'):
-                self._compare_warning = ""
-                self._log(f'[DB200比对] 新增 {stats["inserted"]} 条，分组 {stats["groups"]} 个托盘')
+            from services.mech_db200_compare import upsert_our
+            stats = upsert_our(self.db, run_id=self.engine.current_run_id, verbose=verbose)
+            self._report_compare(stats, '本机')
         except Exception as exc:
-            self._log(f'[DB200比对] 异常：{type(exc).__name__}: {exc}')
+            self._log(f'[DB200比对] 本机侧异常：{type(exc).__name__}: {exc}')
+
+    def _run_db200_side(self, *, force: bool = False, verbose: bool = False) -> None:
+        """DB200 采集写库后 → 后到补更新：补 site 那半，不碰本机侧。"""
+        import time as _time
+        now = _time.monotonic()
+        if not force and now - self._last_compare_ts < 3.0:
+            return
+        self._last_compare_ts = now
+        try:
+            from services.mech_db200_compare import upsert_db200
+            stats = upsert_db200(self.db, verbose=verbose)
+            self._report_compare(stats, 'DB200')
+        except Exception as exc:
+            self._log(f'[DB200比对] DB200侧异常：{type(exc).__name__}: {exc}')
+
+    def _report_compare(self, stats: dict, source: str) -> None:
+        if stats.get('error'):
+            if stats['error'] != self._compare_warning:
+                self._compare_warning = stats['error']
+                self._log(f'[DB200比对] {stats["error"]}')
+            return
+        self._compare_warning = ""
+        added = stats.get('inserted', 0)
+        updated = stats.get('updated', 0)
+        if added or updated:
+            self._log(f'[DB200比对] {source}侧：先存 {added} 条 / 补更新 {updated} 条')
+
+    def _run_compare(self, *, force: bool = False) -> None:
+        """手动"重新比对"：两路都跑一遍，顺序无关，用于补历史数据。"""
+        self._run_db200_side(force=force)
+        self._run_our_side(force=True)
 
     def _refresh_camera_comparison(self, reference):
         workspace=self.camera_workspace;record=workspace.current_record
@@ -1207,6 +1232,11 @@ class MainWindow(QMainWindow):
             r["label"], r["start_flag"], r["done_flag"],
             r["payload"] if self.field_receiver else f"{r['step']} · {r['payload']}"
         ] for r in rows])
+        # DB200 采集新写入 → 后到补更新 site 那半（不阻塞界面）
+        latest = max((r.get("payload") or "" for r in rows), default="")
+        if self.field_receiver and latest and latest != self._last_db200_payload:
+            self._last_db200_payload = latest
+            self._run_db200_side(force=True)
         if self.field_receiver:
             status, detail = self.field_receiver.status()
             self.plc_status.setText(status)
