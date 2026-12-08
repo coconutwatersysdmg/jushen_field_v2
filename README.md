@@ -26,6 +26,11 @@
 ## 数据接收与流程
 
 真实文件统一保存在外层同级 `jushen_field_data/itl`、`pcd`、`hik`、`mech`。
+- 雷达：工控机共享 ITL → `jushen_field_data/itl`，ITL→PCD 落到 `jushen_field_data/pcd`，自动跑算法。
+- 相机：启动软件后由 `lidar_monitor` 各起一个独立进程跑 `scripts/camera_sync_hik.py`（海康）和 `scripts/camera_sync_mech.py`（梅卡），从工控机共享目录递归拉到 `jushen_field_data/hik` / `mech`，保留相对路径（日期\设备\文件）。只拷最近修改过的新文件（梅卡默认 2 小时、海康默认 24 小时；脚本 `--hours` 可调，`0`=拷全部历史），历史老文件不碰。共享拉取日志以 `[hik共享]` / `[mech共享]` 前缀实时显示在界面。
+- 现场账号密码：梅卡 `MECH MIND/123456` 已写入脚本；海康 Administrator 密码从环境变量 `HIK_SMB_PASSWORD` 或 config 的 `JUSHEN_CAMERA_SHARE_PASSWORD` 传入，不写死进仓库。config 的 `JUSHEN_HIK_SHARE` / `JUSHEN_MECH_SHARE` 可覆盖脚本里的默认共享路径。
+- 两台相机/雷达的本地监听不用单独开——`main.py` 启动后自动运行，新文件到 `jushen_field_data/hik|mech|itl` 会自动被识别。切成工控机内网（桌面切ip工具包）后共享拉取才会连通。
+
 默认实时自动处理雷达新文件；手动选择真实文件用于演示，结果不入库。原始几百万点不预览，只显示最终分割结果。
 
 “开始装车”建立流程后等待与本流程明确关联的实际记录，不再生成模拟照片、随机角点、插取点或偏差。

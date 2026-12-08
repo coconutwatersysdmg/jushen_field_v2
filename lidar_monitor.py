@@ -8,7 +8,9 @@ stay in RAM; only automatic measurements are persisted and bound to workflows.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
+import sys
 import threading
 from pathlib import Path
 from typing import Any
@@ -28,7 +30,12 @@ from services.lidar_runtime import DemoPreempted
 
 LIDAR_CONFIG = Path(__file__).resolve().parent / "lidar_config" / "lidar_pipeline.json"
 LIDAR_SCRIPT = Path(__file__).resolve().parent / "scripts" / "lidar_sync.ps1"
-FOLDER_SYNC_SCRIPT = Path(__file__).resolve().parent / "scripts" / "folder_sync.ps1"
+SCRIPTS_DIR = Path(__file__).resolve().parent / "scripts"
+# 相机同步脚本：现场实测可连通，替代原来只扫一层的 folder_sync.ps1
+CAMERA_SYNC_SCRIPTS = {
+    "hik": SCRIPTS_DIR / "camera_sync_hik.py",
+    "mech": SCRIPTS_DIR / "camera_sync_mech.py",
+}
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".hibag"}
 
 
@@ -233,32 +240,62 @@ class LidarMonitor(QObject):
 
     # ------------------------------------------------------------------ SMB
     def _start_camera_sync(self) -> None:
-        """现场：两台相机照片也从工控机共享目录拉到本机；没配地址就只扫本地。"""
-        tasks = []
-        if CAMERA_HIK_SHARE:
-            tasks.append((CAMERA_HIK_SHARE, MONITOR_IMAGE_DIRS[0]))
-        if CAMERA_MECH_SHARE:
-            tasks.append((CAMERA_MECH_SHARE, MONITOR_IMAGE_DIRS[1]))
-        for source, destination in tasks:
+        """现场：两台相机照片也从工控机共享目录拉到本机；没配地址就只扫本地。
+
+        像雷达共享拉取一样，各自起一个独立 Python 进程长期跑，子进程输出
+        实时转发到界面日志（现场能看见扫到/拷到哪个文件）。脚本默认路径是
+        现场实测过的；config 里配了 JUSHEN_HIK_SHARE / JUSHEN_MECH_SHARE 则覆盖。
+        """
+        tasks = [
+            ("hik", CAMERA_HIK_SHARE, MONITOR_IMAGE_DIRS[0]),
+            ("mech", CAMERA_MECH_SHARE, MONITOR_IMAGE_DIRS[1]),
+        ]
+        env = os.environ.copy()
+        env["PYTHONIOENCODING"] = "utf-8"          # 子进程中文日志不乱码
+        if CAMERA_SHARE_PASSWORD:
+            env.setdefault("HIK_SMB_PASSWORD", CAMERA_SHARE_PASSWORD)
+            env.setdefault("MECH_SMB_PASSWORD", CAMERA_SHARE_PASSWORD)
+        for kind, share_override, destination in tasks:
+            script = CAMERA_SYNC_SCRIPTS[kind]
+            if not script.is_file():
+                self.monitorLog.emit(f"[相机] 同步脚本缺失：{script}")
+                continue
+            command = [sys.executable, "-u", str(script),
+                       "--dest", str(destination),
+                       "--interval", str(max(0.5, CAMERA_SYNC_INTERVAL_S))]
+            if share_override:                     # config 里显式配了就覆盖脚本默认
+                command += ["--source", share_override]
+            if CAMERA_SHARE_USER:
+                command += ["--user", CAMERA_SHARE_USER]
+            label = "海康" if kind == "hik" else "梅卡"
             try:
-                command = [
-                    "powershell.exe", "-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass",
-                    "-File", str(FOLDER_SYNC_SCRIPT), "-SourcePath", source,
-                    "-DestinationPath", str(destination),
-                    "-IntervalSeconds", str(max(1, int(CAMERA_SYNC_INTERVAL_S))),
-                    "-Suffixes", ".jpg,.jpeg,.png,.bmp,.hibag" if destination==MONITOR_IMAGE_DIRS[0] else ".jpg,.jpeg,.png,.bmp",
-                ]
-                if CAMERA_SHARE_USER:
-                    command += ["-User", CAMERA_SHARE_USER, "-Password", CAMERA_SHARE_PASSWORD]
                 proc = subprocess.Popen(
-                    command, cwd=str(FOLDER_SYNC_SCRIPT.parent.parent),
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    command, cwd=str(script.parent.parent), env=env,
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    text=True, encoding="utf-8", errors="replace", bufsize=1,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
                 self._camera_sync_processes.append(proc)
-                self.monitorLog.emit(f"[相机] 共享目录拉取已启动：{source} → {destination}")
+
+                def read_log(process=proc, name=label):
+                    try:
+                        for line in process.stdout:
+                            if self._stopping.is_set():
+                                break
+                            self.monitorLog.emit(f"[{name}共享] {line.rstrip()}")
+                    except Exception:
+                        pass
+                    finally:
+                        try:
+                            process.stdout.close()
+                        except Exception:
+                            pass
+
+                threading.Thread(target=read_log, name=f"camera-sync-{kind}", daemon=True).start()
+                self.monitorLog.emit(
+                    f"[相机] {label}共享拉取已启动：{share_override or '脚本默认现场路径'} → {destination}")
             except Exception as exc:
-                self.monitorLog.emit(f"[相机] 共享目录拉取启动失败：{source}：{exc}")
+                self.monitorLog.emit(f"[相机] {label}共享拉取启动失败：{exc}")
 
     def _start_sync_script(self) -> None:
         try:
