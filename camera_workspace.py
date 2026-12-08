@@ -1,6 +1,7 @@
 """Separate Hik corner-photo board and Mech-Mind image gallery."""
 from pathlib import Path
 import json
+import time
 import uuid
 
 from PySide6.QtCore import QObject,QPointF,QRectF,Qt,Signal,Slot
@@ -123,6 +124,7 @@ class CameraWorkspace(QObject):
     selectionChanged=Signal(str,str,dict)
     contextChanged=Signal(str)
     captureProcessed=Signal(dict)
+    precomputeDone=Signal(str)   # 图片到达即预识别完成（还没绑定数据库记录）
 
     def __init__(self,parent=None,processor=None):
         super().__init__(parent)
@@ -130,6 +132,9 @@ class CameraWorkspace(QObject):
         self.processor.completed.connect(self._on_processed)
         self._scope=object();self._bindings={};self._results={};self._jobs={}
         self._received_hik=set()
+        # 图片到达即预识别的结果缓存：签名 -> {'prediction':.., 'rgb':.., 'elapsed_s':..}
+        # 不依赖 DB200/拍照位；等数据库记录到位时直接复用，秒补世界坐标。
+        self._precomputed:dict[str,dict]={}
         self._selected_point='P1';self._kind='high_low'
         self._device='hik'
         self.hik_page=QWidget();hik_layout=QVBoxLayout(self.hik_page);hik_layout.setContentsMargins(8,8,8,8);hik_layout.setSpacing(8)
@@ -181,8 +186,37 @@ class CameraWorkspace(QObject):
         self.selectionChanged.emit('hik',self.current_record.get('photo_path',''),dict(self.current_record))
 
     def receive_image(self,path,device):
-        if device=='hik':self._received_hik.add(str(Path(path).resolve()))
+        if device=='hik':
+            full=str(Path(path).resolve())
+            self._received_hik.add(full)
+            self._precompute_hik(full)
         else:self.mech.receive_image(path)
+
+    def _precompute_hik(self,path:str)->None:
+        """图片一落地就跑像素识别（只要图，不等 DB200/拍照位），结果按签名缓存。
+
+        这样 YOLO 这个慢步骤与 PLC 信号解耦：现场照片拷到本地就开始算，
+        等 DB200 把 run_id/角点编号/拍照位写进 hik_photo 时，sync() 直接复用
+        缓存的像素结果，只做毫秒级世界坐标换算并入库，不用再等几秒推理。
+        """
+        # 只预识别最近 24 小时的图：程序重启时 _poll_images 会把本地所有历史图
+        # 重新报一遍，若不限窗口会把几千张老图全跑一遍 YOLO，白耗几分钟。
+        try:
+            if time.time()-Path(path).stat().st_mtime > 24*3600:
+                return
+            sig=image_signature(path)
+        except OSError:
+            return                                    # 文件还没写完，下一轮会再看到
+        if sig in self._precomputed:
+            return                                    # 已算过
+        # 已经有正式 job（数据库记录先到位）或本图正在算，就不重复提交
+        if any(j.get('signature')==sig for j in self._jobs.values()):
+            return
+        job=dict(device='hik',point_id='P1',path=path,signature=sig,
+                 token=uuid.uuid4().hex,identity=f'precompute:{sig}',record={},
+                 model_signature=self.processor.model_signature,precompute=True)
+        self.processor.submit(job)
+        self.hik_status.setText('已收到图像，正在预识别像素角点（不等拍照位）...')
 
     def sync(self,hik_rows,pallet_rows,*,run_id=None,board_result=None,default_count=8,pallet_count=3):
         # Scope all cards to one explicit workflow; never mix different trucks.
@@ -220,12 +254,19 @@ class CameraWorkspace(QObject):
                 self.cards[name].view.setToolTip('图像已改变，需关联本次拍照记录和实际PLC位置')
                 continue
             geometry_signature=self.processor.geometry_signature(record) if hasattr(self.processor,'geometry_signature') else ''
-            identity=(str(path.resolve()),signature,record.get('photo_id'),record.get('run_id'),self.processor.model_signature,geometry_signature)
+            # 图片到达即预识别的结果可复用：模型一致才用，避免换模型后套旧结果。
+            # 这样 DB200 拍照位一到，只做毫秒级世界坐标换算，不用再等几秒 YOLO。
+            pre=self._precomputed.get(signature)
+            pre_ok=bool(pre and pre.get('model_signature')==self.processor.model_signature and pre.get('prediction'))
+            identity=(str(path.resolve()),signature,record.get('photo_id'),record.get('run_id'),
+                      self.processor.model_signature,geometry_signature,pre_ok)
             if self._jobs.get(name,{}).get('identity')==identity:continue
             token=uuid.uuid4().hex
             job=dict(device='hik',point_id=name,path=str(path.resolve()),signature=signature,
                      token=token,identity=identity,record=record,model_signature=self.processor.model_signature,geometry_signature=geometry_signature)
-            if (record.get('pose_status') in ('completed','not_detected') and record.get('pose_image_signature')==signature
+            if pre_ok:
+                job['cached_prediction']=pre['prediction']
+            elif (record.get('pose_status') in ('completed','not_detected') and record.get('pose_image_signature')==signature
                     and record.get('pose_model_signature')==self.processor.model_signature):
                 try:job['cached_prediction']=json.loads(record.get('pose_pixel_json') or 'null')
                 except (TypeError,ValueError):pass
@@ -246,7 +287,18 @@ class CameraWorkspace(QObject):
 
     @Slot(dict)
     def _on_processed(self,payload):
-        job=payload['job'];self.captureProcessed.emit(payload)
+        job=payload['job']
+        if job.get('precompute'):
+            # 图片先算的像素结果存起来，等 hik_photo 记录到位时直接复用。
+            # 这里不写库：没有 run_id/角点编号/拍照位，写了也没法关联流程。
+            if not payload.get('error'):
+                self._precomputed[job['signature']]=dict(
+                    prediction=payload.get('prediction') or {},
+                    elapsed_s=payload.get('elapsed_s'),
+                    model_signature=job.get('model_signature'))
+                self.precomputeDone.emit(f"{Path(job['path']).name}：像素角点预识别完成")
+            return
+        self.captureProcessed.emit(payload)
         image=QImage();rgb=payload.get('rgb')
         if rgb is not None:
             h,w,_=rgb.shape;image=QImage(rgb.data,w,h,rgb.strides[0],QImage.Format.Format_RGB888).copy()

@@ -147,6 +147,8 @@ class MainWindow(QMainWindow):
         self._latest_auto_result = {}; self._latest_auto_path = ""
         self._latest_manual_result = {}; self._latest_manual_path = ""
         self._display_lidar_result = {}
+        self._last_compare_ts = 0.0
+        self._compare_warning = ""
         self.monitor.workflow_id_provider = lambda: (self.engine.current_run_id if self.engine.running else None)
         self._selected_step: str | None = None
         self._build_ui()
@@ -306,6 +308,7 @@ class MainWindow(QMainWindow):
         self.camera_workspace.selectionChanged.connect(self._on_camera_selection)
         self.camera_workspace.contextChanged.connect(self._on_camera_context)
         self.camera_workspace.captureProcessed.connect(self._on_camera_processed)
+        self.camera_workspace.precomputeDone.connect(lambda msg:self._log(f'[相机] {msg}'))
         self.camera_workspace.mech.previewRequested.connect(self._choose_mech_samples)
         self.camera_workspace.mech.simulationRequested.connect(self.start_mech_demo)
         self.center_overlay.addWidget(self.camera_workspace.hik_page)
@@ -322,14 +325,25 @@ class MainWindow(QMainWindow):
         self.tb_vert=self._make_table(["托盘","中心点偏转0(mm)【算法】","中心点偏转1(mm)【算法】","检测时间"])
         for table in (self.tb_board,self.tb_hik,self.tb_mech,self.tb_vert):table.setParent(self._record_tables)
 
-        # 6 下传记录
+        # 6 下传记录 + 梅卡本机与DB200现场比对
         transfer_page = QWidget()
         transfer_l = QVBoxLayout(transfer_page)
         transfer_l.setContentsMargins(4, 4, 4, 4)
         transfer_l.addWidget(QLabel("装车流程结果留档" if self.field_receiver
                                     else "DB200 下传记录（send / ACK / 解析结果）"))
         self.tb_transfer = self._make_table(["时间", "数据组", "步骤", "事件", "详情", "ACK", "解析结果"])
-        transfer_l.addWidget(self.tb_transfer)
+        transfer_l.addWidget(self.tb_transfer, 1)
+        compare_bar = QHBoxLayout()
+        compare_bar.addWidget(QLabel("梅卡本机结果 vs DB200 现场（60秒分组取最后一张）"))
+        self.btn_compare = QPushButton("重新比对")
+        self.btn_compare.setObjectName('primary')
+        compare_bar.addWidget(self.btn_compare)
+        compare_bar.addStretch(1)
+        transfer_l.addLayout(compare_bar)
+        self.tb_compare = self._make_table([
+            "车次", "托盘", "照片", "本机插取XYZ(mm)", "现场插取XYZ(mm)", "偏差XYZ(mm)", "偏差模长",
+        ])
+        transfer_l.addWidget(self.tb_compare, 1)
         self.center_overlay.addWidget(transfer_page)
 
         self.center_overlay.hide()
@@ -479,6 +493,7 @@ class MainWindow(QMainWindow):
             self.radar_preview.source_changed.connect(self._on_lidar_source_changed)
             self.radar_preview.result_ready.connect(self._on_workspace_manual_result)
         self.monitor.cameraImageReady.connect(self._on_camera_ready)
+        self.btn_compare.clicked.connect(lambda: self._run_compare(force=True))
         self.monitor.monitorLog.connect(self._log)
         self.log_toggle.toggled.connect(self._on_log_toggled)
         self._mode_changed()
@@ -849,6 +864,32 @@ class MainWindow(QMainWindow):
             if payload['job']['device']=='mech':self.mech_store.save_prediction(payload)
             else:self.camera_store.save_prediction(payload)
         except Exception as exc:self._log(f'[相机] 像素结果保存失败：{exc}')
+        if payload.get('job',{}).get('device')=='mech':
+            self._run_compare()
+
+    def _run_compare(self, *, force: bool = False) -> None:
+        """梅卡本机结果与 DB200 现场记录比对（60秒分组取最后一张）。
+
+        梅卡照片算完或手动点击时触发；节流避免每张照片都重扫全表。
+        DB200 表不在本机库时只提示一次，不挡其它功能。
+        """
+        import time as _time
+        now = _time.monotonic()
+        if not force and now - self._last_compare_ts < 3.0:
+            return
+        self._last_compare_ts = now
+        try:
+            from services.mech_db200_compare import compare_and_store
+            stats = compare_and_store(self.db, run_id=self.engine.current_run_id)
+            if stats.get('error'):
+                if stats['error'] != self._compare_warning:
+                    self._compare_warning = stats['error']
+                    self._log(f'[DB200比对] {stats["error"]}')
+            elif stats.get('inserted'):
+                self._compare_warning = ""
+                self._log(f'[DB200比对] 新增 {stats["inserted"]} 条，分组 {stats["groups"]} 个托盘')
+        except Exception as exc:
+            self._log(f'[DB200比对] 异常：{type(exc).__name__}: {exc}')
 
     def _refresh_camera_comparison(self, reference):
         workspace=self.camera_workspace;record=workspace.current_record
@@ -1139,6 +1180,26 @@ class MainWindow(QMainWindow):
              "已接收" if t.get("ack_received") else "等待"),
             t.get("parse_status"),
         ] for t in transfers])
+
+        # 梅卡本机与DB200现场比对（偏差现算，不入库）
+        try:
+            comparisons = self.db.fetch("mech_db200_compare", order="compare_id DESC", limit=80)
+            def _diff_row(c):
+                our = [c.get("our_x"), c.get("our_y"), c.get("our_z")]
+                site = [c.get("site_x"), c.get("site_y"), c.get("site_z")]
+                if all(v is not None for v in our + site):
+                    d = [round(our[i] - site[i], 3) for i in range(3)]
+                    norm = round(sum(x * x for x in d) ** 0.5, 3)
+                else:
+                    d, norm = None, None
+                return [
+                    c.get("run_id"), c.get("pallet_id"),
+                    Path(c.get("photo_path") or "").name or "---",
+                    our, site, d, norm,
+                ]
+            self._fill_table(self.tb_compare, [_diff_row(c) for c in comparisons])
+        except Exception as exc:
+            self._log(f'[DB200比对] 刷新表格失败：{exc}')
 
         # DB200 状态
         rows, history = self.db200.snapshot()
