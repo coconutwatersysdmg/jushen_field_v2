@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""MySQL 留底库：直接写 jushen_field_test 的六张业务表。
+"""MySQL 留底库，存储现场业务记录和从 PLC 采集的 DB200 原始数据。
 
 业务层只依赖 insert/update/fetch/set_state 这几个方法，不再有 SQLite 概念。
 首次启动会自动检查并补齐流程扩展字段（见 sync_mysql_extension.sql）。
@@ -7,16 +7,19 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import threading
 from datetime import datetime
 from typing import Any
+from uuid import UUID
 
 import pymysql
 import pymysql.cursors
 
 from config import (MYSQL_DATABASE, MYSQL_HOST, MYSQL_PASSWORD,
                     MYSQL_PORT, MYSQL_USER)
+from services.db200_layout import AREAS, TABLE_BY_AREA
 
 
 def now_text() -> str:
@@ -245,6 +248,86 @@ EXTENSION_COLUMNS = {
 for _table, _columns in EXTENSION_COLUMNS.items():
     TABLES[_table].update(_columns)
 
+# DOUBLE can store every finite S7 REAL exactly, including on text-protocol reads.
+_PLC_SQL_TYPES = {"Bool": "BOOLEAN", "Int": "SMALLINT", "DInt": "INT", "Real": "DOUBLE"}
+_PLC_INT_BOUNDS = {"Int": (-32768, 32767), "DInt": (-2147483648, 2147483647)}
+_PLC_REAL_MAX = float.fromhex("0x1.fffffep127")
+_PLC_INSERT_SQL = {}
+
+for _area, _fields in AREAS.items():
+    _table = TABLE_BY_AREA[_area]
+    _definitions = ",\n".join(
+        f"`{field.name}` {_PLC_SQL_TYPES[field.plc_type]} NOT NULL "
+        f"COMMENT 'DB200 {field.plc_type} {field.offset}'"
+        for field in _fields
+    )
+    CREATE_SQL[_table] = f"""
+        CREATE TABLE IF NOT EXISTS `{_table}` (
+          `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+          `sample_key` CHAR(36) CHARACTER SET ascii NOT NULL COMMENT '采样唯一标识',
+          `endpoint` VARCHAR(2048) NOT NULL COMMENT '采集来源的 PLC 连接地址',
+          `received_at` DATETIME(3) NOT NULL COMMENT '本机采集时间',
+          {_definitions},
+          PRIMARY KEY (`id`), UNIQUE KEY `uq_sample_key` (`sample_key`),
+          KEY `idx_received_at` (`received_at`)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='DB200 {_area}'
+    """
+    TABLES[_table] = {"id", "sample_key", "endpoint", "received_at", *(f.name for f in _fields)}
+    DATETIME_COLUMNS[_table] = {"received_at"}
+    _columns = ["sample_key", "endpoint", "received_at", *(field.name for field in _fields)]
+    _PLC_INSERT_SQL[_area] = (
+        f"INSERT INTO `{_table}` ({', '.join(f'`{col}`' for col in _columns)}) "
+        f"VALUES ({', '.join(['%s'] * len(_columns))}) "
+        "ON DUPLICATE KEY UPDATE `id`=LAST_INSERT_ID(`id`)"
+    )
+
+
+def _valid_plc_value(plc_type: str, value: Any) -> bool:
+    if plc_type == "Bool":
+        return type(value) is bool
+    if plc_type == "Real":
+        return type(value) is float and math.isfinite(value) and abs(value) <= _PLC_REAL_MAX
+    lower, upper = _PLC_INT_BOUNDS[plc_type]
+    return type(value) is int and lower <= value <= upper
+
+
+def _db200_rows(values_by_area: dict, endpoint: str, received_at: datetime,
+                sample_key: str) -> dict[str, tuple]:
+    """Validate and freeze every parameter before opening the transaction."""
+    if not isinstance(values_by_area, dict) or not values_by_area:
+        raise ValueError("DB200 采样至少需要一个有效区域")
+    unknown = values_by_area.keys() - AREAS.keys()
+    if unknown:
+        raise ValueError(f"未知 DB200 区域 {unknown}")
+    if not isinstance(endpoint, str) or not endpoint.strip() or len(endpoint) > 2048:
+        raise ValueError("DB200 采样需要有效的 PLC 连接地址")
+    if not isinstance(received_at, datetime) or received_at.year < 1000:
+        raise ValueError("DB200 采样时间无效")
+    if received_at.tzinfo is not None:
+        received_at = received_at.astimezone().replace(tzinfo=None)
+    received_at = received_at.replace(microsecond=received_at.microsecond // 1000 * 1000)
+    if not isinstance(sample_key, str):
+        raise ValueError("DB200 采样标识须为 UUID 字符串")
+    key = str(UUID(sample_key))
+
+    rows = {}
+    # Every writer acquires table locks in the same order, including partial OPC UA reads.
+    for area, fields in AREAS.items():
+        if area not in values_by_area:
+            continue
+        values = values_by_area[area]
+        if not isinstance(values, dict) or values.keys() != {field.name for field in fields}:
+            raise ValueError(f"DB200 {area} 字段与定义不一致，无法保存")
+        row = [key, endpoint, received_at]
+        for field in fields:
+            value = values[field.name]
+            if not _valid_plc_value(field.plc_type, value):
+                raise ValueError(f"DB200 {area}.{field.name} 不是有效的 {field.plc_type}")
+            row.append(value)
+        rows[area] = tuple(row)
+    return rows
+
+
 _ORDER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\s+(?:ASC|DESC))?$", re.I)
 
 
@@ -306,6 +389,17 @@ class Database:
                     if column not in existing:
                         self._run_sql(f"ALTER TABLE `{table}` ADD COLUMN `{column}` {definition}")
 
+            # 旧版曾把现场的 16 位拍照位编号建为 BOOLEAN（MySQL TINYINT）。
+            corner_table = TABLE_BY_AREA["视觉角点send"]
+            legacy_column = self._run_sql(
+                "SELECT 1 FROM information_schema.COLUMNS "
+                "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s AND COLUMN_NAME=%s "
+                "AND DATA_TYPE='tinyint' AND IS_NULLABLE='NO'",
+                (corner_table, "拍照位"), fetch=True)
+            if legacy_column:
+                self._run_sql(f"ALTER TABLE `{corner_table}` MODIFY COLUMN `拍照位` "
+                              "SMALLINT NOT NULL COMMENT 'DB200 Int 102.0'")
+
     def _run_sql(self, sql: str, params: tuple | list | None = None, fetch: bool = False):
         with self._lock:
             for attempt in (0, 1):
@@ -348,6 +442,39 @@ class Database:
         marks = ",".join(["%s"] * len(values))
         sql = f"INSERT INTO `{table}` ({cols}) VALUES ({marks})"
         return int(self._run_sql(sql, tuple(self._convert(table, values).values())))
+
+    def save_db200_sample(self, area: str, values: dict, endpoint: str,
+                          received_at: datetime, sample_key: str) -> int:
+        """原样保存同一数据区的一次完整采样。重试同一标识返回原行的 id。"""
+        rows = _db200_rows({area: values}, endpoint, received_at, sample_key)
+        return int(self._run_sql(_PLC_INSERT_SQL[area], rows[area]))
+
+    def save_db200_cycle(self, values_by_area: dict, endpoint: str,
+                         received_at: datetime, sample_key: str) -> dict[str, int]:
+        """在一个事务中保存本轮实际读到的区域，重试沿用同一采样标识。"""
+        rows = _db200_rows(values_by_area, endpoint, received_at, sample_key)
+        with self._lock:
+            for attempt in (0, 1):
+                try:
+                    # A disconnected session fails BEGIN; retry the entire transaction below.
+                    self._conn.begin()
+                    ids = {}
+                    with self._conn.cursor() as cursor:
+                        for area, params in rows.items():
+                            cursor.execute(_PLC_INSERT_SQL[area], params)
+                            ids[area] = int(cursor.lastrowid)
+                    self._conn.commit()
+                    return ids
+                except BaseException as exc:
+                    try:
+                        self._conn.rollback()
+                    except (pymysql.MySQLError, OSError):
+                        self.close()
+                    if attempt or not isinstance(exc, (pymysql.err.OperationalError,
+                                                       pymysql.err.InterfaceError)):
+                        raise
+                    self.close()
+                    self._conn = self._new_conn()
 
     def update(self, table: str, key_col: str, key_value: int, values: dict[str, Any]) -> None:
         self._check_table(table)

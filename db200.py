@@ -1,25 +1,16 @@
 # -*- coding: utf-8 -*-
-"""DB200 模拟交换区。
-
-现场资料不足，先把 DB200 抽象成四组 send/rev 变量：
-  send.*.开始处理标志  -> 置 1 表示我方写完数据，请东华方取
-  rev.*.处理完毕标志   -> 东华方"接收数据"后置 1，流程只认这个
-解析结果只是旁路边栏（parse_status），永远不作为放行条件。
-
-真实接入时：保留 write_send / acknowledge / wait_done 接口，
-把内部读写换成 OPC UA（或 Web API）对 send/rev 变量的操作即可。
-"""
+"""按运行模式创建现场只读采集器或本机 DB200 模拟交换区。"""
 from __future__ import annotations
 
 import threading
 import time
 from dataclasses import dataclass, field
-from datetime import datetime
 from typing import Any
 
 from config import (DEFAULT_ACK_DELAY_MS, DEFAULT_PARSE_FAIL_RATE, GROUPS,
                     GROUP_LABELS, RUNTIME_MODE)
 from storage import now_text
+from services.db200_receiver import FieldDB200
 
 
 @dataclass
@@ -174,98 +165,10 @@ class SimulatedDB200:
         return rows, history
 
 
-class FieldDB200(SimulatedDB200):
-    """现场 OPC UA 网关（骨架）。
-
-    方向按 DB200_东华大学_V2.pdf：send 区 PLC→东华（我方只读），rev 区 东华→PLC
-    （我方只写"处理完毕标志=1"回复）。公共接口与 SimulatedDB200 一致，
-    flow.py / ui.py 不用改。
-
-    现场参数到位后，只需填下面 6 个 TODO：
-      TODO 1  连接参数（SERVER_URL / 凭据 / 安全策略）
-      TODO 2  NODE_IDS：四组 send、rev_done 的 OPC UA NodeId
-      TODO 3  SEND_FIELDS：send 区字段与 PDF 变量名的对应
-      TODO 4  read_send()：读 send 区
-      TODO 5  _write_rev_done()：写 rev 处理完毕标志
-      TODO 6  snapshot()：读实时标志供界面显示
-    """
-
-    # TODO 1: 现场 OPC UA 连接参数
-    SERVER_URL = "opc.tcp://<PLC-IP>:<PORT>"
-    USER = ""
-    PASSWORD = ""
-    SECURITY_POLICY = ""
-
-    # TODO 2: NodeId。变量定义见 DB200_东华大学_V2.pdf，DB200 偏移 0/50/100/150
-    NODE_IDS = {g: {"send": "TODO", "rev_done": "TODO"} for g in GROUPS}
-
-    # TODO 3: send 区字段映射（PDF 变量名 → OPC UA 子节点）
-    SEND_FIELDS = {
-        "RADAR": {},         # 高低板车标志 / 有无垫木 / 长宽高 / 偏转 / 坐标X1~Z8
-        "VISION_CORNER": {}, # 拍照位 / 拍照结果坐标 / 角点编号位
-        "VISION_FORK": {},   # 拍照位 / 拍照结果坐标
-        "VERTICALITY": {},   # 中心点_偏转0 / 中心点_偏转1
-    }
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(auto_ack=False)  # 现场不走模拟 ACK
-        self.client = None
-        # TODO 1: 建立 OPC UA 连接，例如
-        #   from asyncua import Client
-        #   self.client = Client(self.SERVER_URL)
-        #   self.client.set_user(self.USER); self.client.set_password(self.PASSWORD)
-        #   self.client.connect()
-
-    def _require_client(self):
-        if self.client is None:
-            raise RuntimeError(
-                "FieldDB200 未连接 OPC UA：请填 SERVER_URL / 凭据 / NODE_IDS 的 TODO，"
-                "或改用 JUSHEN_RUNTIME_MODE=simulation 本机演练。"
-            )
-
-    def read_send(self, group: str) -> dict:
-        """读 send 区（PLC→东华），供现场数据入口调用。"""
-        self._require_client()
-        # TODO 4: 按 NODE_IDS[group]['send'] 与 SEND_FIELDS[group] 读回字段
-        raise NotImplementedError("TODO 4: 实现 OPC UA 读 send 区")
-
-    def _write_rev_done(self, group: str) -> None:
-        self._require_client()
-        # TODO 5: self.client.get_node(self.NODE_IDS[group]['rev_done']).set_value(True)
-        raise NotImplementedError("TODO 5: 实现 OPC UA 写 rev 处理完毕标志")
-
-    def write_send(self, group, step_code, payload, run_id=None, pallet_id=None):
-        """现场语义：不下传 send，只在 rev 回"处理完毕标志=1"。接口名保持不变。"""
-        self._write_rev_done(group)
-        rec = PendingTransfer(group=group, step_code=step_code,
-                              payload=dict(payload), sent_at=now_text(),
-                              run_id=run_id, pallet_id=pallet_id)
-        rec.done.set()  # 写完 rev 即完成，不等对方 ACK
-        rec.ack_at = rec.sent_at
-        rec.parse_status = "已回复处理完毕标志"
-        with self._lock:
-            self.pending[group] = rec
-            self.history.insert(0, {
-                "time": rec.sent_at, "group": group, "step": step_code,
-                "event": "写rev/处理完毕=1", "detail": rec.summary(),
-                "run_id": run_id, "pallet_id": pallet_id,
-            })
-        return rec
-
-    def acknowledge(self, group, parse_status=None, from_auto=False):
-        """现场无"等对方 ACK"环节；保留接口供界面手动按钮调用。"""
-        return False  # 若现场要求读 rev 回执，可在这里补 OPC UA 读取
-
-    def snapshot(self):
-        rows, history = super().snapshot()
-        # TODO 6: 用 OPC UA 实时值覆盖 rows 的 start_flag/done_flag/step/pending
-        return rows, history
-
-
-def create_gateway() -> SimulatedDB200:
-    """按运行模式创建 DB200 网关；业务层只认公共接口。"""
+def create_gateway(db):
+    """现场采集与模拟握手使用各自的接口。"""
     if RUNTIME_MODE == "field":
-        return FieldDB200()
+        return FieldDB200(db)
     return SimulatedDB200(
         auto_ack=True,
         delay_ms=DEFAULT_ACK_DELAY_MS,

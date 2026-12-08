@@ -391,14 +391,17 @@ def preprocess_point_cloud_timed(pcd, config: PipelineConfig):
 
     step_start = time.perf_counter()
     unique_labels, cluster_sizes = np.unique(valid_labels, return_counts=True)
-    largest_label = unique_labels[np.argmax(cluster_sizes)]
-    largest_cluster = non_plane.select_by_index(
-        np.flatnonzero(cluster_labels == largest_label)
+    # A scan gap can split one truck into several large DBSCAN clusters.
+    keep = cluster_sizes > 100_000
+    keep[np.argmax(cluster_sizes)] = True
+    retained_labels = unique_labels[keep]
+    truck_cloud = non_plane.select_by_index(
+        np.flatnonzero(np.isin(cluster_labels, retained_labels))
     )
     timings["largest_cluster_select_s"] = time.perf_counter() - step_start
 
     step_start = time.perf_counter()
-    statistical, _ = largest_cluster.remove_statistical_outlier(
+    statistical, _ = truck_cloud.remove_statistical_outlier(
         nb_neighbors=config.stat_neighbors,
         std_ratio=config.stat_std_ratio,
     )
@@ -412,7 +415,8 @@ def preprocess_point_cloud_timed(pcd, config: PipelineConfig):
         "roi": len(roi.points),
         "downsampled": len(downsampled.points),
         "plane_filtered": len(non_plane.points),
-        "cluster_filtered": len(largest_cluster.points),
+        "retained_cluster_count": len(retained_labels),
+        "cluster_filtered": len(truck_cloud.points),
         "stat_filtered": len(statistical.points),
     }
     return statistical, counts, timings

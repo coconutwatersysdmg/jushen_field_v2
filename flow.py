@@ -8,7 +8,7 @@
     └── 托盘循环（round_no）
           ├── ⑥ 拍插孔 → ⑦ 算插取坐标 → ⑧ 插取/放货
           └── ⑨ 放货后拍照 → ⑩ 实际位置与偏差
-每完成一个数据组就经 DB200 网关下传，并只以"接收数据"(ACK) 放行。
+现场采集独立运行；流程结果在本地留档，模拟模式可演练 ACK。
 """
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ from typing import Any
 from PySide6.QtCore import QObject, Signal
 
 from config import (ACK_WAIT_SLICE_S, OFFLINE_COMPARE)
-from db200 import SimulatedDB200
+from db200 import FieldDB200, SimulatedDB200
 from storage import Database, now_text
 
 STEPS: list[tuple[str, str]] = [
@@ -44,7 +44,7 @@ class FlowEngine(QObject):
     progress = Signal(int, int, int, int)
     finished = Signal()
 
-    def __init__(self, db: Database, db200: SimulatedDB200, parent=None):
+    def __init__(self, db: Database, db200: SimulatedDB200 | FieldDB200, parent=None):
         super().__init__(parent)
         self.db = db
         self.db200 = db200
@@ -128,7 +128,7 @@ class FlowEngine(QObject):
     def _transfer(self, group: str, step_code: str, payload: dict[str, Any],
                   run_id: int, pallet_id: int | None = None) -> bool:
         # 离线对比：结果只留本地记录，不写 DB200、也不等 PLC ACK。
-        if OFFLINE_COMPARE:
+        if OFFLINE_COMPARE or isinstance(self.db200, FieldDB200):
             self.db.insert("transfer_log", {
                 "run_id": run_id,
                 "pallet_id": pallet_id,
@@ -136,10 +136,10 @@ class FlowEngine(QObject):
                 "step_code": step_code,
                 "payload_json": json.dumps(payload, ensure_ascii=False),
                 "sent_at": now_text(),
-                "ack_received": 1,
+                "ack_received": None,
                 "parse_status": "仅本地记录",
             })
-            self._log(f"本地留档 {group} / {step_code}（离线对比，不下传 PLC）")
+            self._log(f"流程结果已在本地留档 {group} / {step_code}")
             return True
 
         rec = self.db200.write_send(group, step_code, payload, run_id, pallet_id)
