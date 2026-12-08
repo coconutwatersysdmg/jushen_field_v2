@@ -68,6 +68,10 @@ TABLES = {
         "our_x", "our_y", "our_z",
         "site_x", "site_y", "site_z",
     },
+    "radar_db200_link": {
+        "link_id", "run_id", "measure_id", "sample_key", "match_time",
+        "scan_time", "db_received_at", "time_gap_s",
+    },
 }
 
 DATETIME_COLUMNS = {
@@ -78,6 +82,7 @@ DATETIME_COLUMNS = {
     "verticality_check": {"captured_at"},
     "transfer_log": {"sent_at"},
     "mech_db200_compare": {"match_time"},
+    "radar_db200_link": {"match_time", "scan_time", "db_received_at"},
 }
 
 CREATE_SQL = {
@@ -209,6 +214,21 @@ CREATE_SQL = {
           PRIMARY KEY (`compare_id`), KEY `idx_cmp_run` (`run_id`), KEY `idx_cmp_time` (`match_time`)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
         COMMENT='梅卡本机插取点与DB200现场插取点比对：一个托盘一条'
+    """,
+    "radar_db200_link": """
+        CREATE TABLE IF NOT EXISTS `radar_db200_link` (
+          `link_id` INT NOT NULL AUTO_INCREMENT,
+          `run_id` INT NULL COMMENT '车次',
+          `measure_id` INT NULL COMMENT '本机radar_measure测量记录',
+          `sample_key` CHAR(36) CHARACTER SET ascii NULL COMMENT 'DB200雷达采集批次',
+          `match_time` DATETIME(3) NULL COMMENT '文件名时间+实测偏差；DB侧=received_at',
+          `scan_time` DATETIME NULL COMMENT '文件名解析出的雷达工控机扫描时间',
+          `db_received_at` DATETIME(3) NULL COMMENT 'DB200本机采集时间',
+          `time_gap_s` DOUBLE NULL COMMENT 'received_at−(scan_time+偏差)的残差秒数',
+          PRIMARY KEY (`link_id`), KEY `idx_radar_link_run` (`run_id`),
+          KEY `idx_radar_link_time` (`match_time`)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+        COMMENT='雷达本机扫描与DB200现场雷达数据对应关系：一车一条'
     """,
 }
 
@@ -542,7 +562,7 @@ class Database:
             if ids:
                 marks = ",".join(["%s"] * len(ids))
                 for table in ("radar_measure", "hik_photo", "pallet_task",
-                              "verticality_check", "transfer_log"):
+                              "verticality_check", "transfer_log", "radar_db200_link"):
                     self._run_sql(f"DELETE FROM `{table}` WHERE `run_id` IN ({marks})", tuple(ids))
                 self._run_sql(f"DELETE FROM `vehicle_run` WHERE `run_id` IN ({marks})", tuple(ids))
             self._states.clear()

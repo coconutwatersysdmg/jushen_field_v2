@@ -149,6 +149,8 @@ class MainWindow(QMainWindow):
         self._display_lidar_result = {}
         self._last_compare_ts = 0.0
         self._compare_warning = ""
+        self._last_radar_link_ts = 0.0
+        self._radar_link_warning = ""
         self._last_db200_payload = ""
         self.monitor.workflow_id_provider = lambda: (self.engine.current_run_id if self.engine.running else None)
         self._selected_step: str | None = None
@@ -339,12 +341,19 @@ class MainWindow(QMainWindow):
         self.btn_compare = QPushButton("重新比对")
         self.btn_compare.setObjectName('primary')
         compare_bar.addWidget(self.btn_compare)
+        self.btn_radar_link = QPushButton("重新对应")
+        compare_bar.addWidget(self.btn_radar_link)
         compare_bar.addStretch(1)
         transfer_l.addLayout(compare_bar)
         self.tb_compare = self._make_table([
             "车次", "托盘", "照片", "本机插取XYZ(mm)", "现场插取XYZ(mm)", "偏差XYZ(mm)", "偏差模长",
         ])
         transfer_l.addWidget(self.tb_compare, 1)
+        transfer_l.addWidget(QLabel("雷达本机扫描 ↔ DB200 现场雷达（只存对应关系，实测偏差 25 分钟）"))
+        self.tb_radar_link = self._make_table([
+            "车次", "测量ID", "扫描时间(工控机)", "DB采样标识", "DB接收时间(本机)", "残差(s)",
+        ])
+        transfer_l.addWidget(self.tb_radar_link, 1)
         self.center_overlay.addWidget(transfer_page)
 
         self.center_overlay.hide()
@@ -495,6 +504,7 @@ class MainWindow(QMainWindow):
             self.radar_preview.result_ready.connect(self._on_workspace_manual_result)
         self.monitor.cameraImageReady.connect(self._on_camera_ready)
         self.btn_compare.clicked.connect(lambda: self._run_compare(force=True))
+        self.btn_radar_link.clicked.connect(lambda: self._run_radar_link(force=True))
         self.monitor.monitorLog.connect(self._log)
         self.log_toggle.toggled.connect(self._on_log_toggled)
         self._mode_changed()
@@ -558,6 +568,8 @@ class MainWindow(QMainWindow):
         completed_id=result.get('lidar_measure_id')
         if isinstance(latest_id,int) and isinstance(completed_id,int) and completed_id<latest_id:
             return
+        if hasattr(self, '_run_radar_measure_link'):
+            self._run_radar_measure_link()
         self._latest_auto_path = path; self._latest_auto_result = result
         if hasattr(self.radar_preview, 'set_input_path'):
             self.radar_preview.set_input_path(path, mode='automatic')
@@ -916,6 +928,51 @@ class MainWindow(QMainWindow):
         self._run_db200_side(force=force)
         self._run_our_side(force=True)
 
+    def _run_radar_measure_link(self, *, force: bool = False) -> None:
+        """雷达本机结果落库 → 补本机那半条对应关系，不碰 DB200 侧。"""
+        import time as _time
+        now = _time.monotonic()
+        if not force and now - self._last_radar_link_ts < 3.0:
+            return
+        self._last_radar_link_ts = now
+        try:
+            from services.radar_db200_link import upsert_measure
+            stats = upsert_measure(self.db, run_id=self.engine.current_run_id)
+            self._report_radar_link(stats, '雷达本机')
+        except Exception as exc:
+            self._log(f'[雷达对应] 本机侧异常：{type(exc).__name__}: {exc}')
+
+    def _run_radar_db200_link(self, *, force: bool = False) -> None:
+        """DB200 雷达写库后 → 补现场那半条对应关系，不碰本机侧。"""
+        import time as _time
+        now = _time.monotonic()
+        if not force and now - self._last_radar_link_ts < 3.0:
+            return
+        self._last_radar_link_ts = now
+        try:
+            from services.radar_db200_link import upsert_db200
+            stats = upsert_db200(self.db)
+            self._report_radar_link(stats, 'DB200雷达')
+        except Exception as exc:
+            self._log(f'[雷达对应] DB200侧异常：{type(exc).__name__}: {exc}')
+
+    def _report_radar_link(self, stats: dict, source: str) -> None:
+        if stats.get('error'):
+            if stats['error'] != self._radar_link_warning:
+                self._radar_link_warning = stats['error']
+                self._log(f'[雷达对应] {stats["error"]}')
+            return
+        self._radar_link_warning = ""
+        added = stats.get('inserted', 0)
+        updated = stats.get('updated', 0)
+        if added or updated:
+            self._log(f'[雷达对应] {source}侧：先存 {added} 条 / 补更新 {updated} 条')
+
+    def _run_radar_link(self, *, force: bool = False) -> None:
+        """手动"重新对应"：两路都跑一遍，顺序无关，用于补历史数据。"""
+        self._run_radar_db200_link(force=force)
+        self._run_radar_measure_link(force=True)
+
     def _refresh_camera_comparison(self, reference):
         workspace=self.camera_workspace;record=workspace.current_record
         path=workspace.current_path;site=reference.get('camera') if isinstance(reference.get('camera'),dict) else {}
@@ -1226,6 +1283,16 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             self._log(f'[DB200比对] 刷新表格失败：{exc}')
 
+        # 雷达本机扫描与 DB200 现场雷达的对应关系
+        try:
+            links = self.db.fetch("radar_db200_link", order="link_id DESC", limit=80)
+            self._fill_table(self.tb_radar_link, [[
+                link.get("run_id"), link.get("measure_id"), link.get("scan_time"),
+                link.get("sample_key"), link.get("db_received_at"), link.get("time_gap_s"),
+            ] for link in links])
+        except Exception as exc:
+            self._log(f'[雷达对应] 刷新表格失败：{exc}')
+
         # DB200 状态
         rows, history = self.db200.snapshot()
         self._fill_table(self.tb_db200, [[
@@ -1237,6 +1304,7 @@ class MainWindow(QMainWindow):
         if self.field_receiver and latest and latest != self._last_db200_payload:
             self._last_db200_payload = latest
             self._run_db200_side(force=True)
+            self._run_radar_db200_link(force=True)
         if self.field_receiver:
             status, detail = self.field_receiver.status()
             self.plc_status.setText(status)

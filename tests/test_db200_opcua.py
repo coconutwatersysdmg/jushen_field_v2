@@ -3,12 +3,20 @@
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from asyncua import Client, Server, ua
+try:
+    from asyncua import Client, Server, ua
+except ImportError:  # 现场统一走 S7，OPC UA 仅为可选通道，未装依赖时跳过
+    Client = Server = ua = None
 
 from services.db200_layout import AREAS, DB_NAME
-from services.db200_opcua import read_areas, resolve_nodes
+
+try:
+    from services.db200_opcua import read_areas, resolve_nodes
+except ImportError:
+    read_areas = resolve_nodes = None
 
 
+@unittest.skipUnless(ua is not None, "未安装 asyncua（当前现场走 S7，跳过可选 OPC UA 测试）")
 class Db200OpcUaTests(unittest.IsolatedAsyncioTestCase):
     async def test_real_server_resolves_symbols_and_reads_complete_areas(self):
         server = Server()
