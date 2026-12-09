@@ -42,7 +42,7 @@ def _opcua_url(address: str) -> str:
 
 
 class FieldDB200:
-    """持续读取各区，在任一开始标志上升沿保存当轮的所有有效区。"""
+    """按各组的开始上升沿归档当轮 send 和可读的 rev。"""
 
     def __init__(self, db, *, endpoint=None, poll_s=None, root_id=OPCUA_ROOT_NODEID,
                  protocol=None):
@@ -171,9 +171,15 @@ class FieldDB200:
                                 self._values = values
                             starts = {area: fields["开始处理标志"] for area, fields in values.items()
                                       if "开始处理标志" in fields}
-                            if any(high and previous_starts.get(area) is False
-                                   for area, high in starts.items()):
-                                await self._save(values, sampled_at)
+                            batch = {}
+                            for send, high in starts.items():
+                                if high and previous_starts.get(send) is False:
+                                    batch[send] = values[send]
+                                    rev = send.removesuffix("send") + "rev"
+                                    if rev in values:
+                                        batch[rev] = values[rev]
+                            if batch:
+                                await self._save(batch, sampled_at)
                             # A missing area or a new session must establish a fresh baseline.
                             previous_starts = starts
                             self._set_status(f"采集中 {len(values)}/{len(AREAS)} 组" if values
@@ -195,14 +201,14 @@ class FieldDB200:
         key = str(uuid4())
         while True:
             try:
-                await asyncio.to_thread(self.db.save_db200_cycle, values,
-                                        self.endpoint, sampled_at, key)
+                saved = await asyncio.to_thread(self.db.save_db200_cycle, values,
+                                                self.endpoint, sampled_at, key)
             except Exception as exc:
                 self._set_status("写库失败，正在重试", self._error(exc))
                 await asyncio.sleep(3)
             else:
                 with self._lock:
-                    self._saved_at.update(dict.fromkeys(values, sampled_at))
+                    self._saved_at.update(dict.fromkeys(saved, sampled_at))
                 return
 
     def status(self):

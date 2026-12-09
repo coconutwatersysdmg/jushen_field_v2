@@ -1,16 +1,21 @@
 """DB200 sample validation and opt-in round trips in a disposable local MySQL schema."""
 import os
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from threading import Barrier
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
-from services.db200_layout import AREAS, TABLE_BY_AREA
+from services.db200_layout import AREAS, POSE_FIELDS, RADAR_GEOMETRY_FIELDS, TABLE_BY_AREA
 from storage import Database
 
 
 ENDPOINT = "opc.tcp://127.0.0.1:4840"
 RECEIVED = datetime(2026, 12, 8, 12, 11, 10, 987654)
+RADAR = "雷达数据send"
+FORK = "视觉引导叉取send"
+FIRST_BY_FIELDS = {RADAR: RADAR_GEOMETRY_FIELDS, FORK: POSE_FIELDS}
 
 
 def sample(area):
@@ -76,6 +81,12 @@ class SampleValidationTests(unittest.TestCase):
                 self.db.save_db200_cycle(bad, ENDPOINT, RECEIVED, str(uuid4()))
         self.db._run_sql.assert_not_called()
 
+    def test_result_comparison_accepts_only_known_send_fields(self):
+        for rule in ({RADAR: ("缺失字段",)}, {"雷达数据rev": ("处理完毕标志",)}, {FORK: ()}):
+            with self.subTest(rule=rule), self.assertRaises(ValueError):
+                self.db.save_db200_cycle({RADAR: sample(RADAR)}, ENDPOINT, RECEIVED,
+                                         str(uuid4()), first_by_fields=rule)
+
 
 def create_test_schema(add_cleanup):
     import pymysql
@@ -107,6 +118,72 @@ class SampleMySQLTests(unittest.TestCase):
 
     def rows_for(self, area, key):
         return self.db.fetch(TABLE_BY_AREA[area], where="`sample_key`=%s", params=(key,))
+
+    def test_first_result_per_source_and_group_survives_restart_and_stale_retries(self):
+        endpoint = ENDPOINT + "/first-per-result"
+        db = self.db
+        radar_rev, fork_rev, corner = "雷达数据rev", "视觉引导叉取rev", "视觉角点send"
+        regions = (FORK, fork_rev, corner, RADAR, radar_rev)
+        baseline = {area: sample(area) for area in regions}
+        # An old full-block archive wasn't necessarily triggered by either of these groups.
+        legacy = {a: (v | {"开始处理标志": False} if a in FIRST_BY_FIELDS else v)
+                  for a, v in baseline.items()}
+        old = db.save_db200_cycle(legacy, endpoint, RECEIVED, str(uuid4()))
+        self.assertEqual(set(old), set(regions))
+        baseline = {a: (v | {"开始处理标志": True} if a in FIRST_BY_FIELDS else v)
+                    for a, v in baseline.items()}
+
+        def save(values, key=None, source=endpoint):
+            return db.save_db200_cycle(values, source, RECEIVED, key or str(uuid4()),
+                                       first_by_fields=FIRST_BY_FIELDS)
+
+        first_key, skipped_key = str(uuid4()), str(uuid4())
+        first_ids = save(baseline, first_key)
+        self.assertEqual(set(first_ids), set(regions))
+        db = Database(database=self.db.database)
+        self.addCleanup(db.close)
+        changed_compensation = baseline | {
+            RADAR: baseline[RADAR] | {"人工补偿AxE1": 444, "Bool2": False},
+            FORK: baseline[FORK] | {"Int0": 205},
+            radar_rev: baseline[radar_rev] | {"处理完毕标志": True},
+        }
+        skipped_ids = save(changed_compensation, skipped_key)
+        self.assertEqual(set(skipped_ids), {corner})
+        for area in (RADAR, radar_rev, FORK, fork_rev):
+            self.assertEqual(self.rows_for(area, skipped_key), [])
+
+        different_fork = baseline | {FORK: baseline[FORK] | {"拍照位坐标X": 3.25}}
+        self.assertEqual(set(save(different_fork)), {FORK, fork_rev, corner})
+        changed_both = different_fork | {RADAR: baseline[RADAR] | {"长度": 1234}}
+        self.assertEqual(set(save(changed_both)), {RADAR, radar_rev, corner})
+        self.assertEqual(save(baseline, first_key), first_ids)
+        self.assertEqual(save(changed_compensation, skipped_key), skipped_ids)
+        self.assertEqual(set(save(changed_both)), {corner})  # The late retries did not rewind B.
+        self.assertEqual(set(save(baseline)), set(regions))  # A → B → A
+        self.assertEqual(set(save(baseline, source=endpoint + "/second")), set(regions))
+
+    def test_two_connections_keep_one_result_for_the_same_source_and_group(self):
+        other = Database(database=self.db.database)
+        self.addCleanup(other.close)
+        connections = (self.db, other)
+        keys = (str(uuid4()), str(uuid4()))
+        values = {a: sample(a) for a in (FORK, "视觉引导叉取rev")}
+        values[FORK]["开始处理标志"] = True
+        barrier = Barrier(2, timeout=5)
+
+        def save(index):
+            barrier.wait()
+            return connections[index].save_db200_cycle(
+                values, ENDPOINT + "/concurrent", RECEIVED, keys[index],
+                first_by_fields=FIRST_BY_FIELDS)
+
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            results = list(workers.map(save, range(2)))
+        self.assertEqual(sorted(len(r) for r in results), [0, 2])
+        for key, result in zip(keys, results):
+            for area in values:
+                rows = self.rows_for(area, key)
+                self.assertEqual([r["id"] for r in rows], [result[area]] if area in result else [])
 
     def test_corner_photo_position_widens_once_and_preserves_old_rows(self):
         schema = create_test_schema(self.addCleanup)
@@ -179,13 +256,15 @@ class SampleMySQLTests(unittest.TestCase):
             "FOR EACH ROW SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO=1048, MESSAGE_TEXT='fail cycle'")
         try:
             with self.assertRaisesRegex(pymysql.MySQLError, "fail cycle"):
-                self.db.save_db200_cycle(values, ENDPOINT, RECEIVED, key)
+                self.db.save_db200_cycle(values, ENDPOINT + "/rollback", RECEIVED, key,
+                                         first_by_fields=FIRST_BY_FIELDS)
         finally:
             self.db._run_sql("DROP TRIGGER fail_cycle")
         self.assertTrue(self.db._conn.get_autocommit())
         for area in values:
             self.assertEqual(self.rows_for(area, key), [])
-        self.db.save_db200_cycle(values, ENDPOINT, RECEIVED, key)
+        self.db.save_db200_cycle(values, ENDPOINT + "/rollback", RECEIVED, key,
+                                 first_by_fields=FIRST_BY_FIELDS)
         for area in values:
             self.assertEqual(len(self.rows_for(area, key)), 1)
 
@@ -202,7 +281,8 @@ class SampleMySQLTests(unittest.TestCase):
             raise pymysql.OperationalError(2013, "Simulated lost commit response")
 
         with patch.object(original, "commit", side_effect=disconnect_after_commit) as interrupted:
-            ids = self.db.save_db200_cycle(values, ENDPOINT, RECEIVED, key)
+            ids = self.db.save_db200_cycle(values, ENDPOINT + "/lost-commit", RECEIVED, key,
+                                           first_by_fields=FIRST_BY_FIELDS)
         interrupted.assert_called_once()
         self.assertIsNot(self.db._conn, original)
         for area in AREAS:

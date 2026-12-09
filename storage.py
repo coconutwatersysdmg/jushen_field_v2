@@ -11,6 +11,7 @@ import math
 import re
 import threading
 from datetime import datetime
+from hashlib import sha256
 from typing import Any
 from uuid import UUID
 
@@ -254,6 +255,23 @@ _PLC_INT_BOUNDS = {"Int": (-32768, 32767), "DInt": (-2147483648, 2147483647)}
 _PLC_REAL_MAX = float.fromhex("0x1.fffffep127")
 _PLC_INSERT_SQL = {}
 
+# Both records participate in the same transaction as the send/rev samples.
+# The baseline starts with the first explicitly selected result for each source/group.
+CREATE_SQL["plc_db200_result_state"] = """
+    CREATE TABLE IF NOT EXISTS `plc_db200_result_state` (
+        `source_group` BINARY(32) PRIMARY KEY,
+        `last_sample_key` CHAR(36) CHARACTER SET ascii NULL
+    ) ENGINE=InnoDB COMMENT='每一采集来源及数据组最近保留的结果'
+"""
+CREATE_SQL["plc_db200_result_receipt"] = """
+    CREATE TABLE IF NOT EXISTS `plc_db200_result_receipt` (
+        `source_group` BINARY(32) NOT NULL,
+        `sample_key` CHAR(36) CHARACTER SET ascii NOT NULL,
+        `archived` BOOLEAN NULL,
+        PRIMARY KEY (`source_group`, `sample_key`)
+    ) ENGINE=InnoDB COMMENT='采样重试时复用原归档决定'
+"""
+
 for _area, _fields in AREAS.items():
     _table = TABLE_BY_AREA[_area]
     _definitions = ",\n".join(
@@ -326,6 +344,54 @@ def _db200_rows(values_by_area: dict, endpoint: str, received_at: datetime,
             row.append(value)
         rows[area] = tuple(row)
     return rows
+
+
+def _db200_comparisons(rows: dict, first_by_fields: dict) -> dict:
+    comparisons = {}
+    for area, names in first_by_fields.items():
+        if area not in AREAS or not area.endswith("send"):
+            raise ValueError(f"DB200 连续结果比较需要 send 区域: {area}")
+        field_names = [f.name for f in AREAS[area]]
+        if (not isinstance(names, (tuple, list)) or not names
+                or len(set(names)) != len(names) or not set(names).issubset(field_names)):
+            raise ValueError(f"DB200 {area} 的结果比较字段无效")
+        if area in rows:
+            record = dict(zip(field_names, rows[area][3:]))
+            comparisons[area] = {name: record[name] for name in names}
+    return comparisons
+
+
+def _keep_db200_result(cursor, area: str, expected: dict, endpoint: str, key: str) -> bool:
+    """Reserve this result under a per-source/group lock, including a durable retry decision."""
+    # An endpoint is up to 2,048 Unicode characters, too large for an InnoDB key.
+    scope = sha256((area + "\0" + endpoint).encode("utf-8")).digest()
+    cursor.execute("INSERT INTO plc_db200_result_state (source_group) VALUES (%s) "
+                   "ON DUPLICATE KEY UPDATE source_group=source_group", (scope,))
+    cursor.execute("SELECT last_sample_key FROM plc_db200_result_state "
+                   "WHERE source_group=%s FOR UPDATE", (scope,))
+    last_key = cursor.fetchone()["last_sample_key"]
+
+    # A retry can arrive after a different result has already advanced the baseline.
+    cursor.execute("INSERT INTO plc_db200_result_receipt (source_group,sample_key) VALUES (%s,%s) "
+                   "ON DUPLICATE KEY UPDATE archived=archived", (scope, key))
+    cursor.execute("SELECT archived FROM plc_db200_result_receipt "
+                   "WHERE source_group=%s AND sample_key=%s FOR UPDATE", (scope, key))
+    archived = cursor.fetchone()["archived"]
+    if archived is not None:
+        return bool(archived)
+
+    keep = True
+    if last_key is not None:
+        columns = ", ".join(f"`{name}`" for name in expected)
+        cursor.execute(f"SELECT {columns} FROM `{TABLE_BY_AREA[area]}` "
+                       "WHERE sample_key=%s FOR UPDATE", (last_key,))
+        keep = cursor.fetchone() != expected
+    if keep:
+        cursor.execute("UPDATE plc_db200_result_state SET last_sample_key=%s "
+                       "WHERE source_group=%s", (key, scope))
+    cursor.execute("UPDATE plc_db200_result_receipt SET archived=%s "
+                   "WHERE source_group=%s AND sample_key=%s", (keep, scope, key))
+    return keep
 
 
 _ORDER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\s+(?:ASC|DESC))?$", re.I)
@@ -449,10 +515,11 @@ class Database:
         rows = _db200_rows({area: values}, endpoint, received_at, sample_key)
         return int(self._run_sql(_PLC_INSERT_SQL[area], rows[area]))
 
-    def save_db200_cycle(self, values_by_area: dict, endpoint: str,
-                         received_at: datetime, sample_key: str) -> dict[str, int]:
+    def save_db200_cycle(self, values_by_area: dict, endpoint: str, received_at: datetime,
+                         sample_key: str, *, first_by_fields: dict | None = None) -> dict[str, int]:
         """在一个事务中保存本轮实际读到的区域，重试沿用同一采样标识。"""
         rows = _db200_rows(values_by_area, endpoint, received_at, sample_key)
+        comparisons = _db200_comparisons(rows, first_by_fields or {})
         with self._lock:
             for attempt in (0, 1):
                 try:
@@ -460,7 +527,14 @@ class Database:
                     self._conn.begin()
                     ids = {}
                     with self._conn.cursor() as cursor:
+                        skipped = set()
                         for area, params in rows.items():
+                            if area in comparisons and not _keep_db200_result(
+                                    cursor, area, comparisons[area], endpoint, params[0]):
+                                skipped.add(area.removesuffix("send") + "rev")
+                                continue
+                            if area in skipped:
+                                continue
                             cursor.execute(_PLC_INSERT_SQL[area], params)
                             ids[area] = int(cursor.lastrowid)
                     self._conn.commit()
