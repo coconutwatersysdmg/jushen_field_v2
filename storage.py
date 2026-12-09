@@ -82,6 +82,10 @@ TABLES = {
         "match_time", "scan_time", "point_cloud_path",
         "our_x", "our_y", "our_z", "site_x", "site_y", "site_z",
     },
+    "hik_db200_compare": {
+        "compare_id", "run_id", "sample_key", "corner_no", "photo_id", "photo_path",
+        "match_time", "our_x", "our_y", "our_z", "site_x", "site_y", "site_z",
+    },
 }
 
 DATETIME_COLUMNS = {
@@ -94,6 +98,7 @@ DATETIME_COLUMNS = {
     "mech_db200_compare": {"match_time"},
     "radar_db200_link": {"match_time", "scan_time", "db_received_at"},
     "radar_db200_compare": {"match_time", "scan_time"},
+    "hik_db200_compare": {"match_time"},
 }
 
 CREATE_SQL = {
@@ -270,6 +275,27 @@ CREATE_SQL = {
           KEY `idx_radar_cmp_run` (`run_id`)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
         COMMENT='雷达本机角点与DB200现场角点比对：一个角点一条，平板4条/高低板8条'
+    """,
+    "hik_db200_compare": """
+        CREATE TABLE IF NOT EXISTS `hik_db200_compare` (
+          `compare_id` INT NOT NULL AUTO_INCREMENT,
+          `run_id` INT NULL COMMENT '车次，来自同一信号的hik_photo登记',
+          `sample_key` CHAR(36) CHARACTER SET ascii NULL COMMENT 'plc_db200_corner_send.sample_key，一个信号一个角点',
+          `corner_no` TINYINT NULL COMMENT '角点序号P1~P8，与PLC信号到达顺序一致',
+          `photo_id` INT NULL COMMENT '本机hik_photo.photo_id',
+          `photo_path` VARCHAR(500) NULL COMMENT '本次计算用的intensity照片',
+          `match_time` DATETIME(3) NULL COMMENT 'DB200角点信号被本机采集的时间',
+          `our_x` DOUBLE NULL COMMENT '本机算法世界坐标X(mm)',
+          `our_y` DOUBLE NULL COMMENT '本机算法世界坐标Y(mm)',
+          `our_z` DOUBLE NULL COMMENT '本机算法世界坐标Z(mm)',
+          `site_x` DOUBLE NULL COMMENT 'DB200拍照结果坐标X(mm)',
+          `site_y` DOUBLE NULL COMMENT 'DB200拍照结果坐标Y(mm)',
+          `site_z` DOUBLE NULL COMMENT 'DB200拍照结果坐标Z(mm)',
+          PRIMARY KEY (`compare_id`),
+          UNIQUE KEY `uq_hik_cmp_sample` (`sample_key`),
+          KEY `idx_hik_cmp_run` (`run_id`)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+        COMMENT='海康本机角点与DB200现场角点比对：一个角点信号一条，偏差现算不入库'
     """,
 }
 

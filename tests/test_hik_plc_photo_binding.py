@@ -105,6 +105,16 @@ class HikPlcPhotoBindingTests(unittest.TestCase):
             meta = json.loads(row['capture_meta_json'])
             self.assertTrue(meta['intensity_path'].endswith(f'P{i}.png'))
             self.assertTrue(meta['pointcloud_path'].endswith(f'P{i}.ply'))
+            # 一个角点信号一条对比行，现场坐标直接来自该信号的拍照结果
+            compares = self.db.tables['hik_db200_compare']
+            self.assertEqual(len(compares), n)
+            cmp_row = compares[i - 1]
+            self.assertEqual(cmp_row['sample_key'], key)
+            self.assertEqual(cmp_row['corner_no'], i)
+            self.assertEqual(cmp_row['photo_id'], row['photo_id'])
+            self.assertEqual(cmp_row['run_id'], window.engine.current_run_id)
+            self.assertAlmostEqual(cmp_row['site_x'], 4000.0 + i)
+            self.assertIsNone(cmp_row.get('our_x'))
 
     def test_four_signals_map_to_four_photo_groups_in_order(self):
         """平板：4 个 PLC 信号按到达顺序 = 4 组照片按时间顺序。"""

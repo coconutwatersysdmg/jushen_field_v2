@@ -75,7 +75,16 @@ class FakeDB:
         self.tables = {}
         self.corner_rows = []
 
-    def fetch(self, table, **kwargs): return self.tables.get(table, [])
+    def fetch(self, table, **kwargs):
+        rows = self.tables.get(table, [])
+        where = kwargs.get('where', '')
+        params = kwargs.get('params', ())
+        if params:
+            if table == 'hik_db200_compare' and where == 'sample_key=%s':
+                rows = [r for r in rows if str(r.get('sample_key')) == str(params[0])]
+            elif table == 'hik_photo' and where == 'photo_id=%s':
+                rows = [r for r in rows if r.get('photo_id') == params[0]]
+        return rows
 
     def insert(self, table, values):
         rows = self.tables.setdefault(table, [])

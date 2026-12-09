@@ -44,6 +44,7 @@ from services.camera_capture_store import CameraCaptureStore
 from services.camera_pose_runtime import image_signature
 from services.mech_capture_store import MechCaptureStore
 from services import mech_db200_compare
+from services import hik_db200_compare
 from mech_camera_workspace import PoseCoordinatesGrid,pallet_position
 
 QML_FILE = Path(__file__).resolve().parent / "twin" / "qml" / "TwinScene.qml"
@@ -414,6 +415,11 @@ class MainWindow(QMainWindow):
             "车次", "测量ID", "角点", "本机XYZ(mm)", "现场XYZ(mm)", "偏差XYZ(mm)", "偏差模长",
         ])
         transfer_l.addWidget(self.tb_radar_compare, 1)
+        transfer_l.addWidget(QLabel("海康角点对比（本机算法 ↔ DB200 拍照结果坐标，按信号到达顺序 P1~Pn，偏差现算不入库）"))
+        self.tb_hik_compare = self._make_table([
+            "PLC 流水号", "车次", "角点", "照片", "本机XYZ(mm)", "现场XYZ(mm)", "偏差XYZ(mm)", "偏差模长",
+        ])
+        transfer_l.addWidget(self.tb_hik_compare, 1)
         self.center_overlay.addWidget(transfer_page)
 
         self.center_overlay.hide()
@@ -967,7 +973,12 @@ class MainWindow(QMainWindow):
                     if signal and signal.get('sample_key'):
                         self._mech_pending[pallet_id] = (str(signal['sample_key']), path)
             else:
-                self.camera_store.save_prediction(payload)
+                saved = self.camera_store.save_prediction(payload)
+                world = payload.get('world_result') or {}
+                if saved and world.get('world_ready'):
+                    hik_db200_compare.bind_result(
+                        self.db, photo_id=job['record']['photo_id'],
+                        our_xyz=world.get('world_xyz_mm'))
         except Exception as exc:self._log(f'[相机] 像素结果保存失败：{exc}')
         self._try_bind_mech_pending()
 
@@ -1157,6 +1168,10 @@ class MainWindow(QMainWindow):
                 fields = {'sample_key': str(key)}
                 fields.update({f'site_result_{axis.lower()}': result[i] for i, axis in enumerate('XYZR') if result})
                 self.db.update('hik_photo', 'photo_id', photo_id, fields)
+                hik_db200_compare.bind(
+                    self.db, sample_key=str(key), run_id=run_id, corner_no=index,
+                    photo_id=photo_id, photo_path=group['intensity'][0],
+                    match_time=received or site.get('received_at'), site_xyz=result[:3])
                 self._log(f'[海康] 信号 {str(key)[:8]} → P{index}（{Path(group["intensity"][0]).name}）')
             self._log(f'[海康] 整车 {len(pairs)} 个角点已登记，等待像素识别与世界坐标换算')
         except Exception as exc:
@@ -1824,6 +1839,26 @@ class MainWindow(QMainWindow):
             self._fill_table(self.tb_radar_compare, rows)
         except Exception as exc:
             self._log(f'[雷达角点对比] 刷新表格失败：{exc}')
+
+        # 海康角点本机 vs DB200 拍照结果坐标（偏差现算，不入库）
+        try:
+            hik_cmps = self.db.fetch("hik_db200_compare", order="compare_id DESC", limit=120)
+            serials = self._vehicle_serials(hik_cmps)
+            rows = []
+            for c in hik_cmps:
+                our = [c.get("our_x"), c.get("our_y"), c.get("our_z")]
+                site = [c.get("site_x"), c.get("site_y"), c.get("site_z")]
+                diff, norm = None, None
+                if all(v is not None for v in our + site):
+                    diff = [round(our[i] - site[i], 3) for i in range(3)]
+                    norm = round(sum(x * x for x in diff) ** 0.5, 3)
+                rows.append([serials.get(c.get("run_id")), c.get("run_id"),
+                             f'P{c.get("corner_no")}' if c.get("corner_no") else "---",
+                             Path(c.get("photo_path") or "").name or "---",
+                             our, site, diff, norm])
+            self._fill_table(self.tb_hik_compare, rows)
+        except Exception as exc:
+            self._log(f'[海康角点对比] 刷新表格失败：{exc}')
 
         # DB200 状态
         rows, history = self.db200.snapshot()
