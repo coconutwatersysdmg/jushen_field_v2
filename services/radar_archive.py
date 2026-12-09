@@ -23,6 +23,8 @@ class RadarArchive:
         self.ready = ready
         self.log = log
         self._stop = threading.Event()
+        self._enabled = threading.Event()
+        self._enabled.set()
         self._wake = threading.Event()
         self._lock = threading.RLock()
         self._next = {}
@@ -36,9 +38,17 @@ class RadarArchive:
 
     def stop(self):
         self._stop.set()
+        self._enabled.set()
         self._wake.set()
         if self._thread:
             self._thread.join(timeout=1)
+
+    def pause(self):
+        self._enabled.clear()
+
+    def resume(self):
+        self._enabled.set()
+        self._wake.set()
 
     @staticmethod
     def _write(path, job):
@@ -69,11 +79,16 @@ class RadarArchive:
 
     def _run(self):
         while not self._stop.is_set():
+            self._enabled.wait()
+            if self._stop.is_set():
+                return
             self._wake.clear()
             # New signals take priority over the periodic scan for late sidecars.
             for path in sorted(self.journal.glob('*.json'), key=lambda p: self._next.get(p, 0)):
                 if self._stop.is_set():
                     return
+                if not self._enabled.is_set():
+                    break
                 if self._next.get(path, 0) > time.monotonic():
                     continue
                 try:
@@ -87,6 +102,8 @@ class RadarArchive:
 
     def _sync(self, path, job):
         from services.vehicle_archive import archive_file, archive_run_dir
+        if not self._enabled.is_set() or self._stop.is_set():
+            return 0
         if job['state'] == 'conflict':
             return float('inf')
         source = Path(job['source'])
@@ -121,6 +138,8 @@ class RadarArchive:
         pcd = folder / 'pcd' / (source.stem + '.pcd')
         if not raw.is_file() or job['state'] == 'claimed':
             self._copy(source, raw, archive_file)
+        if not self._enabled.is_set() or self._stop.is_set():
+            return 0
         if not pcd.is_file():
             pcd.parent.mkdir(parents=True, exist_ok=True)
             convert_itl_to_pcd(raw, pcd)
@@ -142,7 +161,7 @@ class RadarArchive:
                                for p in member.rglob('*') if p.is_file() and not p.is_symlink())
         files = []
         for member, destination in members:
-            if self._stop.is_set():
+            if self._stop.is_set() or not self._enabled.is_set():
                 return 0
             if member != source:
                 self._copy(member, destination, archive_file)

@@ -246,6 +246,26 @@ class FlowEngine(QObject):
         return (FlowEngine._world_ready(record,'pick_result_') and isinstance(xyz,list) and len(xyz)==3
             and all(abs(float(record['pick_result_'+a])-float(xyz[i]))<1e-6 for i,a in enumerate('xyz')))
 
+    @staticmethod
+    def radar_payload(radar, corners):
+        return {
+            '角点坐标': corners, '底板长': radar.get('length'),
+            '底板宽': radar.get('width'), '底板高': radar.get('height'),
+            '单板/高低板': radar.get('high_low_board_flag'),
+            '有无前挡板': radar.get('has_front_baffle'), '有无垫木': radar.get('has_dunnage'),
+            '偏转角度': radar.get('deflection_angle'),
+        }
+
+    @staticmethod
+    def corner_payload(point, photo):
+        return {'角点编号': point, '拍照位PLC坐标': [photo.get('capture_' + a) for a in 'xyzr'],
+                '角点世界坐标': [photo['result_' + a] for a in 'xyz']}
+
+    @staticmethod
+    def pick_payload(number, pick):
+        return {'托盘': number, '拍照时PLC坐标': [pick.get('pick_capture_' + a) for a in 'xyzr'],
+                '算法插取坐标': [pick['pick_result_' + a] for a in 'xyz']}
+
     def _process_vehicle(self, run_id, vi, corner_count, pallet_count):
         self._step('S2', '等待', '等待本流程真实雷达点云处理完成')
         radar = self._required_record('radar_measure', 'run_id=%s', (run_id,),
@@ -253,13 +273,7 @@ class FlowEngine(QObject):
         measure_id = radar['measure_id']
         corners = json.loads(radar['corners_json']) if isinstance(radar['corners_json'], str) else radar['corners_json']
         count = len(corners) if len(corners) in (4, 8) else corner_count
-        self._send_result('RADAR', 'S2-雷达测量', {
-            '角点坐标': corners, '底板长': radar.get('length'),
-            '底板宽': radar.get('width'), '底板高': radar.get('height'),
-            '单板/高低板': radar.get('high_low_board_flag'),
-            '有无前挡板': radar.get('has_front_baffle'), '有无垫木': radar.get('has_dunnage'),
-            '偏转角度': radar.get('deflection_angle'),
-        }, run_id)
+        self._send_result('RADAR', 'S2-雷达测量', self.radar_payload(radar, corners), run_id)
         self._step('S2', '完成', f'测量记录={measure_id}')
         self.resultReady.emit('S2')
 
@@ -279,11 +293,7 @@ class FlowEngine(QObject):
             self._step('S4', '进行中', f'已收到 P{ci} 图像')
             self._step('S5', '等待', f'等待 P{ci} 世界坐标解算完成')
             photo = self._wait_corner_result(run_id, ci)
-            self._send_result('VISION_CORNER', f'S4-S5-角点{ci}', {
-                '角点编号': ci,
-                '拍照位PLC坐标': [photo.get('capture_' + a) for a in 'xyzr'],
-                '角点世界坐标': [photo['result_' + a] for a in 'xyz'],
-            }, run_id)
+            self._send_result('VISION_CORNER', f'S4-S5-角点{ci}', self.corner_payload(ci, photo), run_id)
             self.resultReady.emit('S5')
         self._step('S4', '完成', f'{len(shots)} 个实拍角点已记录')
         self._step('S5', '完成', f'{len(shots)} 个实拍角点世界坐标已记录')
@@ -300,10 +310,7 @@ class FlowEngine(QObject):
             self._step('S7', '等待', '等待插孔算法输出实际三维插取坐标')
             pick = self._required_record('pallet_task', 'pallet_id=%s', (pallet_id,),
                 self._pick_result_ready)
-            self._send_result('VISION_FORK', f'S7-插取{pi}', {
-                '托盘': pi, '拍照时PLC坐标': [pick.get('pick_capture_' + a) for a in 'xyzr'],
-                '算法插取坐标': [pick['pick_result_' + a] for a in 'xyz'],
-            }, run_id, pallet_id)
+            self._send_result('VISION_FORK', f'S7-插取{pi}', self.pick_payload(pi, pick), run_id, pallet_id)
             self._step('S7', '完成', '实际插取坐标已记录')
             self.resultReady.emit('S7')
 

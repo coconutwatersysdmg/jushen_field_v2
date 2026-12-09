@@ -158,14 +158,26 @@ class NativeLayoutTests(unittest.TestCase):
         self.windows.append(window)
         return window
 
-    def test_field_receiver_starts_with_window_and_shows_read_only_status(self):
+    def test_field_receiver_waits_for_start_and_stops_at_operator_request(self):
         import ui
         receiver = ui.FieldDB200(self.db, endpoint="127.0.0.1", protocol="s7")
         with patch.object(ui, "create_gateway", return_value=receiver), patch.object(receiver, "start") as start:
             window = self.window()
-        start.assert_called_once()
+            start.assert_not_called()
+            self.assertEqual(window.plc_status.text(), "未监听")
+            self.assertEqual(window.lb_field_serial.text(), "")
+            self.assertTrue(window.btn_pause.isHidden())
+            with patch.object(window, '_restore_camera_receipts'), patch.object(receiver, 'stop', return_value=True):
+                window.btn_start.click()
+                start.assert_called_once()
+                old_callback = receiver.on_signal
+                self.assertTrue(window._field_listening)
+                window.btn_stop.click()
+                self.assertFalse(window._field_listening)
+                old_callback('雷达数据send', 'old', 'yesterday')
+                self.assertIsNone(window.field_session_run_id)
         self.assertEqual(window.tb_db200.rowCount(), 4)
-        self.assertEqual(window.plc_status.text(), "等待连接")
+        self.assertEqual(window.plc_status.text(), "未监听")
         self.assertEqual(window.db200_group.title(), "DB200 · S7 接收")
         self.assertIn("127.0.0.1", window.plc_status.toolTip())
         self.assertIn(f"Rack {receiver.rack} / Slot {receiver.slot}", window.plc_status.toolTip())
@@ -209,7 +221,7 @@ class NativeLayoutTests(unittest.TestCase):
                 (root / '20261209' / 'intensity' / f'P{i}.png').write_bytes(b'fakepng')
             with patch.object(ui_module, 'MONITOR_IMAGE_DIRS', (root, root)):
                 for key in keys:
-                    window._on_db200_signal('视觉角点send', key, '2026-12-09 11:15:06')
+                    window._queue_hik_signal(key, '2026-12-09 11:15:06')
                 self.assertEqual(len(window._hik_signals), 4)
                 # 模拟"工控机拉回 4 组"的脚本输出：stamp|相对路径,... 用 ; 分隔
                 body = ';'.join(
@@ -241,7 +253,7 @@ class NativeLayoutTests(unittest.TestCase):
         window.engine.running = False          # 流程没在跑
         self.db.tables['vehicle_run'] = [{'run_id': 99}]   # 库里有历史车次，但不能拿它顶
         self.assertIsNone(window._current_run_id())
-        window._on_db200_signal('视觉角点send', 'unowned-sample', '2026-12-09 11:15:06')
+        window._queue_hik_signal('unowned-sample', '2026-12-09 11:15:06')
         self.assertEqual(window._hik_signals, [])
         self.assertEqual(self.db.tables.get('hik_photo', []), [])
 
@@ -333,7 +345,8 @@ class NativeLayoutTests(unittest.TestCase):
             window.center_tab_bar.setCurrentIndex(index)
             self.assertEqual(window.comparison_stack.currentIndex(), index)
             table = window.comparison_stack.currentWidget()
-            expected=['字段','数据'] if index in (2,4) else ['字段','本软件','现场']
+            expected=(['角点','拍摄序号','拍照位 XYZR','现场 XYZ','本机 XYZ','拍照时间'] if index==2
+                      else ['字段','数据'] if index==4 else ['字段','本软件','现场'])
             self.assertEqual([table.horizontalHeaderItem(i).text() for i in range(table.columnCount())],expected)
             if index>0:self.assertEqual(window.center_overlay.currentIndex(),index-1)
 
@@ -395,9 +408,13 @@ class NativeLayoutTests(unittest.TestCase):
             window._refresh_camera_gallery();window.refresh()
             self.assertEqual(window._selected_camera_path,paths[0])
             table=window.tb_hik_camera_compare
-            row=next(i for i in range(table.rowCount()) if table.item(i,0).text()=='角点世界坐标')
-            self.assertEqual(table.cellWidget(row,1).display_rows[0],('100','200','300'))
-            self.assertEqual(table.columnCount(),2)
+            self.assertEqual(table.item(0,0).text(), 'P1')
+            self.assertEqual(table.item(0,4).text(), '100 / 200 / 300')
+            self.assertEqual(table.columnCount(),6)
+            window._select_hik_table_point(1, 3)
+            self.assertEqual(workspace._selected_point, 'P2')
+            workspace.select_point('P1')
+            self.assertEqual(table.currentRow(), 0)
             self.assertFalse(any('像素坐标' in table.item(i,0).text() for i in range(table.rowCount())))
             self.assertEqual(len(workspace.processor.jobs),2)
 
@@ -463,11 +480,11 @@ class NativeLayoutTests(unittest.TestCase):
         window._refresh_camera_comparison({'camera':{'coordinate_frame':'world',
             'corner_points_xyz_mm':[[999,998,997]],'captured_at':'wrong-source'}})
         table=window.tb_hik_camera_compare
-        self.assertEqual(table.columnCount(),2)
-        self.assertEqual(table.cellWidget(0,1).display_rows[0],('---','---','---'))
-        self.assertEqual(table.cellWidget(1,1).display_rows[0],('100','200','300','45'))
-        self.assertEqual(table.item(4,1).text(),'---')
-        self.assertIn('不含排队时间',table.item(5,1).toolTip())
+        self.assertEqual(table.columnCount(), 6)
+        self.assertEqual(table.item(0, 4).text(), '---')
+        self.assertEqual(table.item(0, 2).text(), '100 / 200 / 300 / 45')
+        self.assertEqual(table.item(0, 5).text(), '---')
+        self.assertEqual(table.item(0, 3).text(), '---')
 
     def test_mech_phase_table_tracks_row_side_without_site_dynamic_results(self):
         self.db.tables['pallet_task']=[dict(pallet_id=1,run_id=42,round_no=2,
@@ -573,6 +590,46 @@ class NativeLayoutTests(unittest.TestCase):
             self.assertEqual(window.tb_monitor_compare.item(2,1).text(),f'place-{n}.jpg')
         for table in (window.tb_hik_camera_compare,window.tb_pick_compare,window.tb_monitor_compare):
             self.assertFalse(any('（现场）' in table.item(i,0).text() for i in range(table.rowCount())))
+
+    def test_bound_files_arriving_after_vehicle_end_solve_for_old_vehicle_in_background(self):
+        import ui
+        from services.camera_pose_runtime import image_signature
+        receiver = ui.FieldDB200(self.db, endpoint='127.0.0.1', protocol='s7')
+        with patch.object(ui, 'create_gateway', return_value=receiver):
+            window = self.window()
+        # Vehicle 41 has ended; the live screen is now showing vehicle 42.
+        window.field_session_run_id = 42
+        window.field_session_board = 'flat'
+        window.field_session_serial = 129
+        window._set_live_display_run(42, 'flat')
+        workspace = window.camera_workspace
+        with TemporaryDirectory() as folder:
+            hik = Path(folder, 'intensity.tiff')
+            mech = Path(folder, 'rgb.png')
+            hik.write_bytes(b'bound-hik-input')
+            mech.write_bytes(b'bound-mech-input')
+            self.db.tables['hik_photo'] = [dict(run_id=41, photo_id=8, corner_no=7,
+                photo_path=str(hik), capture_image_signature=image_signature(hik))]
+            self.db.tables['pallet_task'] = [dict(run_id=41, pallet_id=18, round_no=2,
+                pick_photo_path=str(mech), pick_image_signature=image_signature(mech))]
+            workspace.processor.mech_model_signature = lambda *_: 'test-model'
+            for _ in range(2):
+                window._on_camera_ready(str(hik), 'hik', run_id=41)
+                window._on_camera_ready(str(mech), 'mech', mech_selection=(41, 'pick', 2))
+            window._on_camera_ready(str(mech), 'mech', mech_selection=(41, 'pick', 1))
+            window._on_camera_ready(str(hik), 'hik')
+            jobs = workspace.processor.jobs
+            self.assertEqual([(j['device'], j['record']['run_id']) for j in jobs], [('hik',41),('mech',41)])
+            with patch('services.pallet_vision_runtime.PalletVisionRuntime.model_signature', return_value='test-model'):
+                for job in jobs:
+                    workspace._on_processed(dict(job=job, prediction={'success': True, 'detections': [{'x': 1, 'y': 2}]},
+                        world_result={'world_ready': True, 'world_xyz_mm': [101, 202, 303]}))
+            self.assertEqual(self.db.tables['hik_photo'][0]['result_x'], 101)
+            self.assertEqual(self.db.tables['pallet_task'][0]['pick_result_z'], 303)
+            self.assertEqual(window.latest_camera, '')
+            self.assertFalse(workspace._bindings)
+            self.assertFalse(workspace.mech._records)
+            self.assertTrue(all(card.view.image.isNull() for card in workspace.cards.values()))
 
     def test_late_mech_capture_from_old_workflow_does_not_select_another_workflow_slot(self):
         self.db.tables['pallet_task']=[dict(pallet_id=1,run_id=41,round_no=1,place_photo_path='old.png'),

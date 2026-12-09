@@ -113,7 +113,7 @@ class MechCameraWorkspace(QObject):
     previewRequested=Signal()
     simulationRequested=Signal()
 
-    def __init__(self,processor,image_view_factory,parent=None):
+    def __init__(self,processor,image_view_factory,parent=None,*,submit_job=None):
         super().__init__(parent);self.processor=processor
         self._scope=object();self._records={};self._jobs={};self._results={};self._received=set();self._selected_round=1
         self._phase='pick'
@@ -122,6 +122,8 @@ class MechCameraWorkspace(QObject):
         self._preview_inference=set()
         self._preview_generation={'pick':0,'place':0}
         self._simulation_events=None;self._simulation_index=0;self._simulation_waiting=None;self._simulation_paused=False
+        self.submit_job = submit_job or processor.submit
+        self.field_mode = False
         self._simulation_timer=QTimer(self);self._simulation_timer.setSingleShot(True);self._simulation_timer.setInterval(700)
         self._simulation_timer.timeout.connect(self.advance_simulation)
         self.pages={}
@@ -302,14 +304,47 @@ class MechCameraWorkspace(QObject):
         if len(matches)!=1:return False
         phase,number=matches[0];self.set_phase(phase);self.select_round(number,ensure_visible=True);return True
 
+    def reset_live_scope(self):
+        self._live_sync = ([], None, 1)
+        self._scope = None
+        self._records.clear()
+        self._jobs.clear()
+        self._results.clear()
+        self._received.clear()
+        self._selected_round = 1
+        self.end_preview()
+        for page in self.pages.values():
+            for card in page.cards.values():
+                card.clear()
+
+    def build_job(self,record,phase,path,signature,scope,number,*,run_algorithm,generation=0,previous=None):
+        material=self.pages[phase].material.currentData()
+        model_signature=(self.processor.mech_model_signature(phase,material)
+            if run_algorithm and hasattr(self.processor,'mech_model_signature') else None)
+        from services.mech_field_samples import capture_context_signature
+        context=capture_context_signature(record,phase)
+        identity=(scope,record.get('pallet_id'),number,phase,str(path),signature,run_algorithm,material,model_signature,context,generation)
+        if previous and previous['identity'] == identity:
+            return previous
+        job=dict(device='mech',phase=phase,round_no=number,run_id=scope,path=str(path),
+            signature=signature,identity=identity,token=uuid.uuid4().hex,record=dict(record,camera_kind=phase,photo_path=str(path)),
+            run_algorithm=run_algorithm,material=material,model_signature=model_signature,context_signature=context)
+        job['focus_edge']=monitoring_edge(number) if phase=='place' else None
+        if record.get(phase+'_algorithm_image_signature')==signature and record.get(phase+'_algorithm_model_signature')==model_signature:
+            try:
+                saved_result=json.loads(record.get(phase+'_algorithm_result_json') or '{}')
+                if saved_result.get('prediction'):job['cached_prediction']=saved_result['prediction']
+            except (ValueError,TypeError):pass
+        return job
+
     def sync(self,rows,scope,*,default_count=3):
         old_live_scope=self._live_sync[1]
-        if old_live_scope is not None and old_live_scope!=scope and hasattr(self.processor,'cancel_mech_waiting'):
+        if not self.field_mode and old_live_scope is not None and old_live_scope!=scope and hasattr(self.processor,'cancel_mech_waiting'):
             self.processor.cancel_mech_waiting(scope=old_live_scope)
         self._live_sync=(rows,scope,default_count)
         if self.preview_active:rows=self._preview_rows;scope=('sample_preview',self._preview_source,self._preview_epoch)
         if scope!=self._scope:
-            if self._scope!=self._live_sync[1] and hasattr(self.processor,'cancel_mech_waiting'):
+            if not self.field_mode and self._scope!=self._live_sync[1] and hasattr(self.processor,'cancel_mech_waiting'):
                 self.processor.cancel_mech_waiting(scope=self._scope)
             self._scope=scope;self._records={};self._jobs={};self._results={};self._selected_round=1
             for page in self.pages.values():
@@ -337,27 +372,17 @@ class MechCameraWorkspace(QObject):
                     card.clear();card.state.setText('照片已更新，需核对采集记录');continue
                 active.add(key)
                 run_algorithm=not self.preview_active or phase in self._preview_inference
-                material=page.material.currentData()
-                model_signature=(self.processor.mech_model_signature(phase,material)
-                    if run_algorithm and hasattr(self.processor,'mech_model_signature') else None)
-                from services.mech_field_samples import capture_context_signature
-                try:context=capture_context_signature(record,phase)
+                if self.field_mode and phase == 'place' and not self.preview_active:
+                    # A manually attached observation photo only needs decoding.
+                    run_algorithm = False
+                try:
+                    generation=self._preview_generation[phase] if self.preview_active else 0
+                    job=self.build_job(record,phase,path,signature,scope,number,run_algorithm=run_algorithm,generation=generation,previous=self._jobs.get(key))
                 except (ValueError,OSError,TypeError) as exc:
                     self._jobs.pop(key,None);self._results.pop(key,None);card.clear();card.image.setToolTip(str(exc));continue
-                generation=self._preview_generation[phase] if self.preview_active else 0
-                identity=(scope,record.get('pallet_id'),number,phase,str(path),signature,run_algorithm,material,model_signature,context,generation)
-                if self._jobs.get(key,{}).get('identity')==identity:continue
-                job=dict(device='mech',phase=phase,round_no=number,run_id=scope,path=str(path),
-                    signature=signature,identity=identity,token=uuid.uuid4().hex,record=dict(record,camera_kind=phase,photo_path=str(path)),
-                    run_algorithm=run_algorithm,material=material,model_signature=model_signature,context_signature=context)
-                job['focus_edge']=monitoring_edge(number) if phase=='place' else None
-                if record.get(phase+'_algorithm_image_signature')==signature and record.get(phase+'_algorithm_model_signature')==model_signature:
-                    try:
-                        saved_result=json.loads(record.get(phase+'_algorithm_result_json') or '{}')
-                        if saved_result.get('prediction'):job['cached_prediction']=saved_result['prediction']
-                    except (ValueError,TypeError):pass
+                if self._jobs.get(key,{}).get('identity') == job['identity']:continue
                 self._jobs[key]=job;self._results.pop(key,None);card.clear();card.state.setText('读取中')
-                self.processor.submit(job)
+                self.submit_job(job)
         for key in set(self._jobs)-active:
             self._jobs.pop(key,None);self._results.pop(key,None)
         for phase,page in self.pages.items():

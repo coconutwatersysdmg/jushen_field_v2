@@ -38,6 +38,7 @@ def selected(packet, *rising):
 
 def accepting_db(*outcomes):
     db = Mock()
+    db._run_sql.return_value = []
     replies = iter(outcomes)
 
     def save(values, endpoint, sampled_at, receipt, *, radar_control, radar_snapshot, resync):
@@ -294,6 +295,7 @@ class RisingEdgeArchiveTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_late_serial_and_notification_uses_the_committed_signal_key(self):
         db = Mock()
+        db._run_sql.return_value = []
         db.save_db200_vehicle_poll.side_effect = [{}, {RADAR_SEND: "persisted-radar-row"}]
         notices = []
         receiver = FieldDB200(db, protocol="s7", poll_s=0.001,
@@ -305,6 +307,20 @@ class RisingEdgeArchiveTests(unittest.IsolatedAsyncioTestCase):
                          [(True, False, 0), (True, False, 99)])
         self.assertEqual(attempts[0].kwargs["radar_snapshot"], selected(first, RADAR))
         self.assertEqual(notices, [(RADAR_SEND, "persisted-radar-row", attempts[1].args[2])])
+
+    async def test_existing_high_resumes_only_matching_serial_and_held_end_notifies_once(self):
+        db = accepting_db()
+        receiver = FieldDB200(db, protocol="s7", poll_s=0.001)
+        resume, end = [], []
+        receiver.on_vehicle_resume = lambda serial, when: resume.append((serial, when))
+        receiver.on_vehicle_end = lambda when: end.append((when, db.save_db200_vehicle_poll.call_count))
+        await self.receive(receiver, [
+            poll(photo=True, serial=31), poll(photo=True, serial=31),
+            poll(photo=True, serial=31, end=True), poll(photo=True, serial=31, end=True),
+        ])
+        first, last = db.save_db200_vehicle_poll.call_args_list
+        self.assertEqual(resume, [(31, first.args[2])])
+        self.assertEqual(end, [(last.args[2], 2)])
 
     async def test_geometry_changes_never_replace_first_radar_and_late_fork_has_own_frame(self):
         db = accepting_db()

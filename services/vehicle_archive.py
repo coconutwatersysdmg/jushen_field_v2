@@ -386,6 +386,9 @@ class ArchiveWorker:
         self.log = log
         self.interval = interval
         self._stop = threading.Event()
+        self._enabled = threading.Event()
+        self._enabled.set()
+        self._prime_cancel = threading.Event()
         self._thread = None
         self._prime_threads = []
         self._summary_due = {}
@@ -394,21 +397,39 @@ class ArchiveWorker:
         if self._thread and self._thread.is_alive():
             return
         self._stop.clear()
-        from scripts.camera_sync_core import mark_prime_pending
-        for device, stage in (("hik", CAMERA_HIK_DIR), ("mech", CAMERA_MECH_DIR)):
-            source = _source_root(device, None)
-            mark_prime_pending(source, stage)
-            thread = threading.Thread(target=self._prime_source, args=(device, source, stage),
-                                      name=f"archive-baseline-{device}", daemon=True)
-            self._prime_threads.append(thread)
-            thread.start()
+        self.resume()
         self._thread = threading.Thread(target=self._run, name="vehicle-archive", daemon=True)
         self._thread.start()
 
+    def pause(self):
+        self._enabled.clear()
+        self._prime_cancel.set()
+
+    def resume(self):
+        from scripts.camera_sync_core import mark_prime_pending
+        # New shutter events may only claim files arriving after this session.
+        # A request with an existing receipt keeps its original source files.
+        self._prime_cancel.set()
+        self._prime_cancel = threading.Event()
+        self._prime_threads = [thread for thread in self._prime_threads if thread.is_alive()]
+        for device, stage in (("hik", CAMERA_HIK_DIR), ("mech", CAMERA_MECH_DIR)):
+            source = _source_root(device, None)
+            mark_prime_pending(source, stage)
+            thread = threading.Thread(target=self._prime_source, args=(device, source, stage, self._prime_cancel),
+                                      name=f"archive-baseline-{device}", daemon=True)
+            self._prime_threads.append(thread)
+            thread.start()
+        self._enabled.set()
+
     def stop(self):
         self._stop.set()
+        self._prime_cancel.set()
+        self._enabled.set()
 
-    def _prime_source(self, device, source, stage):
+    def _active(self):
+        return self._enabled.is_set() and not self._stop.is_set()
+
+    def _prime_source(self, device, source, stage, cancelled):
         from scripts.camera_sync_core import auth, prime_source
         if device == "hik":
             from scripts import camera_sync_hik as driver
@@ -417,25 +438,31 @@ class ArchiveWorker:
         user = CAMERA_SHARE_USER or driver.USER
         password = os.getenv("HIK_SMB_PASSWORD" if device == "hik" else "MECH_SMB_PASSWORD",
                              CAMERA_SHARE_PASSWORD or driver.PASSWORD)
-        while not self._stop.is_set():
+        while not cancelled.is_set():
             try:
                 try:
-                    prime_source(source, stage, device)
+                    prime_source(source, stage, device, cancelled=cancelled)
                 except OSError:
+                    if cancelled.is_set():
+                        return
                     if not str(source).startswith("\\\\"):
                         raise
                     server = str(source).lstrip("\\").split("\\")[0]
                     if not auth(server, user, password, str(source)):
                         raise OSError("共享目录尚未就绪")
-                    prime_source(source, stage, device)
-                self.log(f"[归档] {device} 已登记启动时的源文件基线")
+                    prime_source(source, stage, device, cancelled=cancelled)
+                if not cancelled.is_set():
+                    self.log(f"[归档] {device} 已登记启动时的源文件基线")
                 return
             except Exception as exc:
                 self.log(f"[归档] {device} 尚未建立采集基线：{exc}")
-                self._stop.wait(max(10, self.interval))
+                cancelled.wait(max(10, self.interval))
 
     def _run(self):
         while not self._stop.is_set():
+            self._enabled.wait()
+            if self._stop.is_set():
+                return
             try:
                 self.sync_once()
             except Exception as exc:
@@ -443,9 +470,11 @@ class ArchiveWorker:
             self._stop.wait(self.interval)
 
     def sync_once(self, *, force=False):
+        if not self._active():
+            return
         listings = {}
         for path in (_lock_dir(self.root) / "采集").glob("*.json"):
-            if self._stop.is_set():
+            if not self._active():
                 break
             try:
                 job = _load(path)
@@ -455,12 +484,14 @@ class ArchiveWorker:
             except Exception as exc:
                 self.log(f"[归档] {path.stem[:10]} 等待补拷：{exc}")
         for device in ("hik", "mech"):
-            if self._stop.is_set():
+            if not self._active():
                 break
             source = _source_root(device, None)
             cursor = self.root / "_接收" / device / ".source-cursor" / (_digest(str(source).casefold()) + ".json")
             if cursor.is_file():
                 for recorded in (cursor.with_suffix("") / "unmatched").glob("*/*.json"):
+                    if not self._active():
+                        return
                     try:
                         self._quarantine_receipt(source, device, recorded.stem, _load(recorded), listings, force)
                     except Exception as exc:
@@ -468,7 +499,7 @@ class ArchiveWorker:
         now = time.monotonic()
         for path in sorted((_lock_dir(self.root) / "车辆").glob("*.json"),
                            key=lambda item: int(item.stem), reverse=True):
-            if self._stop.is_set():
+            if not self._active():
                 break
             run_id = int(path.stem)
             if force or self._summary_due.get(run_id, 0) <= now:
@@ -509,6 +540,8 @@ class ArchiveWorker:
         known = set(previous.get("known", ()))
         files = {Path(item).as_posix() for item in receipt["files"]}
         for raw in receipt["files"]:
+            if not self._active():
+                return
             primary = Path(raw)
             scope, camera = _capture_scope(primary, device)
             match = MECH_STAMP.search(primary.name) or SECOND_STAMP.search(primary.name)
@@ -534,7 +567,7 @@ class ArchiveWorker:
         observed = {}
         copied = 0
         for item in sorted(files):
-            if self._stop.is_set():
+            if not self._active():
                 return
             original = _safe_join(source, item)
             info = original.stat()
@@ -567,7 +600,7 @@ class ArchiveWorker:
         pending = set()
         quarantine = self.root / "_待核对" / job["device"] / _digest(str(source).casefold())[:16]
         for item in sorted(wanted | unresolved):
-            if self._stop.is_set():
+            if not self._active():
                 return
             remote, local = _safe_join(source, item), _safe_join(stage, item)
             if online and remote.is_file():

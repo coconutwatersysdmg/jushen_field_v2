@@ -50,6 +50,7 @@ class FieldDB200:
         self.db = db
         # 写库成功后通知 UI（后台线程调用；UI 侧用 Qt 信号转到界面线程）。
         self.on_signal = on_signal
+        self.on_vehicle_end = self.on_vehicle_resume = self.on_vehicle_unconfirmed = None
         # Keep explicit opc.tcp URLs usable by callers of the earlier receiver.
         self.protocol = protocol or ("opcua" if endpoint and endpoint.strip().startswith("opc.tcp://")
                                      else PLC_PROTOCOL)
@@ -84,11 +85,16 @@ class FieldDB200:
         self._detail = ""
         self._values = {}
         self._saved_at = {}
+        self._unconfirmed_vehicle = None
 
     def start(self):
         if self._thread and self._thread.is_alive():
             return
         self._closing.clear()
+        with self._lock:
+            self._saved_at.clear()
+            self._values = {}
+            self._status, self._detail = "正在连接", ""
         self._thread = threading.Thread(target=self._run, name=f"db200-{self.protocol}", daemon=True)
         self._thread.start()
 
@@ -158,10 +164,28 @@ class FieldDB200:
                     nodes = await resolve_nodes(client, self.root_id)
                     next_browse = monotonic() + 30
 
+    def _open_vehicle_state(self):
+        from hashlib import sha256
+        source = sha256(self.endpoint.encode('utf-8')).digest()
+        rows = self.db._run_sql(
+            "SELECT active_run_id,active_serial FROM plc_db200_vehicle_state "
+            "WHERE source_hash=%s AND active_run_id IS NOT NULL", (source,), fetch=True)
+        return rows[0] if rows else None
+
+    async def _check_open_vehicle(self):
+        # Keep this sampled edge until persistence can tell us who owned the last cycle.
+        while True:
+            try:
+                return await asyncio.to_thread(self._open_vehicle_state)
+            except Exception as exc:
+                self._set_status("读取在途车次失败，正在重试", self._error(exc))
+                await asyncio.sleep(3)
+
     async def _receive(self):
         open_samples = self._s7_samples if self.protocol == "s7" else self._opcua_samples
         with self._lock:
             self._loop, self._task = asyncio.get_running_loop(), asyncio.current_task()
+        unconfirmed = self._unconfirmed_vehicle
         try:
             while not self._closing.is_set():
                 try:
@@ -188,22 +212,55 @@ class FieldDB200:
                                     rev = send.removesuffix("send") + "rev"
                                     if rev in values:
                                         batch[rev] = values[rev]
-                            if batch or control_changed:
+                            resync = control is not None and previous_control is None
+                            if resync and not unconfirmed and not control[1] and not (control[0] and 1 <= control[2] <= 30000):
+                                unconfirmed = await self._check_open_vehicle()
+                                self._unconfirmed_vehicle = unconfirmed
+                                if unconfirmed and callable(self.on_vehicle_unconfirmed):
+                                    try:
+                                        self.on_vehicle_unconfirmed(sampled_at)
+                                    except Exception:
+                                        logging.getLogger(__name__).exception("DB200 待确认通知失败")
+                            if unconfirmed and control:
+                                old_serial = unconfirmed['active_serial']
+                                different_vehicle = (control[0] and 1 <= control[2] <= 30000
+                                                     and old_serial is not None and control[2] != old_serial)
+                                if control[1] or different_vehicle:
+                                    # Only a real end or a numbered scan can resolve a missed boundary.
+                                    resync = True
+                                    unconfirmed = None
+                            if batch or (control_changed and not unconfirmed):
                                 # Keep the first photo-complete frame even if 304 still
                                 # holds zero or the previous serial. Storage recognizes
                                 # an already-open cycle when its number arrives later.
                                 radar_snapshot = {}
-                                if control_changed and control[0] and not control[1]:
+                                if control_changed and not unconfirmed and control[0] and not control[1]:
                                     radar_snapshot = {a: values[a] for a in (RADAR_SEND, "雷达数据rev")
                                                       if a in values}
-                                resync = control is not None and previous_control is None
-                                await self._save(batch, sampled_at, control, radar_snapshot, resync=resync)
+                                owner_control = None if unconfirmed else control
+                                saved = await self._save(batch, sampled_at, owner_control, radar_snapshot,
+                                    resync=resync and not unconfirmed, notify=owner_control is not None)
+                                self._unconfirmed_vehicle = unconfirmed
+                                if control_changed and not unconfirmed and not self._closing.is_set():
+                                    # Notify only after the unchanged PLC transaction has committed.
+                                    try:
+                                        if control[1] and (previous_control is None or not previous_control[1]):
+                                            if callable(self.on_vehicle_end):
+                                                self.on_vehicle_end(sampled_at)
+                                        elif (resync and control[0] and not control[1] and 1 <= control[2] <= 30000
+                                              and RADAR_SEND not in (saved or {}) and callable(self.on_vehicle_resume)):
+                                            self.on_vehicle_resume(control[2], sampled_at)
+                                    except Exception:
+                                        logging.getLogger(__name__).exception("DB200 车次通知失败")
                             # A missing area or a new session must establish a fresh baseline.
                             previous_starts = starts
                             previous_control = control
+                            detail = [f"{k}：{v}" for k, v in errors.items()]
+                            if unconfirmed:
+                                detail.append('重连后车次待确认。已归档原始信号，等待整车结束或雷达给出新的有效流水号。')
                             self._set_status(f"采集中 {len(values)}/{len(AREAS)} 组" if values
                                              else "等待可读数据",
-                                             "\n".join(f"{k}：{v}" for k, v in errors.items()))
+                                             "\n".join(detail))
                             await asyncio.sleep(self.poll_s)
                 except Exception as exc:
                     status, _ = self.status()
@@ -215,7 +272,7 @@ class FieldDB200:
                 self._loop = self._task = None
                 self._values = {}
 
-    async def _save(self, values, sampled_at, radar_control, radar_snapshot, *, resync):
+    async def _save(self, values, sampled_at, radar_control, radar_snapshot, *, resync, notify=True):
         # This receipt only distinguishes retries of this poll. The PLC supplies
         # the vehicle identity; storage returns the committed event's lookup key.
         receipt_key = str(uuid4())
@@ -231,7 +288,7 @@ class FieldDB200:
             else:
                 with self._lock:
                     self._saved_at.update(dict.fromkeys(saved, sampled_at))
-                if callable(self.on_signal):
+                if notify and callable(self.on_signal):
                     # 一个上升沿只按 send 区通知一次（rev 是同批镜像，不重复通知）；
                     # 回调只做入队/发信号，不做写库或界面操作。
                     for area, key in saved.items():
@@ -241,7 +298,7 @@ class FieldDB200:
                             self.on_signal(area, key, sampled_at)
                         except Exception:
                             logging.getLogger(__name__).exception("DB200 信号通知失败")
-                return
+                return saved
 
     def status(self):
         with self._lock:

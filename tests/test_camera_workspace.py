@@ -2,6 +2,7 @@ import os
 os.environ.setdefault('QT_QPA_PLATFORM','offscreen')
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import time
 import unittest
 from unittest.mock import patch
 import numpy as np
@@ -81,6 +82,43 @@ class CameraTests(unittest.TestCase):
         self.assertEqual((view.marker_position().x(),view.marker_position().y()),(300,158))
         view.close()
 
+    def test_16bit_tiff_visible_before_prediction_and_survives_failed_geometry(self):
+        import cv2
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / '角点强度.tiff'
+            source = np.tile(np.linspace(16, 1023, 160, dtype=np.uint16), (80, 1))
+            cv2.imencode('.tiff', source)[1].tofile(path)
+            original_bytes = path.read_bytes()
+            row = dict(photo_id=7, run_id=10, corner_no=7, photo_path=str(path))
+            processor = Processor()
+            workspace = CameraWorkspace(processor=processor)
+            try:
+                workspace.sync([row], [], run_id=10, board_result={'is_high_low_board': True})
+                card = workspace.cards['P7'].view
+                deadline = time.monotonic() + 5
+                while card.image.isNull() and time.monotonic() < deadline:
+                    self.app.processEvents()
+                    time.sleep(.01)
+                self.assertEqual((card.image.width(), card.image.height()), (160, 80))
+                self.assertGreater(card.image.pixelColor(159, 30).red() - card.image.pixelColor(0, 30).red(), 220)
+                card.mouseDoubleClickEvent(None)
+                self.assertTrue(card._detail_dialog.isVisible())
+                self.assertFalse(card._detail_dialog.isModal())
+                old_job = processor.jobs[-1]
+                workspace._on_processed(dict(job=old_job, rgb=None, error='无配套几何'))
+                self.assertFalse(card.image.isNull())
+                workspace._on_processed(dict(job=old_job, rgb=None, prediction={'detections':[dict(pixel_xy=[80, 40])]}))
+                self.assertEqual(card.pixel, [80, 40])
+                self.assertEqual(card._detail_image.pixel, [80, 40])
+                old_image = card.image
+                workspace.sync([], [], run_id=11)
+                self.assertIsNone(card._detail_dialog)
+                workspace._on_preview('P7', old_job['preview_key'], old_image)
+                self.assertTrue(card.image.isNull())
+                self.assertEqual(path.read_bytes(), original_bytes)
+            finally:
+                workspace.shutdown()
+
     def test_mech_images_decode_without_hik_pose_calls(self):
         with TemporaryDirectory() as folder:
             row=self.images(folder,1)[0];runtime=CameraPoseRuntime()
@@ -101,6 +139,25 @@ class CameraTests(unittest.TestCase):
             prediction=runtime.process(job)['prediction']
             cached=runtime.process(dict(job,cached_prediction=prediction))
             self.assertEqual(calls,[(60,100,3)]);self.assertTrue(cached['from_cache'])
+
+    def test_manual_field_observation_decodes_its_photo_without_starting_inference(self):
+        with TemporaryDirectory() as folder:
+            path = self.images(folder, 1)[0]['photo_path']
+            record = dict(run_id=8, pallet_id=80, round_no=1, place_photo_path=path,
+                          manual_note='实测完毕', manual_operator='测试')
+            processor = Processor()
+            view = CameraWorkspace(processor=processor)
+            try:
+                view.sync([], [record], run_id=8, board_result={'is_high_low_board': False}, strict_scope=True)
+                job, = processor.jobs
+                self.assertEqual(job['phase'], 'place')
+                self.assertFalse(job['run_algorithm'])
+                view._on_processed(CameraPoseRuntime().process(job))
+                self.assertFalse(view.mech.pages['place'].cards[1].image.image.isNull())
+                view.submit_archived_capture(record, 'mech', 'place')
+                self.assertEqual(len(processor.jobs), 1)
+            finally:
+                view.shutdown()
 
     def test_pixel_result_is_saved_only_to_explicit_matching_photo(self):
         with TemporaryDirectory() as folder:

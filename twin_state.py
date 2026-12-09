@@ -51,31 +51,55 @@ def _template() -> dict[str, Any]:
     return json.loads(_TEMPLATE_FILE.read_text(encoding="utf-8"))
 
 
-def build_state(db: Database, engine=None) -> dict[str, Any]:
+_USE_ENGINE = object()
+
+
+def build_state(db: Database, engine=None, *, field_run_id=_USE_ENGINE, field_board=None) -> dict[str, Any]:
     state = _template()
     state["updated_at"] = now_text()
 
-    active_run = getattr(engine, "current_run_id", None)
-    run = (db.fetch("vehicle_run", where="run_id=%s", params=(active_run,), limit=1)
-           if active_run is not None else db.fetch("vehicle_run", order="run_id DESC", limit=1))
+    field = field_run_id is not _USE_ENGINE
+    active_run = field_run_id if field else getattr(engine, "current_run_id", None)
+    if active_run is not None:
+        run = db.fetch("vehicle_run", where="run_id=%s", params=(active_run,), limit=1)
+        run = [row for row in run if row.get("run_id") == active_run]
+    else:
+        run = [] if field else db.fetch("vehicle_run", order="run_id DESC", limit=1)
     run_row = run[0] if run else {}
     current_run = active_run if active_run is not None else run_row.get("run_id")
-    radar = (db.fetch("radar_measure", where="run_id=%s", params=(current_run,),
-                      order="measure_id DESC", limit=1) if current_run is not None else [])
-    hiks = db.fetch("hik_photo", order="photo_id")
-    pallets = db.fetch("pallet_task", order="pallet_id")
+    def for_run(table, order, limit=0):
+        if current_run is None:
+            return []
+        rows = db.fetch(table, where="run_id=%s", params=(current_run,), order=order, limit=limit)
+        return [row for row in rows if row.get("run_id") == current_run]
+    if field and current_run is not None:
+        radar = db.fetch('radar_measure', where='run_id=%s AND source_mode=%s',
+                         params=(current_run, 'automatic'), order='measure_id DESC', limit=1)
+        radar = [row for row in radar if row.get('run_id') == current_run]
+    else:
+        radar = for_run("radar_measure", "measure_id DESC", 1)
+    hiks = for_run("hik_photo", "photo_id")
+    pallets = for_run("pallet_task", "pallet_id")
     radar_row = radar[0] if radar else {}
 
     status = getattr(engine, "step_status", {}) or {}
     # 会话是否真的跑过流程。没跑过时（刚打开界面/清空后）货物一律待装区，
     # 不能拿 MySQL 里的历史 finished_at 直接把货画到车上。
-    has_session_activity = any(v != "等待" for v in status.values())
+    has_session_activity = current_run is not None if field else any(v != "等待" for v in status.values())
     running_steps = [k for k, v in status.items() if v == "进行中"]
     current_step = running_steps[-1] if running_steps else ""
+    if field:
+        from services.field_workflow_results import field_step_status
+        reference = radar_row.get('reference_result_json') or {}
+        if not isinstance(reference, dict):
+            reference = _loads(reference, {})
+        status = field_step_status(current_run, field_board, radar_row, hiks, pallets, reference)
+        current_step = next((key for key in reversed(status) if status[key] != '等待'), '')
+    running = current_run is not None if field else getattr(engine, 'running', False)
 
     length = float(radar_row.get("length") or 13300.0)
     width = float(radar_row.get("width") or 2780.0)
-    high_low = bool(radar_row.get("high_low_board_flag"))
+    high_low = field_board == "high_low" if field_board is not None else bool(radar_row.get("high_low_board_flag"))
     board_mode = "HIGH_LOW" if high_low else "FLAT"
 
     # ---- 卡车：pose 保持原项目默认值 (0,9000,0)，尺寸由雷达结果写入 ----
@@ -128,7 +152,7 @@ def build_state(db: Database, engine=None) -> dict[str, Any]:
             inventory.append(cargo)
     else:
         # 没有流程数据时，用原项目模板自带的 3 件待装区货物，场景不空。
-        inventory = state["cargo_inventory"]
+        inventory = [] if field else state["cargo_inventory"]
         for cargo in inventory:
             cargo["stack_layers"] = 2
 
@@ -146,10 +170,10 @@ def build_state(db: Database, engine=None) -> dict[str, Any]:
     if "RADAR" in devices:
         devices["RADAR"]["task"] = "SCANNING" if current_step == "S2" else "IDLE"
     if "PLC" in devices:
-        devices["PLC"]["task"] = "RUNNING" if getattr(engine, "running", False) else "IDLE"
+        devices["PLC"]["task"] = "RUNNING" if running else "IDLE"
 
     # ---- 运行信息（原项目没有 meta，QML 不读，仅备用）----
-    state["phase"] = current_step or ("IDLE" if not getattr(engine, "running", False) else "RUNNING")
+    state["phase"] = current_step or ("RUNNING" if running else "IDLE")
     state["meta"] = {
         "run_id": current_run,
         "vehicle_serial": run_row.get("vehicle_serial"),
@@ -158,4 +182,6 @@ def build_state(db: Database, engine=None) -> dict[str, Any]:
         "hik_corner_count": len([h for h in hiks if h.get("run_id") == current_run]),
         "arm_pose": arm.get("pose", {}),
     }
+    if field:
+        state['meta']['field_steps'] = status
     return state

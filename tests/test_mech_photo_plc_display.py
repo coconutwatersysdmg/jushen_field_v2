@@ -92,14 +92,17 @@ class MechPhotoPlcTests(unittest.TestCase):
 
     def test_pending_photo_displays_arriving_plc_number_on_same_slot(self):
         target = self.controller()
+        target._display_run_id = 12
         photo = Path('rgb_image_early.jpg').resolve()
-        record = {'pallet_id': 100, 'pick_photo_path': str(photo)}
+        record = {'pallet_id': 100, 'run_id': 12, 'pick_photo_path': str(photo)}
         early = {'id': 11, 'pallet_seq': 1, 'vehicle_cycle_id': 12, 'vehicle_serial': None}
         with patch('ui.monotonic', side_effect=[0, 2, 2]), \
                 patch('services.mech_db200_compare.lookup_photo_signal',
                       side_effect=[early, dict(early, vehicle_serial=317)]):
-            _, first = MainWindow._plc_signal_for_pick_photo(target, record, photo)
-            _, after = MainWindow._plc_signal_for_pick_photo(target, record, photo)
+            pending, first = MainWindow._plc_signal_for_pick_photo(target, record, photo)
+            confirmed, after = MainWindow._plc_signal_for_pick_photo(target, record, photo)
+        self.assertEqual(pending['vehicle_cycle_id'], record['run_id'])
+        self.assertEqual(confirmed['vehicle_cycle_id'], record['run_id'])
         self.assertIn('待下辆车流水号 · 第 1 托', first)
         self.assertIn('流水号 317 · 第 1 托', after)
 

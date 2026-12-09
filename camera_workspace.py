@@ -11,6 +11,7 @@ from PySide6.QtWidgets import QDialog,QGridLayout,QLabel,QVBoxLayout,QWidget
 from mech_camera_workspace import MechCameraWorkspace
 from lidar_view_overlays import board_kind
 from services.camera_pose_runtime import CameraImageProcessor,image_signature,point_name
+from services.hik_image_preview import HikImagePreview
 
 
 class CornerImageView(QWidget):
@@ -20,11 +21,18 @@ class CornerImageView(QWidget):
         super().__init__(parent);self.image=QImage();self.pixel=None
         self.point_id=None;self.side=None;self.chosen=False;self.max_image_size=(210,120)
         self.source_path=None;self.source_signature=None;self.caption_space=24
+        self._detail_dialog = None
+        self._detail_image = None
         self.setStyleSheet('background:transparent;')
         self.setMinimumSize(90,56);self.setToolTip('双击放大二维图像')
 
     def set_image(self,image,pixel=None):
         self.image=image;self.pixel=pixel;self.update()
+        if self._detail_dialog is not None:
+            if image.isNull():
+                self._detail_dialog.close()
+            else:
+                self._detail_image.set_image(image, pixel)
 
     def image_rect(self):
         if self.image.isNull():return QRectF()
@@ -65,14 +73,26 @@ class CornerImageView(QWidget):
         return self.image
 
     def mouseDoubleClickEvent(self,event):
-        if self.image.isNull():return
-        dialog=QDialog(self);dialog.setWindowTitle('角点二维图像');dialog.resize(1100,780)
+        if self.image.isNull() or isinstance(self.parentWidget(), QDialog):
+            return
+        if self._detail_dialog is not None:
+            self._detail_dialog.raise_()
+            self._detail_dialog.activateWindow()
+            return
+        dialog=QDialog(self)
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        caption = ' · '.join(part for part in (self.point_id, Path(self.source_path).name if self.source_path else '') if part)
+        dialog.setWindowTitle(caption or '二维图像')
+        dialog.resize(1100,780)
         layout=QVBoxLayout(dialog);layout.setContentsMargins(8,8,8,8)
-        display=self.full_image()
-        if self.source_path:
-            dialog.setWindowTitle('二维图像')
-        view=CornerImageView(dialog);view.max_image_size=None;view.set_image(display,self.pixel);layout.addWidget(view)
-        dialog.exec()
+        view=CornerImageView(dialog);view.max_image_size=None;view.caption_space=0
+        view.set_image(self.full_image(),self.pixel);layout.addWidget(view)
+        self._detail_dialog, self._detail_image = dialog, view
+        dialog.finished.connect(self._detail_closed)
+        dialog.show()
+
+    def _detail_closed(self):
+        self._detail_dialog = self._detail_image = None
 
 
 class CornerPhotoCard(QWidget):
@@ -89,7 +109,11 @@ class CornerPhotoCard(QWidget):
     def set_selected(self,selected):
         self.view.chosen=selected;self.view.update()
 
-    def clear(self):self.view.set_image(QImage());self.state.setText('---')
+    def clear(self):
+        self.view.source_path = None
+        self.view.source_signature = None
+        self.view.set_image(QImage())
+        self.state.setText('---')
 
 
 class CameraBoardDiagram(QWidget):
@@ -130,6 +154,10 @@ class CameraWorkspace(QObject):
         super().__init__(parent)
         self.processor=processor or CameraImageProcessor(self)
         self.processor.completed.connect(self._on_processed)
+        self._field_mode = False
+        self._pending_records = {}
+        self._preview = HikImagePreview(self)
+        self._preview.ready.connect(self._on_preview)
         self._scope=object();self._bindings={};self._results={};self._jobs={}
         self._received_hik=set()
         # 图片到达即预识别的结果缓存：签名 -> {'prediction':.., 'rgb':.., 'elapsed_s':..}
@@ -144,7 +172,7 @@ class CameraWorkspace(QObject):
         for i in range(1,9):
             name=f'P{i}';card=CornerPhotoCard(name);card.selected.connect(self.select_point);self.cards[name]=card
         self._arrange();hik_layout.addWidget(board,1)
-        self.mech=MechCameraWorkspace(self.processor,CornerImageView,self)
+        self.mech=MechCameraWorkspace(self.processor,CornerImageView,self,submit_job=self._submit_capture)
         self.mech.selectionChanged.connect(self._on_mech_selection)
         self.mech.phaseChanged.connect(self._on_mech_phase)
 
@@ -218,20 +246,103 @@ class CameraWorkspace(QObject):
         self.processor.submit(job)
         self.hik_status.setText('已收到图像，正在预识别像素角点（不等拍照位）...')
 
-    def sync(self,hik_rows,pallet_rows,*,run_id=None,mech_run_id=None,board_result=None,default_count=8,pallet_count=3):
+    def _hik_job(self, record, name, path, signature, previous=None):
+        try:
+            geometry_signature=self.processor.geometry_signature(record) if hasattr(self.processor,'geometry_signature') else ''
+        except (OSError, ValueError, KeyError, TypeError):
+            # Missing calibration does not invalidate a bound photo or a pixel detection.
+            geometry_signature=None
+        # 图片到达即预识别的结果可复用：模型一致才用，避免换模型后套旧结果。
+        # 这样 DB200 拍照位一到，只做毫秒级世界坐标换算，不用再等几秒 YOLO。
+        pre=self._precomputed.get(signature)
+        pre_ok=bool(pre and self.processor.model_signature and pre.get('model_signature')==self.processor.model_signature and pre.get('prediction'))
+        identity=(str(path.resolve()),signature,record.get('photo_id'),record.get('run_id'),
+                  self.processor.model_signature,geometry_signature,pre_ok)
+        if previous and previous['identity'] == identity:
+            return previous
+        token=uuid.uuid4().hex
+        job=dict(device='hik',point_id=name,path=str(path.resolve()),signature=signature,
+                 token=token,identity=identity,record=record,model_signature=self.processor.model_signature,geometry_signature=geometry_signature)
+        if pre_ok:
+            job['cached_prediction']=pre['prediction']
+        elif (self.processor.model_signature and record.get('pose_status') in ('completed','not_detected') and record.get('pose_image_signature')==signature
+                and record.get('pose_model_signature')==self.processor.model_signature):
+            try:job['cached_prediction']=json.loads(record.get('pose_pixel_json') or 'null')
+            except (TypeError,ValueError):pass
+        return job
+
+    def _submit_capture(self, job):
+        if self._field_mode and not job['record'].get('_sample_preview'):
+            record = job['record']
+            key = (job['device'], record.get('photo_id') or record.get('pallet_id'), record.get('run_id'),
+                   job.get('phase'), job['path'], job['signature'], job.get('model_signature'),
+                   job.get('geometry_signature'), job.get('context_signature'))
+            if job.get('background') and key in self._pending_records.values():
+                return
+            self._pending_records[job['token']] = key
+        self.processor.submit(job)
+
+    def submit_archived_capture(self, record, device, phase=None):
+        if device == 'hik':
+            point = point_name(record.get('corner_no'))
+            if not point or not record.get('photo_id'):
+                return
+            path = Path(record['photo_path']).resolve()
+            signature = image_signature(path)
+            if record.get('capture_image_signature') not in (None, signature):
+                return
+            job = self._hik_job(record, point, path, signature)
+            if (record.get('pose_status') in ('completed','not_detected')
+                    and record.get('pose_image_signature') == signature
+                    and record.get('pose_model_signature') == job['model_signature']
+                    and record.get('world_calibration_signature') == job['geometry_signature']):
+                return
+        else:
+            if phase not in ('pick','place') or not record.get('pallet_id'):
+                return
+            if self._field_mode and phase == 'place':
+                return
+            path = Path(record[phase + '_photo_path']).resolve()
+            signature = image_signature(path)
+            if record.get(phase + '_image_signature') not in (None, signature):
+                return
+            job = self.mech.build_job(record, phase, path, signature, record['run_id'],
+                record['round_no'], run_algorithm=True)
+            from services.mech_capture_store import saved_prediction
+            if saved_prediction(record, phase, expected_model=job['model_signature']):
+                return
+        job['background'] = True
+        self._submit_capture(job)
+
+    def reset_live_scope(self):
+        self._scope = None
+        self._selected_point = 'P1'
+        self._bindings.clear()
+        self._jobs.clear()
+        self._results.clear()
+        self._received_hik.clear()
+        self._precomputed.clear()
+        self._preview.clear()
+        for card in self.cards.values():
+            card.clear()
+        self.mech.reset_live_scope()
+
+    def sync(self,hik_rows,pallet_rows,*,run_id=None,mech_run_id=None,board_result=None,default_count=8,pallet_count=3,strict_scope=False):
+        self._field_mode = self.mech.field_mode = strict_scope
         # Scope all cards to one explicit workflow; never mix different trucks.
         scope=run_id
-        if scope is None:
+        if scope is None and not strict_scope:
             available=[row.get('run_id') for row in hik_rows if row.get('run_id') is not None]
             available += [row.get('run_id') for row in pallet_rows if row.get('run_id') is not None]
             scope=max(available) if available else None
         if scope!=self._scope:
-            if not self.mech.preview_active:self.processor.cancel_waiting()
+            if not strict_scope and not self.mech.preview_active:self.processor.cancel_waiting()
             self._scope=scope;self._bindings={};self._results={};self._jobs={}
             self._selected_point='P1'
             for card in self.cards.values():card.clear()
         selected=[row for row in hik_rows if row.get('run_id')==scope]
         kind=board_kind(board_result or {})
+        self.diagram.parentWidget().setVisible(not strict_scope or kind is not None)
         if kind is None:kind='high_low' if default_count==8 or any((point_name(row.get('corner_no')) or 'P0')>'P4' for row in selected) else 'single'
         if kind!=self._kind:self._kind=kind;self._arrange()
         latest={}
@@ -247,36 +358,43 @@ class CameraWorkspace(QObject):
             path=Path(record['photo_path'])
             if not path.is_file():
                 self.cards[name].clear();self._jobs.pop(name,None);self._results.pop(name,None);continue
-            signature=image_signature(path)
+            try:
+                signature=image_signature(path)
+            except OSError:
+                self.cards[name].clear();self._jobs.pop(name,None);self._results.pop(name,None);continue
             capture_signature=record.get('capture_image_signature') or record.get('pose_image_signature')
             if capture_signature and capture_signature!=signature:
                 self.cards[name].clear();self._jobs.pop(name,None);self._results.pop(name,None);conflicts.append(name)
                 self.cards[name].view.setToolTip('图像已改变，需关联本次拍照记录和实际PLC位置')
                 continue
-            geometry_signature=self.processor.geometry_signature(record) if hasattr(self.processor,'geometry_signature') else ''
-            # 图片到达即预识别的结果可复用：模型一致才用，避免换模型后套旧结果。
-            # 这样 DB200 拍照位一到，只做毫秒级世界坐标换算，不用再等几秒 YOLO。
-            pre=self._precomputed.get(signature)
-            pre_ok=bool(pre and pre.get('model_signature')==self.processor.model_signature and pre.get('prediction'))
-            identity=(str(path.resolve()),signature,record.get('photo_id'),record.get('run_id'),
-                      self.processor.model_signature,geometry_signature,pre_ok)
-            if self._jobs.get(name,{}).get('identity')==identity:continue
-            token=uuid.uuid4().hex
-            job=dict(device='hik',point_id=name,path=str(path.resolve()),signature=signature,
-                     token=token,identity=identity,record=record,model_signature=self.processor.model_signature,geometry_signature=geometry_signature)
-            if pre_ok:
-                job['cached_prediction']=pre['prediction']
-            elif (record.get('pose_status') in ('completed','not_detected') and record.get('pose_image_signature')==signature
-                    and record.get('pose_model_signature')==self.processor.model_signature):
-                try:job['cached_prediction']=json.loads(record.get('pose_pixel_json') or 'null')
-                except (TypeError,ValueError):pass
-            self._jobs[name]=job;self._results.pop(name,None);self.cards[name].clear();self.cards[name].state.setText('识别中')
-            self.processor.submit(job)
+            job = self._hik_job(record, name, path, signature, self._jobs.get(name))
+            if self._jobs.get(name,{}).get('identity') == job['identity']:
+                continue
+            self._jobs[name]=job
+            self._results.pop(name,None)
+            card = self.cards[name]
+            preview_key = (scope, record.get('photo_id'), signature)
+            job['preview_key'] = preview_key
+            if card.view.source_signature != preview_key:
+                card.clear()
+                card.view.source_signature = preview_key
+                card.view.source_path = job['path']
+                self._preview.submit(name, preview_key, path, signature)
+            else:
+                card.view.set_image(card.view.image)
+            card.state.setText('识别中')
+            self._submit_capture(job)
+        if self._kind == 'high_low':
+            for name in ('P5', 'P6'):
+                if name not in latest:
+                    self.cards[name].state.setText('计划不拍')
         bound={str(Path(row['photo_path']).resolve()) for row in hik_rows if row.get('photo_path')}
         unbound=self._received_hik-bound
         self.hik_status.setText('图像已更新，等待本次拍照记录' if conflicts else '已收到图像，等待对应角点编号' if unbound else
             ('高低板 · 实拍 P7 → P8 → P4 → P3 → P1 → P2，P5/P6 计划不拍'
              if self._kind == 'high_low' else '平板 · 实拍 P3 → P4 → P2 → P1'))
+        if strict_scope and not board_result:
+            self.hik_status.setText('')
         self.mech.sync(pallet_rows,scope if mech_run_id is None else mech_run_id,default_count=pallet_count)
         if self._kind=='single' and int(self._selected_point[1:])>4:self._selected_point='P1'
         if self.device=='hik':self.select_point(self._selected_point)
@@ -287,20 +405,30 @@ class CameraWorkspace(QObject):
     def _on_mech_phase(self,phase):
         if self.device=='mech':self.contextChanged.emit('mech')
 
+    @Slot(str, object, QImage)
+    def _on_preview(self, name, key, image):
+        job = self._jobs.get(name)
+        if job and job.get('preview_key') == key:
+            view = self.cards[name].view
+            view.set_image(image, view.pixel)
+
     @Slot(dict)
     def _on_processed(self,payload):
         job=payload['job']
         if job.get('precompute'):
             # 图片先算的像素结果存起来，等 hik_photo 记录到位时直接复用。
             # 这里不写库：没有 run_id/角点编号/拍照位，写了也没法关联流程。
-            if not payload.get('error'):
+            if not payload.get('error') and job['path'] in self._received_hik:
                 self._precomputed[job['signature']]=dict(
                     prediction=payload.get('prediction') or {},
                     elapsed_s=payload.get('elapsed_s'),
                     model_signature=job.get('model_signature'))
                 self.precomputeDone.emit(f"{Path(job['path']).name}：像素角点预识别完成")
             return
+        self._pending_records.pop(job.get('token'), None)
         self.captureProcessed.emit(payload)
+        if job.get('background'):
+            return
         image=QImage();rgb=payload.get('rgb')
         if rgb is not None:
             h,w,_=rgb.shape;image=QImage(rgb.data,w,h,rgb.strides[0],QImage.Format.Format_RGB888).copy()
@@ -311,7 +439,8 @@ class CameraWorkspace(QObject):
         if self._jobs.get(name,{}).get('token')!=job['token']:return
         self._results[name]=payload
         prediction=payload.get('prediction') or {};best=next(iter(prediction.get('detections') or []),{})
-        self.cards[name].view.set_image(image,best.get('pixel_xy'))
+        view = self.cards[name].view
+        view.set_image(view.image if not view.image.isNull() else image, best.get('pixel_xy'))
         self.cards[name].state.setText('失败' if payload.get('error') else '已识别' if best else '未检出')
         self.cards[name].state.setToolTip(payload.get('error') or prediction.get('message') or '')
         world=payload.get('world_result') or {}
@@ -319,5 +448,6 @@ class CameraWorkspace(QObject):
         if name==self._selected_point:self.selectionChanged.emit('hik',job['path'],dict(job['record']))
 
     def shutdown(self):
+        self._preview.shutdown()
         self.processor.shutdown()
         self.hik_page.close();self.mech.shutdown()

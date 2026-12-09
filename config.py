@@ -29,7 +29,7 @@ MYSQL_USER = os.getenv("JUSHEN_MYSQL_USER", "root")
 MYSQL_PASSWORD = os.getenv("JUSHEN_MYSQL_PASSWORD", "123456")
 DB_LABEL = f"{MYSQL_DATABASE}@{MYSQL_HOST}:{MYSQL_PORT}"
 
-# 现场只读采集默认随软件启动；显式 simulation 可演练本地握手。
+# 现场窗口由“开始监听”启动只读采集；显式 simulation 可演练本地握手。
 RUNTIME_MODE = os.getenv("JUSHEN_RUNTIME_MODE", "field").strip().lower()
 if RUNTIME_MODE not in ("simulation", "field"):
     raise ValueError("JUSHEN_RUNTIME_MODE 须为 field 或 simulation")

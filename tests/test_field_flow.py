@@ -13,6 +13,7 @@ class FieldFlowTests(unittest.TestCase):
     def test_field_transfer_only_archives_local_result_even_with_simulated_ack_requested(self):
         from db200 import FieldDB200
         db = Mock()
+        db.fetch.return_value = []
         receiver = FieldDB200(db, endpoint="opc.tcp://127.0.0.1:4840")
         engine = FlowEngine(db, receiver)
         with patch("flow.OFFLINE_COMPARE", False):
@@ -21,6 +22,57 @@ class FieldFlowTests(unittest.TestCase):
         self.assertEqual(table, "transfer_log")
         self.assertIsNone(row["ack_received"])
         self.assertEqual(row["parse_status"], "仅本地记录")
+
+    def test_field_results_archive_independent_points_and_pallets(self):
+        from services.field_workflow_results import FieldWorkflowResults
+        from services.offline_replay import ReplayDatabase
+        from storage import Database
+
+        db = ReplayDatabase()
+        self.addCleanup(db.connection.close)
+        # Exercise the production upsert with an in-memory DB. SQLite serializes writes here.
+        connection = db.connection
+        class Cursor:
+            def execute(self, sql, params):
+                self.cursor = connection.execute(sql.replace(' FOR UPDATE', '').replace('%s', '?'), params)
+            def fetchone(self):
+                return self.cursor.fetchone()
+        db._db200_transaction = lambda write: write(Cursor())
+        db.save_field_result = Database.save_field_result.__get__(db)
+        run = db.insert('vehicle_run', {'vehicle_serial': 129})
+        def corner(point, x, **extra):
+            fields = dict(run_id=run, corner_no=point, photo_path=f'{point}.tiff', pose_status='completed',
+                          world_coordinate_frame='world', result_x=x, result_y=2, result_z=3)
+            return db.insert('hik_photo', dict(fields, **extra))
+        corner(7, 4)
+        corner(2, 17)
+        corner(7, 15, pose_status='running')  # newest retake has no accepted result
+        db.insert('pallet_task', dict(run_id=run, round_no=1))  # no result and no manual observation
+        db.insert('pallet_task', dict(run_id=run, round_no=2, pick_result_x=9, pick_result_y=8, pick_result_z=7))
+        writer = FieldWorkflowResults(db, lambda message: None)
+        with patch.object(FlowEngine, '_pick_result_ready', return_value=True):
+            writer.publish(run)
+            writer.publish(run)
+        records = db.fetch('transfer_log', order='transfer_id')
+        self.assertEqual([row['step_code'] for row in records], ['S4-S5-角点2', 'S7-插取2'])
+        self.assertEqual(json.loads(records[0]['payload_json'])['角点世界坐标'], [17, 2, 3])
+        self.assertTrue(all(row['vehicle_serial'] == 129 for row in records))
+        db.update('transfer_log', 'transfer_id', records[0]['transfer_id'], {'vehicle_serial': None})
+        writer.publish(run, 'hik', 2)
+        self.assertEqual(db.fetch('transfer_log', order='transfer_id')[0]['vehicle_serial'], 129)
+        corner(2, 55)
+        writer.publish(run, 'hik', 2)
+        records = db.fetch('transfer_log', order='transfer_id')
+        self.assertEqual(len(records), 2)
+        self.assertEqual(json.loads(records[0]['payload_json'])['角点世界坐标'], [55, 2, 3])
+        self.assertTrue(all(row['run_id'] == run for row in records))
+        from twin_state import build_state
+        twin = build_state(db, field_run_id=run, field_board='flat')
+        self.assertEqual(twin['meta']['field_steps']['S3'], '等待')
+        self.assertEqual(twin['meta']['field_steps']['S5'], '进行中')
+        self.assertEqual(twin['meta']['field_steps']['S7'], '完成')
+        self.assertEqual(twin['meta']['field_steps']['S8'], '等待')
+        self.assertEqual(twin['meta']['step'], 'S7')
 
     def test_waits_for_completed_result_in_exact_workflow(self):
         calls=[]

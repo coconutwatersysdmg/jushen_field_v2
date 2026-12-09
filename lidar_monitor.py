@@ -106,6 +106,8 @@ class LidarMonitor(QObject):
         self._radar_expect_pcd = False
         self._radar_files = {}  # 确认的 PCD 路径 -> (触发记录, 接收时间, 专属车次)
         self._radar_fetch_ambiguous = False
+        self._field_suspended = False
+        self._located_source = None
         self.radarPlcSignal.connect(self._queue_radar_signal)
         self.radarFetched.connect(self._on_radar_fetched)
         self.radarPrepared.connect(self._on_radar_prepared)
@@ -126,11 +128,13 @@ class LidarMonitor(QObject):
             self._archive_worker.start()
             self._radar_archive.start()
         # 启动时只考虑最新既有点云；其余历史文件留给手动选择。
-        self._intake.prime(self._existing(MONITOR_PCD_DIRS, {".pcd"}))
-        self._seen_images = (
-            self._existing([MONITOR_IMAGE_DIRS[0]], IMAGE_SUFFIXES, camera_kind="hik")
-            | self._existing([MONITOR_IMAGE_DIRS[1]], IMAGE_SUFFIXES, camera_kind="mech")
-        )
+        if not self.radar_signal_mode:
+            self._intake.prime(self._existing(MONITOR_PCD_DIRS, {".pcd"}))
+        if not self.hik_signal_mode or not self.mech_signal_mode:
+            self._seen_images = (
+                self._existing([MONITOR_IMAGE_DIRS[0]], IMAGE_SUFFIXES, camera_kind="hik")
+                | self._existing([MONITOR_IMAGE_DIRS[1]], IMAGE_SUFFIXES, camera_kind="mech")
+            )
         # File-only mode retains the standalone converter. Field jobs convert in their own archive.
         try:
             from lidar.itl_conversion_service import ItlConversionWatcher
@@ -150,6 +154,32 @@ class LidarMonitor(QObject):
                              else "[文件夹监控] 相机同步与本地监听已启动")
         self.monitorLog.emit(f"[雷达] 现场归档目录：{DATA_ROOT}（按车保存）" if self.radar_signal_mode
                              else f"[雷达] ITL 保存：{RADAR_ITL_DIR}；PCD 保存：{RADAR_PCD_DIR}")
+
+    def suspend_field(self):
+        self._field_suspended = True
+        if self._archive_worker:
+            self._archive_worker.pause()
+        self._radar_archive.pause()
+        self.timer.stop()
+        process = self._radar_fetch_process
+        key = self._radar_active_key
+        if key and self._located_source and self._located_source[0] is process and not self._radar_fetch_ambiguous:
+            self._on_radar_fetched(key, self._located_source[1])
+        elif key:
+            self.monitorLog.emit(f'[雷达] 停止时事件 {key} 的源文件尚未确认，原 PLC 记录保留待核对')
+        self._radar_signal_queue.clear()
+        self._located_source = None
+        self._radar_fetch_process = self._radar_active_key = None
+        self._radar_fetch_ambiguous = False
+        if process and process.poll() is None:
+            process.terminate()
+
+    def resume_field(self):
+        if self._archive_worker:
+            self._archive_worker.resume()
+        self._radar_archive.resume()
+        self._field_suspended = False
+        self.timer.start()
 
     def stop(self) -> None:
         self._stopping.set()
@@ -303,6 +333,8 @@ class LidarMonitor(QObject):
 
     def _poll_images(self) -> None:
         for folder, kind in ((MONITOR_IMAGE_DIRS[0], "hik"), (MONITOR_IMAGE_DIRS[1], "mech")):
+            if (kind == "hik" and self.hik_signal_mode) or (kind == "mech" and self.mech_signal_mode):
+                continue
             for file in sorted(_iter_camera_images(folder, kind)):
                 if kind != "hik" and file.suffix.lower() == ".hibag":
                     continue
@@ -387,6 +419,8 @@ class LidarMonitor(QObject):
 
     def _queue_radar_signal(self, sample_key: str, received_at: str) -> None:
         """信号入队（界面线程）；一次只处理一辆车，其余排队。"""
+        if self._field_suspended or self._stopping.is_set():
+            return
         if any(key == sample_key for key, _ in self._radar_signal_queue):
             return
         if self._radar_active_key == sample_key:
@@ -407,7 +441,7 @@ class LidarMonitor(QObject):
 
     def _pump_radar_signals(self) -> None:
         """空闲时取一个信号，触发一次最新 ITL 拉取。"""
-        if self._radar_active_key is not None or not self._radar_signal_queue:
+        if self._field_suspended or self._stopping.is_set() or self._radar_active_key is not None or not self._radar_signal_queue:
             return
         if RADAR_AUTO_ALGORITHM is False:
             self.monitorLog.emit('[雷达] 自动算法已关闭，信号仅登记不拉取')
@@ -431,6 +465,7 @@ class LidarMonitor(QObject):
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             self._radar_fetch_process = process
+            self._located_source = None
             def read_log():
                 pulled = ''
                 try:
@@ -440,6 +475,7 @@ class LidarMonitor(QObject):
                         text = line.rstrip()
                         if text.startswith('PLC_SOURCE_READY:'):
                             pulled = text.removeprefix('PLC_SOURCE_READY:')
+                            self._located_source = (process, pulled)
                         self.monitorLog.emit('[雷达共享] ' + text)
                 except Exception as exc:
                     self.monitorLog.emit(f'[雷达共享] 日志读取异常：{exc}')
@@ -448,7 +484,8 @@ class LidarMonitor(QObject):
                         process.stdout.close()
                     except Exception:
                         pass
-                    self.radarFetched.emit(key, pulled)
+                    if self._radar_fetch_process is process:
+                        self.radarFetched.emit(key, pulled)
             threading.Thread(target=read_log, name='radar-signal-pull', daemon=True).start()
             self.monitorLog.emit(
                 f"[雷达] 信号 {key[:8]} → 工控机拉取最新 ITL（received {received}）")
@@ -476,6 +513,7 @@ class LidarMonitor(QObject):
         except Exception as exc:
             self.monitorLog.emit(f'[雷达] 文件与车辆关联失败：{exc}')
         finally:
+            self._located_source = None
             self._radar_active_key = None
             self._radar_fetch_process = None
             self._radar_fetch_ambiguous = False

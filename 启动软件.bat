@@ -21,5 +21,5 @@ if not "%APP_EXIT_CODE%"=="0" (
 exit /b %APP_EXIT_CODE%
 
 :check
-"%APP_PYTHON%" -B -c "import main; import lidar_monitor; import lidar_workspace; from lidar.itl_conversion_service import ItlConversionWatcher; from services.lidar_runtime import get_lidar_runtime; print('Startup imports OK; no UI, database changes or device operations started.')"
+"%APP_PYTHON%" -B -c "import main, ui; import lidar_monitor; import lidar_workspace; from lidar.itl_conversion_service import ItlConversionWatcher; from services.lidar_runtime import get_lidar_runtime; print('Startup imports OK; no UI, database changes or device operations started.')"
 exit /b %ERRORLEVEL%

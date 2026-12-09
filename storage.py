@@ -685,6 +685,32 @@ class Database:
             install_comments(self, CREATE_SQL, EXTENSION_COLUMNS)
             install_views(self)
 
+    def save_field_result(self, run_id, pallet_id, group, step, payload):
+        """按现场车次与物理点位更新一条本地留档，重复通知和重算共用同一条记录。"""
+        encoded = json.dumps(payload, ensure_ascii=False, allow_nan=False)
+        def save(cur):
+            # Lock an existing owner row even for this vehicle's first result.
+            cur.execute("SELECT vehicle_serial FROM vehicle_run WHERE run_id=%s FOR UPDATE", (run_id,))
+            owner = cur.fetchone()
+            if not owner:
+                raise ValueError(f'未找到现场车次 {run_id}')
+            serial = owner["vehicle_serial"]
+            cur.execute("SELECT transfer_id,payload_json,pallet_id,vehicle_serial FROM transfer_log "
+                        "WHERE run_id=%s AND step_code=%s AND parse_status=%s "
+                        "ORDER BY transfer_id DESC LIMIT 1 FOR UPDATE", (run_id, step, "仅本地记录"))
+            previous = cur.fetchone()
+            if previous:
+                if (previous["pallet_id"] != pallet_id or json.loads(previous["payload_json"]) != payload
+                        or (previous["vehicle_serial"] is None and serial is not None)):
+                    cur.execute("UPDATE transfer_log SET pallet_id=%s,payload_json=%s,sent_at=%s,"
+                                "vehicle_serial=COALESCE(vehicle_serial,%s) WHERE transfer_id=%s",
+                                (pallet_id, encoded, now_text(), serial, previous["transfer_id"]))
+                return
+            cur.execute("INSERT INTO transfer_log (run_id,vehicle_serial,pallet_id,group_code,step_code,"
+                        "payload_json,sent_at,parse_status) VALUES (%s,%s,%s,%s,%s,%s,%s,%s)",
+                        (run_id, serial, pallet_id, group, step, encoded, now_text(), "仅本地记录"))
+        self._db200_transaction(save)
+
     def sync_capture_archive(self, *, run_id, channel, source_key, captured_at, event_key,
                              corner_no, pallet_seq, phase, archive_status, files):
         """幂等登记一个硬件采集组与已复制的源文件。跨车或跨任务归属冲突时整批回滚。"""

@@ -33,6 +33,8 @@ class VehiclePipelineTests(unittest.IsolatedAsyncioTestCase):
     async def poll(self, frames, signals):
         reader = FieldDB200(self.db, endpoint="127.0.0.1", protocol="s7", poll_s=0.001,
                             on_signal=lambda area, key, when: signals.append((area, key)))
+        reader.on_vehicle_end = lambda when: signals.append(("结束", None))
+        reader.on_vehicle_resume = lambda serial, when: signals.append(("重连确认", serial))
 
         async def samples():
             for frame in frames:
@@ -105,5 +107,9 @@ class VehiclePipelineTests(unittest.IsolatedAsyncioTestCase):
                 row, = self.db.fetch(f"plc_db200_{name}_{direction}")
                 self.assertEqual((row["vehicle_serial"], row["vehicle_cycle_id"]), (30000, first["vehicle_cycle_id"]))
         self.assertEqual(sum(area == "雷达数据send" for area, _ in signals), 2)
+        lifecycle = [(area, key if area == "重连确认" else None) for area, key in signals
+                     if area in ("雷达数据send", "重连确认", "结束")]
+        self.assertEqual(lifecycle, [("雷达数据send", None), ("重连确认", 30000), ("结束", None),
+                                     ("雷达数据send", None), ("结束", None)])
         self.assertEqual([key for area, key in signals if area == "视觉引导叉取send"],
                          [r["sample_key"] for r in forks])

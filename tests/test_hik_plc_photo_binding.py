@@ -96,7 +96,7 @@ class HikPlcPhotoBindingTests(unittest.TestCase):
                         'services.vehicle_archive.archive_camera_capture',
                         side_effect=lambda db, **k:{str(Path(p).resolve()):Path(p) for p in k['files']}):
                     for key in keys:
-                        window._on_db200_signal('视觉角点send',key,'2026-12-09 11:20:00')
+                        window._queue_hik_signal(key,'2026-12-09 11:20:00')
                     window._on_hik_quiet()
                     fetch.assert_called_once_with(n)
                     window._on_hik_group_ready(body)

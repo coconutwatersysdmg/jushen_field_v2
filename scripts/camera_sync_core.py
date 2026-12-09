@@ -324,7 +324,7 @@ def mark_prime_pending(root, dest):
         store._save(path, state)
 
 
-def prime_source(root, dest, device):
+def prime_source(root, dest, device, *, cancelled=None):
     """Record what's already on the share before enabling new automatic matches."""
     root = Path(root)
     path = _cursor_path(root, dest)
@@ -335,6 +335,8 @@ def prime_source(root, dest, device):
         raise FileNotFoundError(root)
     high = max((s for s, _ in _primary_images(_all_files(root, strict=True), device)), default="")
     with store._lock(path.with_suffix(".lock")):
+        if cancelled is not None and cancelled.is_set():
+            return
         state = store._load(path) if path.is_file() else {"seen_through": ""}
         _finish_selection(path, state, store)
         state.update(primed=True, seen_through=max(high, state["seen_through"]))
@@ -353,6 +355,27 @@ def reserve_manual_image(root, dest, source_image):
         if owner.exists() and store._load(owner)["kind"] != "manual":
             raise ValueError("该工控机照片已经被自动叉取事件领取")
         store._save(owner, {"kind": "manual"})
+
+
+def reserved_files(root, dest, request_id):
+    """Read only the durable source selection for an interrupted PLC request."""
+    cursor = _cursor_path(root, dest)
+    code = hashlib.sha256(str(request_id).encode("utf-8")).hexdigest()
+    store = _archive_services()
+    with store._lock(cursor.with_suffix(".lock")):
+        if cursor.is_file():
+            _finish_selection(cursor, store._load(cursor), store)
+        path = _receipt_path(cursor, "request", code)
+        if path.is_file():
+            receipt = store._load(path)
+            if not receipt.get("reason"):
+                return list(receipt["files"])
+    return []
+
+
+def _capture_paused():
+    marker = os.environ.get("JUSHEN_CAPTURE_PAUSE_FILE")
+    return bool(marker and Path(marker).is_file())
 
 
 def _select_request(root, dest, request_id, items, count, *, accept_since=None):
@@ -407,12 +430,16 @@ def pull_latest_group(*, host: str, user: str, password: str, source: str,
         log(f"源目录打不开：{source}")
         raise SystemExit(1)
 
+    if _capture_paused():
+        return
     files = _all_files(root, strict=bool(request_id))
     local = _all_files(dest) if dest.is_dir() and not request_id else []
     latest_local = max((m.group(1) for p in local for m in (RGB_STAMP.fullmatch(p.name),) if m),
                        default='')
     rgbs = sorted(((m.group(1), p) for p in files
                    for m in (RGB_STAMP.fullmatch(p.name),) if m), key=lambda item: item[0])
+    if _capture_paused():
+        return
     if request_id:
         selected = _select_request(root, dest, request_id, rgbs, 1, accept_since=since)
         if not selected:
@@ -466,6 +493,8 @@ def pull_latest_group(*, host: str, user: str, password: str, source: str,
 
     copied: list[str] = []
     for source_file in group + calibration:
+        if _capture_paused():
+            return
         rel = str(source_file.relative_to(root))
         target_file = dest / rel
         if target_file.exists() and (not request_id or signature(target_file) == signature(source_file)):
@@ -566,6 +595,8 @@ def pull_latest_groups_hik(*, host: str, user: str, password: str, source: str,
         log(f"源目录打不开：{source}")
         raise SystemExit(1)
 
+    if _capture_paused():
+        return
     hik = _hik_group_modules()
     files = _all_files(root, strict=bool(request_id))
     groups = hik.group_captures(files, gap_s=gap_s)
@@ -580,6 +611,8 @@ def pull_latest_groups_hik(*, host: str, user: str, password: str, source: str,
         if rel in have:
             continue
         fresh.append(group)
+    if _capture_paused():
+        return
     if request_id:
         primary = dict((p, stamp) for stamp, p in _primary_images(files, "hik"))
         items = [(stamp, p) for p, stamp in primary.items()]
@@ -619,7 +652,7 @@ def pull_latest_groups_hik(*, host: str, user: str, password: str, source: str,
     else:
         log("NOT_ENOUGH_GROUPS：照片组持续变化，未拷贝")
         return
-    if not all(_copy_one(p, root, dest, signatures.get(p)) for p in quick):
+    if not all(not _capture_paused() and _copy_one(p, root, dest, signatures.get(p)) for p in quick):
         log("NOT_ENOUGH_GROUPS：快速三件套未能全部落地")
         return
 
@@ -637,6 +670,8 @@ def pull_latest_groups_hik(*, host: str, user: str, password: str, source: str,
         return
     log(f"后台拉取 {len(plies)} 个 PLY（现场单个约 243MB），不挡登记与计算...")
     for p in plies:
+        if _capture_paused():
+            return
         _copy_one(p, root, dest)
     log('PLY_DONE')
 

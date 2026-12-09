@@ -105,7 +105,11 @@ class CameraImageProcessor(QObject):
         self._pools={kind:ThreadPoolExecutor(max_workers=1,thread_name_prefix=f'camera-{kind}')
                      for kind in ('hik','mech')}
         self._pending={};self._lock=RLock();self._closed=False
-        self.model_signature=self.runtime.model_signature()
+        try:
+            self.model_signature=self.runtime.model_signature()
+        except (OSError, ValueError):
+            # A missing detector asset still allows viewing the bound intensity image.
+            self.model_signature=None
 
     def submit(self,job):
         with self._lock:

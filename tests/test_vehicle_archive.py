@@ -2,6 +2,8 @@
 import contextlib
 import io
 import json
+import os
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -73,6 +75,30 @@ class VehicleArchiveTest(unittest.TestCase):
         self.assertIn("GROUP_READY:" + a, pull("first"))
         self.assertIn("NO_NEW_GROUP:", pull("third").replace("NO_NEW_GROUP：", "NO_NEW_GROUP:"))
 
+    def test_stop_finishes_current_file_and_retry_uses_only_original_group(self):
+        from scripts.camera_sync_core import reserved_files
+        prime_source(self.share, self.stage, "mech")
+        first = seed_mech(self.share, "20261209_110000_001")
+        marker = self.base / 'pause'
+        copy = shutil.copy2
+        def finish_first(*args):
+            result = copy(*args)
+            marker.touch()
+            return result
+        def pull():
+            pull_latest_group(host="", user="", password="", source=str(self.share),
+                              dest=self.stage, stable_s=0, request_id="plc-A")
+        with patch.dict(os.environ, {'JUSHEN_CAPTURE_PAUSE_FILE': str(marker)}), patch(
+                "scripts.camera_sync_core.shutil.copy2", side_effect=finish_first):
+            pull()
+        self.assertEqual(sum((self.stage / p.relative_to(self.share)).is_file() for p in first), 1)
+        self.assertEqual(reserved_files(self.share, self.stage, 'plc-A'), [str(first[0].relative_to(self.share))])
+        second = seed_mech(self.share, "20261209_120000_001")
+        pull()
+        self.assertTrue(all((self.stage / p.relative_to(self.share)).is_file() for p in first))
+        self.assertTrue(all(not (self.stage / p.relative_to(self.share)).exists() for p in second))
+        self.assertEqual(reserved_files(self.share, self.stage, 'unseen-event'), [])
+
     def test_restart_baseline_manual_reservation_and_quarantine(self):
         stage = self.root / "_接收" / "mech"
         prime_source(self.share, stage, "mech")
@@ -119,6 +145,15 @@ class VehicleArchiveTest(unittest.TestCase):
         for _ in range(2):
             worker.sync_once(force=True)
         late = file(source / "20261209" / "PLY" / "20261209_235706.ply", "ply")
+        worker.pause()
+        worker.sync_once(force=True)
+        self.assertFalse((expected / late.relative_to(source)).exists())
+        with patch("services.vehicle_archive.CAMERA_HIK_DIR", self.stage), \
+             patch("services.vehicle_archive.CAMERA_MECH_DIR", self.stage / "mech"), \
+             patch("services.vehicle_archive._source_root", return_value=source):
+            worker.resume()
+            for thread in worker._prime_threads:
+                thread.join(2)
         for _ in range(3):
             worker.sync_once(force=True)
         self.assertEqual((expected / late.relative_to(source)).read_text(), "ply")

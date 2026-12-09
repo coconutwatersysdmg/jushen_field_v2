@@ -11,6 +11,8 @@ from collections import deque
 from datetime import datetime
 from math import isfinite
 from pathlib import Path
+from tempfile import gettempdir
+from uuid import uuid4
 from time import monotonic
 
 from PySide6.QtCore import Qt, QTimer, QUrl, Signal
@@ -50,7 +52,7 @@ from services.hik_corner_groups import (FLAT_SHOTS, STEPPED_SHOTS, build_capture
 from services.camera_pose_runtime import image_signature
 from services.mech_capture_store import MechCaptureStore
 from services import mech_db200_compare
-from services import hik_db200_compare
+from services import hik_db200_compare, radar_db200_compare
 from mech_camera_workspace import PoseCoordinatesGrid,pallet_position
 
 QML_FILE = Path(__file__).resolve().parent / "twin" / "qml" / "TwinScene.qml"
@@ -146,38 +148,51 @@ def _point_cell(text: str) -> QTableWidgetItem:
 
 
 class MainWindow(QMainWindow):
-    # 接收线程只发信号，各相机拉文件/配对都在界面线程做。
-    mechPlcSignal = Signal(str, str)
-    mechGroupReady = Signal(str, str, str)
-    mechFetchFailed = Signal(str)
-    # 海康按整车攒角点信号：静默期到了触发单次拉取，拉完一次性登记整车角点。
-    hikPlcSignal = Signal(str, str)
-    hikGroupReady = Signal(object)     # 拉取脚本输出 HIK_GROUPS_READY 后的组列表
-    captureAmbiguous = Signal(str, str)
-    hikFetchFailed = Signal()          # 没拉到新组，重试
+    # 接收器和取图进程只向界面线程投递带监听批次号的事件。
+    mechFetchOutcome = Signal(int, str, str, str, str)
+    fieldEvent = Signal(int, str, object, object)
+    hikFetchOutcome = Signal(int, str, str, str)
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, replay_mode=False):
         super().__init__(parent)
         self.setFont(interface_font())
         self.setWindowTitle("现场装车作业系统")
-        self.db = Database()
+        self.replay_mode = replay_mode
+        self._replay_window = None
+        if replay_mode:
+            from services.offline_replay import create_replay_services
+            self.db, self.db200, self.monitor = create_replay_services(self)
+            self.setWindowTitle("现场装车作业系统 · 离线回放")
+        else:
+            self.db = Database()
+            self.db200 = create_gateway(self.db)
+            self.monitor = LidarMonitor(self.db, self)
         self.camera_store = CameraCaptureStore(self.db)
         self.mech_store = MechCaptureStore(self.db)
-        self.db200 = create_gateway(self.db)
-        self.field_receiver = self.db200 if isinstance(self.db200, FieldDB200) else None
+        self.field_receiver = self.db200 if replay_mode or isinstance(self.db200, FieldDB200) else None
+        self._field_listening = self._field_stopping = self._field_monitor_started = False
+        self._field_generation = 0
+        self.field_session_run_id = self.field_session_serial = self.field_session_board = None
+        self._capture_processes = {}
+        self._pending_radar_event = None
+        self.field_session_radar_key = None
         from services.camera_receipts import CameraReceipts
-        self._camera_receipts = CameraReceipts(RECEIVE_ROOT / '待登记回执') if self.field_receiver else None
+        self._camera_receipts = CameraReceipts(RECEIVE_ROOT / '待登记回执') if self.field_receiver and not replay_mode else None
+        self._interrupted_captures = (CameraReceipts(RECEIVE_ROOT / '中断采集')
+                                      if self._camera_receipts else None)
         self.axis_dialog = None
-        if self.field_receiver:
-            # 写库成功后从接收线程通知；只发 Qt 信号，界面线程再转给 monitor。
-            self.field_receiver.on_signal = self._on_db200_signal
         self.engine = FlowEngine(self.db, self.db200, self)
+        from services.field_workflow_results import FieldWorkflowResults
+        self._field_results = FieldWorkflowResults(self.db, self.engine.logMessage.emit) if self.field_receiver and not replay_mode else None
         self.bridge = TwinBridge(self)
-        self.monitor = LidarMonitor(self.db, self)
         # 现场接 DB200 时才启用信号门控；模拟模式仍按文件落地自动算。
         self.monitor.radar_signal_mode = bool(self.field_receiver)
         self.monitor.mech_signal_mode = bool(self.field_receiver)
         self.monitor.hik_signal_mode = bool(self.field_receiver)
+        self._display_run_id = None
+        self._display_board = None
+        self._display_radar_signal = {}
+        self._display_plc_times = {}
         self.latest_pcd = ""
         self.latest_camera = ""
         self._latest_auto_result = {}; self._latest_auto_path = ""
@@ -211,20 +226,21 @@ class MainWindow(QMainWindow):
         self._hik_conflicted = False
         self._last_radar_link_ts = 0.0
         self._radar_link_warning = ""
-        self.monitor.workflow_id_provider = lambda: (self.engine.current_run_id if self.engine.running else None)
+        self.monitor.workflow_id_provider = self._current_run_id
         self._selected_step: str | None = None
         self._build_ui()
         self._set_initial_window_geometry()
         self._connect()
-        self.monitor.start()
-        if self.field_receiver:
-            self._restore_camera_receipts()
-            self.field_receiver.start()
+        if not self.field_receiver:
+            self.monitor.start()
+        if replay_mode:
+            from services.offline_replay import install_replay_controls
+            install_replay_controls(self, self.centralWidget().layout())
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.refresh)
         self.timer.start(300)
         self.refresh()
-        self._log(f"系统就绪。当前：{MODE_LABEL}；实际结果按流程记录，未接通的通讯或算法环节保持等待。")
+        self._log(f"系统就绪。当前：{'两车离线回放' if replay_mode else MODE_LABEL}；实际结果按流程记录，未接通的通讯或算法环节保持等待。")
 
     def _set_initial_window_geometry(self) -> None:
         """Store a centered restore size before the entry point maximizes us."""
@@ -251,25 +267,39 @@ class MainWindow(QMainWindow):
         bar = QGroupBox("运行控制")
         bar_layout = QHBoxLayout(bar)
         bar_layout.setSpacing(10)
-        bar_layout.addWidget(QLabel("车型"))
+        options = QWidget()
+        options_layout = QHBoxLayout(options)
+        options_layout.setContentsMargins(0, 0, 0, 0)
+        options_layout.addWidget(QLabel("车型"))
         self.cb_vehicle = QComboBox()
         self.cb_vehicle.addItems(["平板车", "高低板车"])
-        bar_layout.addWidget(self.cb_vehicle)
-        bar_layout.addWidget(QLabel("角点数"))
+        options_layout.addWidget(self.cb_vehicle)
+        options_layout.addWidget(QLabel("角点数"))
         self.cb_corner = QComboBox()
         self.cb_corner.addItems(["4", "8"])
         self.cb_corner.setCurrentText(str(DEFAULT_CORNER_COUNT))
-        bar_layout.addWidget(self.cb_corner)
-        bar_layout.addWidget(QLabel("每车托盘数"))
+        options_layout.addWidget(self.cb_corner)
+        options_layout.addWidget(QLabel("每车托盘数"))
         self.sp_pallet = QSpinBox()
         self.sp_pallet.setRange(1, 200)
         self.sp_pallet.setValue(DEFAULT_PALLET_COUNT)
-        bar_layout.addWidget(self.sp_pallet)
-        bar_layout.addWidget(QLabel("车辆数"))
+        options_layout.addWidget(self.sp_pallet)
+        options_layout.addWidget(QLabel("车辆数"))
         self.sp_vehicle = QSpinBox()
         self.sp_vehicle.setRange(1, 20)
         self.sp_vehicle.setValue(DEFAULT_VEHICLE_COUNT)
-        bar_layout.addWidget(self.sp_vehicle)
+        options_layout.addWidget(self.sp_vehicle)
+        bar_layout.addWidget(options)
+        options.setVisible(self.field_receiver is None)
+        if self.field_receiver:
+            bar_layout.addWidget(QLabel("车板类型"))
+            self.lb_field_board = QLabel()
+            self.lb_field_board.setMinimumWidth(52)
+            bar_layout.addWidget(self.lb_field_board)
+            bar_layout.addWidget(QLabel("PLC 流水号"))
+            self.lb_field_serial = QLabel()
+            self.lb_field_serial.setMinimumWidth(52)
+            bar_layout.addWidget(self.lb_field_serial)
         self.btn_start = QPushButton("开始装车")
         self.btn_pause = QPushButton("暂停")
         self.btn_stop = QPushButton("停止")
@@ -281,8 +311,19 @@ class MainWindow(QMainWindow):
         self.lb_status.setObjectName('statusLabel')
         bar_layout.addWidget(self.lb_status)
         bar_layout.addStretch(1)
+        if self.field_receiver:
+            self.btn_start.setText("开始监听")
+            self.btn_stop.setText("停止监听")
+            self.btn_pause.hide()
+            self.btn_reset.hide()
+            self.btn_start.setToolTip("开始监听 PLC，等待雷达确认当前车辆")
+            self.btn_stop.setToolTip("停止监听并重置当前车次显示")
+        if not self.replay_mode:
+            self.btn_replay = QPushButton("离线回放")
+            self.btn_replay.clicked.connect(self._open_offline_replay)
+            bar_layout.addWidget(self.btn_replay)
         self.btn_axis_monitor = QPushButton("机械臂实时坐标")
-        self.btn_axis_monitor.setEnabled(self.field_receiver is not None)
+        self.btn_axis_monitor.setEnabled(bool(self.field_receiver) and not self.replay_mode)
         self.btn_axis_monitor.setToolTip("读取 PLC 四轴当前值" if self.field_receiver
                                          else "现场模式下可查看 PLC 四轴当前值")
         bar_layout.addWidget(self.btn_axis_monitor)
@@ -315,7 +356,7 @@ class MainWindow(QMainWindow):
         self.step_list.setWordWrap(True)
         self.step_list.verticalHeader().setMinimumSectionSize(34)
         for i, (_, name) in enumerate(STEPS):
-            item = _cell(STEP_DISPLAY_NAMES[i])
+            item = _cell("① PLC 确认车次" if self.field_receiver and i == 0 else STEP_DISPLAY_NAMES[i])
             item.setToolTip(name)
             self.step_list.setItem(i, 0, item)
             self.step_list.setItem(i, 1, _cell("等待"))
@@ -362,6 +403,8 @@ class MainWindow(QMainWindow):
             self.radar_preview = LidarWorkspace()
             self.radar_preview.set_auto_mode(True)
             self.radar_preview.submit_processing = self.monitor.submit_manual
+            if self.replay_mode and hasattr(self.radar_preview, 'manual_radio'):
+                self.radar_preview.manual_radio.setEnabled(False)
             self.radar_preview.status_changed.connect(lambda text: self._log(text))
         else:
             self.radar_preview = QLabel("缺少 vtk，无法加载三维点云视图\n请安装 vtk>=9.3 后重启")
@@ -372,7 +415,17 @@ class MainWindow(QMainWindow):
         self.center_overlay.addWidget(radar_page)
 
         # 2/3/4 角点、插孔、动态监测分别显示，共用后台图像处理器。
-        self.camera_workspace = CameraWorkspace(self)
+        if self.replay_mode:
+            from services.offline_replay import ReplayImageProcessor
+            self.camera_workspace = CameraWorkspace(self, processor=ReplayImageProcessor(self))
+        else:
+            self.camera_workspace = CameraWorkspace(self)
+        if self.replay_mode:
+            mech = self.camera_workspace.mech
+            mech.observation_button.setEnabled(False)
+            for page in mech.pages.values():
+                page.preview_button.setEnabled(False)
+                page.simulation_button.setEnabled(False)
         self.camera_workspace.selectionChanged.connect(self._on_camera_selection)
         self.camera_workspace.contextChanged.connect(self._on_camera_context)
         self.camera_workspace.captureProcessed.connect(self._on_camera_processed)
@@ -429,7 +482,7 @@ class MainWindow(QMainWindow):
             "车次", "测量ID", "角点", "本机XYZ(mm)", "现场XYZ(mm)", "偏差XYZ(mm)", "偏差模长",
         ])
         transfer_l.addWidget(self.tb_radar_compare, 1)
-        transfer_l.addWidget(QLabel("海康角点对比（本机算法 ↔ DB200 拍照结果坐标，按信号到达顺序 P1~Pn，偏差现算不入库）"))
+        transfer_l.addWidget(QLabel("海康角点对比（本机算法 ↔ DB200 拍照结果坐标，平板拍摄顺序 3421，高低板 784312，偏差现算不入库）"))
         self.tb_hik_compare = self._make_table([
             "PLC 流水号", "车次", "角点", "照片", "本机XYZ(mm)", "现场XYZ(mm)", "偏差XYZ(mm)", "偏差模长",
         ])
@@ -484,7 +537,9 @@ class MainWindow(QMainWindow):
         self.comparison_stack = QStackedWidget()
         comparison_tables = []
         for _name in CENTER_TABS:
-            headers = ['字段', '数据'] if _name in ('角点精定位','货物动态监测') else ['字段', '本软件', '现场']
+            headers = (['角点', '拍摄序号', '拍照位 XYZR', '现场 XYZ', '本机 XYZ', '拍照时间']
+                       if _name == '角点精定位' else ['字段', '数据'] if _name == '货物动态监测'
+                       else ['字段', '本软件', '现场'])
             table = self._make_table(headers)
             table.setObjectName('comparisonTable')
             table.setWordWrap(True)
@@ -500,6 +555,13 @@ class MainWindow(QMainWindow):
         (self.tb_overview_compare, self.tb_radar, self.tb_hik_camera_compare,
          self.tb_pick_compare, self.tb_monitor_compare,
          self.tb_transfer_compare) = comparison_tables
+        hik_table = self.tb_hik_camera_compare
+        hik_table.horizontalHeader().setStretchLastSection(False)
+        hik_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        for column, width in enumerate((49, 72, 115, 100, 100, 130)):
+            hik_table.setColumnWidth(column, width)
+        hik_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        hik_table.cellClicked.connect(self._select_hik_table_point)
         right_layout.addWidget(self.comparison_stack, 1)
         splitter.addWidget(right)
         splitter.setStretchFactor(0, 0)
@@ -586,20 +648,25 @@ class MainWindow(QMainWindow):
         self.monitor.cameraImageReady.connect(self._on_camera_ready)
         self.btn_compare.clicked.connect(self._on_mech_relink)
         self.btn_radar_link.clicked.connect(self._on_radar_relink)
-        self.mechPlcSignal.connect(self._queue_mech_signal)
-        self.mechGroupReady.connect(self._on_mech_group_ready)
-        self.mechFetchFailed.connect(self._on_mech_fetch_failed)
-        self.captureAmbiguous.connect(self._capture_ambiguous)
-        self.hikPlcSignal.connect(self._queue_hik_signal)
-        self.hikGroupReady.connect(self._on_hik_group_ready)
-        self.hikFetchFailed.connect(self._on_hik_fetch_failed)
+        self.mechFetchOutcome.connect(self._on_mech_fetch_outcome)
+        self.fieldEvent.connect(self._dispatch_field_event)
+        self.hikFetchOutcome.connect(self._on_hik_fetch_outcome)
         self.monitor.monitorLog.connect(self._log)
         self.log_toggle.toggled.connect(self._on_log_toggled)
         self._mode_changed()
         self._layout_center_stage()
 
+    def _open_offline_replay(self):
+        if self._replay_window is None:
+            self._replay_window = MainWindow(self, replay_mode=True)
+            self._replay_window.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+            self._replay_window.destroyed.connect(lambda: setattr(self, '_replay_window', None))
+        self._replay_window.show()
+        self._replay_window.raise_()
+        self._replay_window.activateWindow()
+
     def _open_axis_monitor(self):
-        if self.field_receiver is None:
+        if self.field_receiver is None or self.replay_mode:
             return
         if self.axis_dialog is None:
             try:
@@ -624,12 +691,25 @@ class MainWindow(QMainWindow):
             event.ignore()
             QTimer.singleShot(250, self.close)
             return
-        if self.field_receiver and not self.field_receiver.stop():
+        if self._replay_window is not None and not self._replay_window.close():
+            event.ignore()
+            return
+        if self.field_receiver and self._field_listening:
+            self._stop()
+        if self._field_stopping and (self.field_receiver.stop() is False or
+                                     any(p.poll() is None for p in self._capture_processes)):
             event.ignore()
             QTimer.singleShot(250, self.close)
             return
+        if self._field_results and not self._field_results.close():
+            event.ignore()
+            QTimer.singleShot(150, self.close)
+            return
+        self.timer.stop()
         self.camera_workspace.shutdown()
         self.monitor.stop()
+        if getattr(self, 'replay_controller', None):
+            self.replay_controller.shutdown()
         if hasattr(workspace, 'shutdown'):
             workspace.shutdown()
         super().closeEvent(event)
@@ -669,18 +749,98 @@ class MainWindow(QMainWindow):
                 self.radar_preview.set_result(result)
         self.refresh()
 
-    def _on_db200_signal(self, area, sample_key, received_at) -> None:
-        """接收线程回调：只发 Qt 信号，界面线程再分别触发三条独立通道。"""
-        if area == "雷达数据send" and hasattr(self, 'monitor'):
-            self.monitor.on_plc_radar_signal(sample_key, received_at)
-        elif area == "视觉引导叉取send":
-            self.mechPlcSignal.emit(str(sample_key), str(received_at))
+    def _dispatch_field_event(self, generation, area, key, received_at):
+        if not self._field_listening or generation != self._field_generation:
+            return
+        if area in ('vehicle_end', 'vehicle_unconfirmed'):
+            self._pending_radar_event = None
+            self._set_field_vehicle(None)
+            if area == 'vehicle_unconfirmed':
+                self._log('[PLC] 重连后尚待确认车次，等待雷达拍照完成和有效流水号')
+            return
+        if area in ('雷达数据send', 'resume'):
+            # Lookup failures can be retried using this exact key, never the latest car.
+            self._pending_radar_event = (generation, area, key, received_at)
+            self._confirm_field_radar()
+            return
+        if self.replay_mode:
+            return
+        if area == "视觉引导叉取send":
+            self._queue_mech_signal(key, received_at)
         elif area == "视觉角点send":
-            self.hikPlcSignal.emit(str(sample_key), str(received_at))
+            self._queue_hik_signal(key, received_at)
+
+    def _confirm_field_radar(self):
+        pending = self._pending_radar_event
+        if not pending or not self._field_listening:
+            return
+        generation, area, key, received_at = pending
+        try:
+            if area == 'resume':
+                runs = self.db.fetch('vehicle_run',
+                    where='plc_endpoint=%s AND vehicle_serial=%s AND end_time IS NULL',
+                    params=(self.field_receiver.endpoint, key), limit=2)
+                rows = self.db.fetch('plc_db200_radar_send', where='vehicle_cycle_id=%s',
+                    params=(runs[0]['run_id'],), limit=2) if len(runs) == 1 else []
+            else:
+                rows = self.db.fetch('plc_db200_radar_send', where='sample_key=%s', params=(key,), limit=2)
+        except Exception as exc:
+            self._log(f'[雷达] 确认本次 PLC 雷达记录失败，稍后重试：{exc}')
+            QTimer.singleShot(2000, lambda: self._confirm_field_radar()
+                              if self._pending_radar_event is pending else None)
+            return
+        self._pending_radar_event = None
+        if len(rows) != 1 or not rows[0].get('vehicle_cycle_id') or not rows[0].get('vehicle_serial'):
+            self._log('[雷达] 该次 PLC 信号尚无唯一的已确认车辆')
+            return
+        row = rows[0]
+        self.field_session_radar_key = row.get('sample_key')
+        board = {0: 'flat', 1: 'high_low'}.get(row.get('高低板车标志'))
+        self._set_field_vehicle(int(row['vehicle_cycle_id']), row['vehicle_serial'], board)
+        if area != 'resume' and not self.replay_mode:
+            self.monitor.on_plc_radar_signal(key, received_at)
+
+    def _set_field_vehicle(self, run_id, serial=None, board=None):
+        if run_id is None:
+            self.field_session_radar_key = None
+        if (self.field_session_run_id, self.field_session_serial, self.field_session_board) == (run_id, serial, board):
+            if run_id is None:
+                self._set_live_display_run(None)
+            return
+        self.field_session_run_id, self.field_session_serial, self.field_session_board = run_id, serial, board
+        self._set_live_display_run(run_id, board)
+        if run_id is not None and self._field_results:
+            self._field_results.request(run_id)
+
+    def _refresh_live_controls(self):
+        listening = self._field_listening
+        self.btn_start.setEnabled(not listening and not self._field_stopping)
+        self.btn_stop.setEnabled(listening)
+        active = self.field_session_run_id is not None
+        for button in (self.btn_compare, self.btn_radar_link):
+            button.setEnabled(listening and active and not self.replay_mode)
+        self.lb_field_board.setText({'flat': '平板', 'high_low': '高低板'}.get(self.field_session_board, ''))
+        self.lb_field_serial.setText(str(self.field_session_serial) if active else '')
+        status = ("装车中" if active else "监听中，等待车辆") if listening else (
+            "停止中" if self._field_stopping else "未监听")
+        self.lb_status.setText(f"状态：{status}")
+        self.lb_progress.setText(f"PLC 流水号 {self.field_session_serial}　流程 {self.field_session_run_id}"
+                                 if active else "")
+
+    def _update_field_steps(self, statuses):
+        for index, (key, _) in enumerate(STEPS):
+            status = statuses.get(key, '等待')
+            if self.step_list.item(index, 1).text() != status:
+                self._on_step(key, status, "")
 
     def _on_radar_ready(self, path: str, result: dict) -> None:
+        if getattr(self, '_field_results', None) and result.get('persisted'):
+            self._field_results.request(result.get('workflow_run_id'), 'radar')
         # A previous automatic job may finish after a newer file has queued.
         # Its record is already saved; keep the newest submission on screen.
+        if getattr(self, 'field_receiver', None) and (self._display_run_id is None
+                or result.get('workflow_run_id') != self._display_run_id):
+            return
         latest_id=self._latest_auto_result.get('lidar_measure_id')
         completed_id=result.get('lidar_measure_id')
         if isinstance(latest_id,int) and isinstance(completed_id,int) and completed_id<latest_id:
@@ -718,6 +878,9 @@ class MainWindow(QMainWindow):
 
     def _on_lidar_queued(self, path: str, job: dict) -> None:
         automatic = job['source_mode'] == 'automatic'
+        if automatic and getattr(self, 'field_receiver', None) and (self._display_run_id is None
+                or job.get('run_id') != self._display_run_id):
+            return
         pending = dict(success=False, pcd_path=path, input_source=job['source_mode'],
             workflow_run_id=job.get('run_id'), lidar_measure_id=job.get('measure_id'),
             scan_time=job.get('scan_time'), processing_status='queued',
@@ -739,10 +902,32 @@ class MainWindow(QMainWindow):
             self.radar_preview._progress(value, message)
 
     def _on_source_progress(self, mode: str, path: str, value: int, message: str) -> None:
+        if mode == 'automatic' and getattr(self, 'field_receiver', None) and (
+                self._display_run_id is None or self._latest_auto_path != path):
+            return
         if hasattr(self.radar_preview, 'set_source_progress'):
             self.radar_preview.set_source_progress(mode, path, value, message)
 
-    def _on_camera_ready(self, path: str, kind: str, *, mech_selection=None) -> None:
+    def _on_camera_ready(self, path: str, kind: str, *, mech_selection=None, run_id=None) -> None:
+        run_id = mech_selection[0] if mech_selection else run_id
+        if self.field_receiver and (self._display_run_id is None or run_id != self._display_run_id):
+            if run_id is None or self.replay_mode:
+                return
+            if kind == 'hik':
+                table, column, phase = 'hik_photo', 'photo_path', None
+            elif kind == 'mech' and mech_selection and mech_selection[1] in ('pick','place'):
+                phase = mech_selection[1]
+                table, column = 'pallet_task', phase + '_photo_path'
+            else:
+                return
+            full_path = str(Path(path).resolve())
+            records = self.db.fetch(table, where=f'run_id=%s AND {column}=%s',
+                                    params=(run_id,full_path), limit=2)
+            if (len(records) == 1 and records[0].get('run_id') == run_id and records[0].get(column)
+                    and Path(records[0][column]).resolve() == Path(full_path)
+                    and (phase is None or records[0].get('round_no') == mech_selection[2])):
+                self.camera_workspace.submit_archived_capture(records[0], kind, phase)
+            return
         self.latest_camera = path
         mech=self.camera_workspace.mech
         self.camera_workspace.receive_image(path, kind)
@@ -855,6 +1040,33 @@ class MainWindow(QMainWindow):
         self.refresh()
 
     def _start(self) -> None:
+        if self.field_receiver:
+            if self._field_listening or self._field_stopping:
+                return
+            self._field_generation += 1
+            generation = self._field_generation
+            self._field_listening = True
+            receiver = self.field_receiver
+            receiver.on_signal = lambda area, key, at: self.fieldEvent.emit(generation, area, key, at)
+            receiver.on_vehicle_end = lambda at: self.fieldEvent.emit(generation, 'vehicle_end', None, at)
+            receiver.on_vehicle_unconfirmed = lambda at: self.fieldEvent.emit(generation, 'vehicle_unconfirmed', None, at)
+            receiver.on_vehicle_resume = lambda serial, at: self.fieldEvent.emit(generation, 'resume', serial, at)
+            try:
+                if not self._field_monitor_started:
+                    self.monitor.start()
+                    self._field_monitor_started = True
+                elif hasattr(self.monitor, 'resume_field'):
+                    self.monitor.resume_field()
+                if self._camera_receipts:
+                    self._restore_camera_receipts()
+                    self._resume_interrupted_captures()
+                receiver.start()
+            except Exception as exc:
+                self._log(f'启动监听失败：{exc}')
+                self._stop()
+                return
+            self._refresh_live_controls()
+            return
         ok = self.engine.start(
             vehicle_type=self.cb_vehicle.currentText(),
             corner_count=int(self.cb_corner.currentText()),
@@ -872,10 +1084,52 @@ class MainWindow(QMainWindow):
             self.lb_status.setText("状态：已暂停" if self.engine.pause_event.is_set() else "状态：运行中")
 
     def _stop(self) -> None:
+        if self.field_receiver:
+            if not self._field_listening:
+                return
+            self._field_listening = False
+            self._field_generation += 1
+            self._pending_radar_event = None
+            self._field_stopping = True
+            self._set_field_vehicle(None)
+            self._remember_interrupted_captures()
+            for process, pause_file in list(self._capture_processes.items()):
+                if process.poll() is None:
+                    pause_file.touch()
+            self._hik_batch_timer.stop()
+            self._hik_quiet_timer.stop()
+            self._hik_signals.clear()
+            self._hik_active_batch = self._hik_run_id = None
+            self._hik_batch_busy = self._hik_conflicted = False
+            self._mech_queue.clear()
+            self._mech_active_key = self._mech_ready_group = None
+            self._mech_fetch_ambiguous = False
+            self._hik_fetch_process = self._mech_fetch_process = None
+            if hasattr(self.monitor, 'suspend_field'):
+                self.monitor.suspend_field()
+            self._finish_field_stop()
+            self.refresh()
+            return
         self.engine.stop()
         self.lb_status.setText("状态：停止中")
 
+    def _finish_field_stop(self):
+        if self._field_stopping:
+            receiver_busy = self.field_receiver.stop() is False
+            for process, marker in list(self._capture_processes.items()):
+                if process.poll() is not None:
+                    marker.unlink(missing_ok=True)
+                    del self._capture_processes[process]
+            if receiver_busy or self._capture_processes:
+                QTimer.singleShot(100, self._finish_field_stop)
+            else:
+                self._field_stopping = False
+                self._refresh_live_controls()
+
     def _reset(self) -> None:
+        if self.field_receiver:
+            self._stop()
+            return
         if self.engine.running:
             QMessageBox.information(self, "提示", "请先停止流程再清空数据")
             return
@@ -898,10 +1152,70 @@ class MainWindow(QMainWindow):
         self.refresh()
 
     # ------------------------------------------------------------------ 预览
+    def _display_rows(self, table, *, where='', params=(), order='', limit=None):
+        if self.field_receiver:
+            if self._display_run_id is None:
+                return []
+            where = 'run_id=%s' + (' AND ' + where if where else '')
+            params = (self._display_run_id, *params)
+        rows = self.db.fetch(table, where=where, params=params, order=order, limit=limit)
+        if self.field_receiver:
+            return [row for row in rows if row.get('run_id') == self._display_run_id]
+        return rows
+
+    def _current_plc_status_rows(self, rows):
+        from config import GROUP_LABELS
+        table_by_label = {
+            GROUP_LABELS['RADAR']: 'plc_db200_radar_send',
+            GROUP_LABELS['VISION_CORNER']: 'plc_db200_corner_send',
+            GROUP_LABELS['VISION_FORK']: 'plc_db200_fork_send',
+            GROUP_LABELS['VERTICALITY']: 'plc_db200_verticality_send',
+        }
+        current = []
+        for row in rows:
+            label = row['label']
+            sample_time = None
+            if self._display_run_id is not None:
+                stamp = row.get('payload')
+                cached = self._display_plc_times.get(label)
+                if cached is None or cached[0] != stamp:
+                    records = self.db.fetch(table_by_label[label], where='vehicle_cycle_id=%s',
+                        params=(self._display_run_id,), order='id DESC', limit=1)
+                    sample = next((r for r in records if r.get('vehicle_cycle_id') == self._display_run_id), {})
+                    received = sample.get('received_at')
+                    sample_time = str(received).split(' ')[-1] if received else None
+                    self._display_plc_times[label] = stamp, sample_time
+                else:
+                    sample_time = cached[1]
+            current.append(dict(row, payload=sample_time) if sample_time else
+                           dict(row, start_flag=None, done_flag=None, payload=None))
+        return current
+
+    def _set_live_display_run(self, run_id, board=None):
+        self._display_run_id = run_id
+        self._display_board = board
+        self.latest_pcd = self.latest_camera = self._selected_camera_path = ''
+        self._latest_auto_path = ''
+        self._latest_auto_result = {}
+        self._display_lidar_result = {}
+        self._active_reference = {}
+        self._display_radar_signal = {}
+        self._display_plc_times = {}
+        self._mech_display_cache = None
+        self._selected_step = None
+        if hasattr(self.radar_preview, 'set_input_path'):
+            self.radar_preview.set_input_path('', mode='automatic')
+            if hasattr(self.radar_preview, 'set_auto_mode'):
+                self.radar_preview.set_auto_mode(True)
+        self.camera_workspace.reset_live_scope()
+        for table in (self.tb_hik_camera_compare, self.tb_pick_compare, self.tb_monitor_compare):
+            table.setRowCount(0)
+        self.refresh()
+
     def _refresh_radar_preview(self, force: bool = False) -> None:
         path = self.latest_pcd
         if not path and getattr(self.radar_preview, 'auto_mode', True):
-            records = self.db.fetch("radar_measure", where="source_mode=%s", params=("automatic",),
+            records = self._display_rows("radar_measure", where="source_mode=%s", params=("automatic",),
                                     order="measure_id DESC", limit=1)
             path = (records[0].get("point_cloud_path") if records else "") or ""
         if not path or not Path(path).is_file():
@@ -919,8 +1233,13 @@ class MainWindow(QMainWindow):
         self._sync_camera_workspace()
 
     def _sync_camera_workspace(self, hik_rows=None, pallet_rows=None):
-        hik_rows = self.db.fetch('hik_photo', order='photo_id') if hik_rows is None else hik_rows
-        pallet_rows = self.db.fetch('pallet_task', order='pallet_id') if pallet_rows is None else pallet_rows
+        hik_rows = self._display_rows('hik_photo', order='photo_id') if hik_rows is None else hik_rows
+        pallet_rows = self._display_rows('pallet_task', order='pallet_id') if pallet_rows is None else pallet_rows
+        if self.field_receiver:
+            board = {} if self._display_board is None else {'is_high_low_board': self._display_board == 'high_low'}
+            self.camera_workspace.sync(hik_rows, pallet_rows, run_id=self._display_run_id,
+                board_result=board, strict_scope=True, pallet_count=1)
+            return
         run_id = self.engine.current_run_id if self.engine.running else None
         if run_id is None:
             scopes=[row['run_id'] for row in hik_rows+pallet_rows if row.get('run_id') is not None]
@@ -934,22 +1253,13 @@ class MainWindow(QMainWindow):
             if rows:
                 board = _json_value(rows[0].get('algorithm_result_json'),{})
                 if not board:board = {'is_high_low_board':rows[0].get('high_low_board_flag')}
-        mech_run = None
-        if self.field_receiver:
-            cycles = self.db.fetch('vehicle_run', where='plc_endpoint=%s', params=(self.field_receiver.endpoint,),
-                                   order='run_id DESC', limit=1)
-            if cycles:
-                cycle = cycles[0]
-                mech_run = cycle['run_id']
-                serial = cycle.get('vehicle_serial')
-                label = f'PLC 流水号 {serial}' if serial is not None else '下辆车 · 待 PLC 流水号'
-                self.lb_progress.setText(f'{label}　{cycle.get("status") or ""}')
-        self.camera_workspace.sync(hik_rows,pallet_rows,run_id=run_id,mech_run_id=mech_run,board_result=board,default_count=int(self.cb_corner.currentText()),pallet_count=self.sp_pallet.value())
+        self.camera_workspace.sync(hik_rows,pallet_rows,run_id=run_id,board_result=board,
+            default_count=int(self.cb_corner.currentText()),pallet_count=self.sp_pallet.value())
 
     def receive_hik_capture(self, path, point_id, *, run_id, capture_pose=None, captured_at=None, capture_meta=None):
         """Communication adapter: associate the provided Pn before inference."""
         row=self.camera_store.register_hik(path,point_id,run_id=run_id,capture_pose=capture_pose,captured_at=captured_at,capture_meta=capture_meta)
-        self._on_camera_ready(row['photo_path'],'hik')
+        self._on_camera_ready(row['photo_path'],'hik',run_id=run_id)
         return row['photo_id']
 
     def receive_mech_capture(self,path,phase,*,run_id,row_no,side,capture_pose=None,site_pick_pose=None,captured_at=None,capture_meta=None):
@@ -960,6 +1270,8 @@ class MainWindow(QMainWindow):
         return row['pallet_id']
 
     def _record_manual_observation(self):
+        if self.replay_mode:
+            return
         from manual_observation_dialog import ManualObservationDialog
         runs = self.db.fetch('vehicle_run', order='run_id DESC', limit=1000)
         if not runs:
@@ -973,6 +1285,8 @@ class MainWindow(QMainWindow):
             self._log('[梅卡] 放置后人工监测记录已保存')
 
     def _choose_mech_samples(self):
+        if self.replay_mode:
+            return
         from services.mech_field_samples import default_demo_folder
         folder=QFileDialog.getExistingDirectory(self,'选择现场样本目录或 -color 文件夹',str(default_demo_folder()))
         if not folder:return
@@ -980,6 +1294,8 @@ class MainWindow(QMainWindow):
         except Exception as exc:QMessageBox.warning(self,'现场样本预览',str(exc))
 
     def start_mech_demo(self):
+        if self.replay_mode:
+            return
         from services.mech_field_samples import default_demo_folder,load_field_samples
         folder=default_demo_folder()
         try:
@@ -1001,7 +1317,17 @@ class MainWindow(QMainWindow):
 
     def receive_hik_capture_pose(self, photo_id, point_id, *, run_id, capture_pose):
         self.camera_store.attach_plc_pose(photo_id,point_id,run_id=run_id,capture_pose=capture_pose)
-        self._refresh_camera_gallery()
+        if self.field_receiver and self._display_run_id != run_id and not self.replay_mode:
+            rows = self.db.fetch('hik_photo', where='photo_id=%s', params=(photo_id,), limit=1)
+            if rows and (rows[0].get('photo_id'), rows[0].get('run_id')) == (photo_id, run_id):
+                self.camera_workspace.submit_archived_capture(rows[0], 'hik')
+        else:
+            self._refresh_camera_gallery()
+
+    def _select_hik_table_point(self, row, _column):
+        item = self.tb_hik_camera_compare.item(row, 0)
+        if item is not None:
+            self.camera_workspace.select_point(item.text())
 
     def _on_camera_selection(self, device, path, record):
         self._selected_camera_path=path
@@ -1027,6 +1353,12 @@ class MainWindow(QMainWindow):
                     hik_db200_compare.bind_result(
                         self.db, photo_id=job['record']['photo_id'],
                         our_xyz=world.get('world_xyz_mm'))
+            if saved and getattr(self, '_field_results', None):
+                record = job['record']
+                if job['device'] == 'hik':
+                    self._field_results.request(record['run_id'], 'hik', record['corner_no'])
+                elif job.get('phase') == 'pick':
+                    self._field_results.request(record['run_id'], 'mech', record['round_no'])
         except Exception as exc:self._log(f'[相机] 像素结果保存失败：{exc}')
         self._try_bind_mech_pending()
 
@@ -1038,6 +1370,8 @@ class MainWindow(QMainWindow):
         return ()
 
     def _current_run_id(self) -> int | None:
+        if self.field_receiver:
+            return self.field_session_run_id
         return self.engine.current_run_id if self.engine.running else None
 
     def _queue_hik_signal(self, sample_key, received_at) -> None:
@@ -1119,6 +1453,8 @@ class MainWindow(QMainWindow):
             self._finish_hik_batch()
             return
         env = os.environ.copy()
+        pause_file = Path(gettempdir()) / ('jushen-hik-' + uuid4().hex + '.stop')
+        env['JUSHEN_CAPTURE_PAUSE_FILE'] = str(pause_file)
         env['PYTHONIOENCODING'] = 'utf-8'
         if CAMERA_SHARE_PASSWORD:
             env.setdefault('HIK_SMB_PASSWORD', CAMERA_SHARE_PASSWORD)
@@ -1138,7 +1474,9 @@ class MainWindow(QMainWindow):
             self._log(f'[海康] 拉取进程启动失败：{exc}')
             self._finish_hik_batch()
             return
+        self._track_capture_process(process, pause_file)
         self._hik_fetch_process = process
+        generation = self._field_generation
 
         def read_log():
             ready = False
@@ -1148,13 +1486,13 @@ class MainWindow(QMainWindow):
                     self.monitor.monitorLog.emit('[海康共享] ' + text)
                     if 'HIK_GROUPS_READY:' in text:
                         body = text.split('HIK_GROUPS_READY:', 1)[1]
-                        self.hikGroupReady.emit(body.strip())
+                        self.hikFetchOutcome.emit(generation, request_id, 'ready', body.strip())
                         ready = True
                     elif 'AMBIGUOUS_CAPTURE:' in text:
-                        self.captureAmbiguous.emit('hik', request_id)
+                        self.hikFetchOutcome.emit(generation, request_id, 'ambiguous', '')
                         ready = True
                     elif 'NOT_ENOUGH_GROUPS' in text:
-                        self.hikFetchFailed.emit()
+                        self.hikFetchOutcome.emit(generation, request_id, 'missing', '')
                         ready = True
             except Exception as exc:
                 self.monitor.monitorLog.emit(f'[海康共享] 日志读取异常：{exc}')
@@ -1164,9 +1502,89 @@ class MainWindow(QMainWindow):
                 except Exception:
                     pass
                 if not ready:
-                    self.hikFetchFailed.emit()
+                    self.hikFetchOutcome.emit(generation, request_id, 'missing', '')
 
         threading.Thread(target=read_log, name='hik-group-fetch', daemon=True).start()
+
+    def _track_capture_process(self, process, pause_file):
+        for previous, marker in list(self._capture_processes.items()):
+            if previous.poll() is not None:
+                marker.unlink(missing_ok=True)
+                del self._capture_processes[previous]
+        self._capture_processes[process] = pause_file
+
+    def _remember_interrupted_captures(self):
+        if not self._interrupted_captures:
+            return
+        pending = []
+        batch = self._hik_active_batch
+        if batch:
+            run, signals, plan = batch
+            pending.append(('hik', signals[0]['sample_key'], dict(
+                run=run, signals=[r['sample_key'] for r in signals], plan=list(plan),
+                review=self._hik_conflicted)))
+        if self._hik_signals:
+            pending.append(('hik', self._hik_signals[0]['sample_key'], dict(
+                run=self._hik_run_id, signals=[r['sample_key'] for r in self._hik_signals], plan=[], review=True)))
+        if self._mech_active_key:
+            pending.append(('mech', self._mech_active_key, dict(review=self._mech_fetch_ambiguous)))
+        pending.extend(('mech', key, dict(review=True)) for key, _ in self._mech_queue)
+        for device, key, data in pending:
+            try:
+                self._interrupted_captures.retain(device, key, **data)
+            except (OSError, ValueError) as exc:
+                self._log(f'[归档] 记录中断采集 {key} 待核对：{exc}')
+
+    def _resume_interrupted_captures(self):
+        from scripts.camera_sync_core import reserved_files
+        from services.vehicle_archive import _source_root
+        for receipt, error in self._interrupted_captures.pending():
+            if error:
+                self._log(f'[归档] 中断回执待核对：{error}')
+                continue
+            device, key = receipt['device'], receipt['key']
+            try:
+                if device == 'hik':
+                    if self.db.fetch('hik_db200_compare', where='sample_key=%s',
+                                     params=(receipt['signals'][-1],), limit=1):
+                        self._interrupted_captures.complete(device, key)
+                        continue
+                elif self.db.fetch('mech_db200_compare', where='plc_sample_key=%s', params=(key,), limit=1):
+                    self._interrupted_captures.complete(device, key)
+                    continue
+                dest = MONITOR_IMAGE_DIRS[0 if device == 'hik' else 1]
+                files = reserved_files(_source_root(device, None), dest, key)
+                if receipt['review'] or not files:
+                    self._log(f'[归档] 停止时 {device} 事件 {key} 的采集组未确认，已保留待核对')
+                    continue
+                if device == 'hik' and not self._hik_active_batch:
+                    run = receipt['run']
+                    rows = self.db.fetch('plc_db200_corner_send', where='vehicle_cycle_id=%s', params=(run,), order='id')
+                    plan = self._hik_plan(run)
+                    if [r['sample_key'] for r in rows] != receipt['signals'] or list(plan) != receipt['plan']:
+                        self._log(f'[归档] 海康 {key} 的原批次已变化，待核对')
+                        continue
+                    self._hik_active_batch = (run, rows, plan)
+                    self._hik_batch_busy = True
+                    self._hik_conflicted = False
+                    self._hik_fetch_retries = 0
+                    self._start_hik_group_fetch(len(plan))
+                elif device == 'mech' and not self._mech_active_key:
+                    self._mech_active_key = key
+                    self._start_mech_group_fetch()
+            except (OSError, ValueError, KeyError) as exc:
+                self._log(f'[归档] 中断事件 {key} 待核对：{exc}')
+
+    def _on_hik_fetch_outcome(self, generation, key, outcome, body):
+        batch = self._hik_active_batch
+        if generation != self._field_generation or not batch or batch[1][0]['sample_key'] != key:
+            return
+        if outcome == 'ready':
+            self._on_hik_group_ready(body)
+        elif outcome == 'ambiguous':
+            self._capture_ambiguous('hik', key)
+        else:
+            self._on_hik_fetch_failed()
 
     def _on_hik_fetch_failed(self) -> None:
         batch = self._hik_active_batch
@@ -1204,6 +1622,7 @@ class MainWindow(QMainWindow):
                 self._register_hik_group(run, point, shot, site, group)
             if self._camera_receipts:
                 self._camera_receipts.complete('hik', key)
+                self._interrupted_captures.complete('hik', key)
             self._log(f'[海康] 流程 {run} 的 {len(groups)} 个实拍角点已登记')
         except Exception as exc:
             self._log(f'[海康] 整批登记未完成：{type(exc).__name__}: {exc}')
@@ -1241,7 +1660,7 @@ class MainWindow(QMainWindow):
             photo_id=photo_id, photo_path=path, match_time=site['received_at'], site_xyz=result[:3])
         if comparison.get('error'):
             raise ValueError(comparison['error'])
-        self._on_camera_ready(path, 'hik')
+        self._on_camera_ready(path, 'hik', run_id=run)
 
     # ------------------------------------------------------- 梅卡信号通道
     def _queue_mech_signal(self, sample_key, received_at) -> None:
@@ -1287,6 +1706,8 @@ class MainWindow(QMainWindow):
             self._pump_mech_signal()
             return
         env = os.environ.copy()
+        pause_file = Path(gettempdir()) / ('jushen-mech-' + uuid4().hex + '.stop')
+        env['JUSHEN_CAPTURE_PAUSE_FILE'] = str(pause_file)
         env['PYTHONIOENCODING'] = 'utf-8'
         if CAMERA_SHARE_PASSWORD:
             env.setdefault('MECH_SMB_PASSWORD', CAMERA_SHARE_PASSWORD)
@@ -1307,7 +1728,9 @@ class MainWindow(QMainWindow):
             self._mech_active_key = None
             self._pump_mech_signal()
             return
+        self._track_capture_process(process, pause_file)
         self._mech_fetch_process = process
+        generation = self._field_generation
 
         def read_log():
             ready = False
@@ -1318,13 +1741,13 @@ class MainWindow(QMainWindow):
                     if 'GROUP_READY:' in text:
                         body = text.split('GROUP_READY:', 1)[1]
                         stamp, _, paths = body.partition('|')
-                        self.mechGroupReady.emit(key, stamp.strip(), paths.strip())
+                        self.mechFetchOutcome.emit(generation, key, 'ready', stamp.strip(), paths.strip())
                         ready = True
                     elif 'AMBIGUOUS_CAPTURE:' in text:
-                        self.captureAmbiguous.emit('mech', key)
+                        self.mechFetchOutcome.emit(generation, key, 'ambiguous', '', '')
                         ready = True
                     elif 'NO_NEW_GROUP' in text:
-                        self.mechFetchFailed.emit(key)
+                        self.mechFetchOutcome.emit(generation, key, 'missing', '', '')
                         ready = True
             except Exception as exc:
                 self.monitor.monitorLog.emit(f'[梅卡共享] 日志读取异常：{exc}')
@@ -1334,9 +1757,19 @@ class MainWindow(QMainWindow):
                 except Exception:
                     pass
                 if not ready:
-                    self.mechFetchFailed.emit(key)
+                    self.mechFetchOutcome.emit(generation, key, 'missing', '', '')
 
         threading.Thread(target=read_log, name='mech-group-fetch', daemon=True).start()
+
+    def _on_mech_fetch_outcome(self, generation, key, outcome, stamp, paths):
+        if generation != self._field_generation or key != self._mech_active_key:
+            return
+        if outcome == 'ready':
+            self._on_mech_group_ready(key, stamp, paths)
+        elif outcome == 'ambiguous':
+            self._capture_ambiguous('mech', key)
+        else:
+            self._on_mech_fetch_failed(key)
 
     def _on_mech_fetch_failed(self, key: str) -> None:
         if self._mech_active_key != key:
@@ -1434,7 +1867,9 @@ class MainWindow(QMainWindow):
                                      params=(str(photo.resolve()),), limit=2)
             if existing:
                 signal = mech_db200_compare.lookup_photo_signal(self.db, photo_path=str(photo))
-                if signal and str(signal.get('sample_key')) == key:
+                if (signal and str(signal.get('sample_key')) == key and len(existing) == 1
+                        and existing[0].get('run_id') == run_id and existing[0].get('round_no') == number):
+                    self._on_camera_ready(str(photo), 'mech', mech_selection=(run_id, 'pick', number))
                     if self._camera_receipts:
                         self._camera_receipts.complete('mech', key)
                     self._mech_ready_group = self._mech_active_key = None
@@ -1480,6 +1915,7 @@ class MainWindow(QMainWindow):
             if stats.get('inserted') or stats.get('updated') or stats.get('skipped'):
                 if self._camera_receipts:
                     self._camera_receipts.complete('mech', key)
+                    self._interrupted_captures.complete('mech', key)
                 self._mech_pending.pop(pallet_id, None)
                 self._mech_wait_logged = False
                 self._mech_display_cache = None
@@ -1494,7 +1930,7 @@ class MainWindow(QMainWindow):
 
     def _on_mech_relink(self) -> None:
         """Retry the active fetch; an old unbound signal has no known camera group."""
-        if not self.field_receiver:
+        if not self.field_receiver or not self._field_listening or self.replay_mode:
             self._log('[梅卡] 重新拉取仅在现场 DB200 模式下可用')
             return
         if self._mech_ready_group:
@@ -1508,12 +1944,12 @@ class MainWindow(QMainWindow):
 
     def _on_radar_relink(self) -> None:
         """最新 ITL 只允许分配给当前仍在装车的雷达周期。"""
-        if not self.field_receiver:
+        if not self.field_receiver or not self._field_listening or self.replay_mode or self.field_session_run_id is None:
             return
         try:
             from services.radar_db200_link import DB200_TABLE, LINK_TABLE
-            runs = self.db.fetch('vehicle_run', where='plc_endpoint=%s', params=(self.field_receiver.endpoint,),
-                                 order='run_id DESC', limit=1)
+            runs = self.db.fetch('vehicle_run', where='run_id=%s AND plc_endpoint=%s',
+                                 params=(self.field_session_run_id, self.field_receiver.endpoint), limit=1)
             if runs and runs[0].get('vehicle_serial') is not None and runs[0].get('end_time') is None:
                 rows = self.db.fetch(DB200_TABLE, where='vehicle_cycle_id=%s', params=(runs[0]['run_id'],), limit=1)
                 if rows:
@@ -1559,6 +1995,8 @@ class MainWindow(QMainWindow):
                 status = f'{owner} · 第 {signal["pallet_seq"]} 托 · {status}'
         except Exception:
             signal, status = None, 'PLC 绑定读取失败'
+        if self.field_receiver and signal and signal.get('vehicle_cycle_id') != self._display_run_id:
+            signal, status = None, '车次不一致'
         pending_serial = signal and signal.get('vehicle_cycle_id') and signal.get('vehicle_serial') is None
         expires = monotonic() + 1 if not signal or pending_serial else float('inf')
         self._mech_display_cache = (identity, signal, expires, status)
@@ -1584,38 +2022,32 @@ class MainWindow(QMainWindow):
         path=workspace.current_path;site=reference.get('camera') if isinstance(reference.get('camera'),dict) else {}
         table=self.tb_hik_camera_compare if workspace.device=='hik' else self.tb_pick_compare if workspace.mech.phase=='pick' else self.tb_monitor_compare
         if workspace.device=='hik':
-            count=8 if workspace._kind=='high_low' else 4
-            names=[f'P{i}' for i in range(1,count+1)]
-            output=workspace.current_prediction
-            pairs=[['角点世界坐标',''],['拍照位 PLC 坐标',''],
-                ['当前角点',workspace._selected_point],
-                ['图像文件',Path(path).name if path else None],
-                ['拍照时间',record.get('captured_at')],
-                ['单张耗时',f"{output['elapsed_s']:.2f} 秒" if output.get('elapsed_s') is not None else None],
-                ['流程编号',record.get('run_id')],
-                ['当前标定',workspace.processor.calibration_source() if hasattr(workspace.processor,'calibration_source') else '第二组.mfa'],
-                ['现场角点结果 PLC 坐标','']]
-            self._fill_table(table,pairs)
-            for row,column,axes in ((0,1,('X','Y','Z')),(1,1,('X','Y','Z','R')),(8,1,('X','Y','Z','R'))):
-                grid=table.cellWidget(row,column)
-                if grid is None:
-                    grid=CornerCoordinatesGrid(table,slot_count=count,axes=axes);table.setCellWidget(row,column,grid)
-                grid.set_slot_count(count)
-            ours=[]
-            for name in names:
-                world=(workspace._results.get(name) or {}).get('world_result') or {}
-                ours.append(world.get('world_xyz_mm') if world.get('world_ready') else [None]*3)
-            table.cellWidget(0,1).set_points(ours,names)
-            poses=[[workspace._bindings.get(name,{}).get(f'capture_{axis}') for axis in 'xyzr'] for name in names]
-            table.cellWidget(1,1).set_points(poses,names)
-            table.cellWidget(1,1).setToolTip('每个角点照片对应的实际PLC拍照位姿；XYZ：mm，R：度')
-            sites=[[workspace._bindings.get(name,{}).get(f'site_result_{axis}') for axis in 'xyzr'] for name in names]
-            table.cellWidget(8,1).set_points(sites,names)
-            table.cellWidget(8,1).setToolTip('DB200 拍照结果坐标XYZR；与本软件世界坐标逐角点对照')
-            table.resizeRowsToContents()
-            for row in (0,1,8):table.setRowHeight(row,table.cellWidget(row,1).sizeHint().height()+16)
-            table.item(3,1).setToolTip(path)
-            table.item(5,1).setToolTip('所选单张图像的后台处理耗时：读取/解码、YOLO 检测和三维换算；首张含模型加载与初始化，不含排队时间。')
+            shots = STEPPED_SHOTS if workspace._kind == 'high_low' else FLAT_SHOTS
+            count = 8 if workspace._kind == 'high_low' else 4
+            if self.field_receiver and self._display_board is None:
+                count = 0
+            rows = []
+            for point in range(1, count + 1):
+                name = f'P{point}'
+                entry = workspace._bindings.get(name, {})
+                world = (workspace._results.get(name) or {}).get('world_result') or {}
+                ours = world.get('world_xyz_mm') if world.get('world_ready') else None
+                job = workspace._jobs.get(name, {})
+                if (ours is None and job and entry.get('world_coordinate_frame') == 'world'
+                        and entry.get('pose_image_signature') == job['signature']
+                        and entry.get('pose_model_signature') == job['model_signature']
+                        and entry.get('world_calibration_signature') == job['geometry_signature']):
+                    ours = [entry.get(f'result_{axis}') for axis in 'xyz']
+                shot = entry.get('shot_no') or (shots.index(point) + 1 if point in shots else '计划不拍')
+                pose = [entry.get(f'capture_{axis}') for axis in 'xyzr']
+                site = [entry.get(f'site_result_{axis}') for axis in 'xyz']
+                rows.append([name, shot, pose, site, ours, entry.get('source_captured_at') or entry.get('captured_at')])
+            self._fill_table(table, rows)
+            if rows:
+                table.selectRow(int(workspace._selected_point[1:]) - 1)
+            if self.center_tab_bar.currentIndex() == 2:
+                self.comparison_note.setText(f"{workspace._selected_point}　{Path(path).name}" if path
+                    else '点击角点或表格行查看对应照片。XYZ 单位 mm，R 为现场原始值。')
         else:
             phase=workspace.mech.phase
             output=workspace.current_prediction or {}
@@ -1624,9 +2056,19 @@ class MainWindow(QMainWindow):
             if output.get('error'):status='处理失败'
             elapsed=output.get('elapsed_s')
             elapsed_text=f'{float(elapsed):.2f} 秒' if elapsed is not None else '---'
-            position=pallet_position(workspace.mech._selected_round)
+            position=pallet_position(workspace.mech._selected_round) if record.get('pallet_id') or workspace.mech.preview_active or not self.field_receiver else None
             capture=[record.get(f'{phase}_capture_{axis}') for axis in 'xyzr']
             captured_at=record.get(phase+'_captured_at')
+            if phase == 'place' and self.field_receiver and not workspace.mech.preview_active:
+                self._fill_table(table, [
+                    ['车内托盘', position], ['现场流水号', self.field_session_serial],
+                    ['实际观测时间', record.get('manual_observed_at')], ['人工实测记录', record.get('manual_note')],
+                    ['记录人', record.get('manual_operator')], ['放置照片', Path(path).name if path else None],
+                    ['登记时间', record.get('manual_recorded_at')]])
+                if self.center_tab_bar.currentIndex() == 4:
+                    self.comparison_title.setText('货物动态监测 · 人工记录')
+                    self.comparison_note.setText('按车次和托盘登记放置后的观测结果')
+                return
             if phase=='pick':
                 signal, match_status = self._plc_signal_for_pick_photo(record, path)
                 plc = signal or {}
@@ -1727,10 +2169,11 @@ class MainWindow(QMainWindow):
             ['ACK（记录）', text(self.tb_transfer, 0, 5) if self.tb_transfer.rowCount() else '---', transfer_reference.get('ack')],
             ['解析结果（记录）', text(self.tb_transfer, 0, 6) if self.tb_transfer.rowCount() else '---', transfer_reference.get('parse_status')],
         ])
+        current_run = self._display_run_id if self.field_receiver else self.engine.current_run_id
         fill(self.tb_overview_compare, [
-            ['当前流程', self.engine.current_run_id or '未开始', reference.get('workflow_run_id')],
-            ['当前托盘', self.engine.current_pallet or '---', None],
-            ['当前角点', self.engine.current_corner or '---', None],
+            ['当前流程', current_run or '---', reference.get('workflow_run_id')],
+            ['当前托盘', (self._overview_pallet if self.field_receiver else self.engine.current_pallet) or '---', None],
+            ['当前角点', (self._overview_corner if self.field_receiver else self.engine.current_corner) or '---', None],
             ['点云来源', '实时自动' if getattr(self.radar_preview, 'auto_mode', True) else '手动演示 · 不保存', reference.get('source')],
             ['处理状态', display.get('message') or ('已有自动记录' if radar else '等待现场点云'), reference.get('message')],
             ['海康引导坐标', '---', site_guide],
@@ -1739,24 +2182,30 @@ class MainWindow(QMainWindow):
 
     def refresh(self) -> None:
         # 把新流程的数据推给原项目的数字孪生场景
-        self.bridge.update_state(build_state(self.db, self.engine))
-        if self.engine.running:
-            self.lb_status.setText("状态：已暂停" if self.engine.pause_event.is_set() else "状态：运行中")
-        self.btn_start.setEnabled(not self.engine.running)
-        self.btn_pause.setEnabled(self.engine.running)
-        self.btn_stop.setEnabled(self.engine.running)
-        self.lb_progress.setText(
-            f"车次 {self.engine.current_run_id or '-'}　"
-            f"当前托盘 {self.engine.current_pallet or '-'}　"
-            f"当前角点 {self.engine.current_corner or '-'}")
+        if self.field_receiver:
+            twin = build_state(self.db, field_run_id=self._display_run_id, field_board=self._display_board)
+            self.bridge.update_state(twin)
+            self._update_field_steps(twin.get('meta', {}).get('field_steps', {}))
+            self._refresh_live_controls()
+        else:
+            self.bridge.update_state(build_state(self.db, self.engine))
+            if self.engine.running:
+                self.lb_status.setText("状态：已暂停" if self.engine.pause_event.is_set() else "状态：运行中")
+            self.btn_start.setEnabled(not self.engine.running)
+            self.btn_pause.setEnabled(self.engine.running)
+            self.btn_stop.setEnabled(self.engine.running)
+            self.lb_progress.setText(
+                f"车次 {self.engine.current_run_id or '-'}　"
+                f"当前托盘 {self.engine.current_pallet or '-'}　"
+                f"当前角点 {self.engine.current_corner or '-'}")
 
         # The demo remains entirely in RAM; only automatic records are queried.
         automatic = getattr(self.radar_preview, 'auto_mode', True)
-        radar = self.db.fetch("radar_measure", where="source_mode=%s", params=("automatic",),
+        radar = self._display_rows("radar_measure", where="source_mode=%s", params=("automatic",),
                               order="measure_id DESC", limit=1) if automatic else []
         display = self._display_lidar_result
         if display:
-            saved = self.db.fetch('radar_measure', where='measure_id=%s',
+            saved = self._display_rows('radar_measure', where='measure_id=%s',
                                   params=(display['lidar_measure_id'],), limit=1) if display.get('lidar_measure_id') else []
             row = dict(saved[0]) if saved else {}
             # Private payloads contain RAM cloud arrays and never belong in JSON.
@@ -1776,6 +2225,23 @@ class MainWindow(QMainWindow):
         # Legacy hik_guide_json has no guaranteed site provenance and is ignored.
         site_guide = reference.get('hik_guide_plc_coordinates') or []
         normalized = build_result_fields(reference) if reference else {}
+        if self.field_receiver and automatic:
+            key = self.field_session_radar_key
+            if key and self._display_run_id is not None and self._display_radar_signal.get('sample_key') != key:
+                matches = self.db.fetch('plc_db200_radar_send', where='sample_key=%s', params=(key,), limit=2)
+                if len(matches) == 1 and matches[0].get('vehicle_cycle_id') == self._display_run_id and matches[0].get('sample_key') == key:
+                    self._display_radar_signal = matches[0]
+            signal = self._display_radar_signal
+            normalized = {name: signal.get(raw) for name, raw in (
+                ('high_low_board_flag', '高低板车标志'), ('has_front_baffle', '有前挡板'),
+                ('has_dunnage', '有无垫木'), ('length', '长度'), ('width', '宽度'), ('height', '高度'),
+                ('front_board_length', '前车板长度'), ('front_board_width', '前车板宽度'), ('front_board_height', '前车板高度'),
+                ('rear_board_length', '后车板长度'), ('rear_board_width', '后车板宽度'), ('rear_board_height', '后车板高度'),
+                ('deflection_angle', '偏转角度'), ('comp_axe1', '人工补偿AxE1'), ('comp_axe2', '人工补偿AxE2'), ('comp_ay','人工补偿Ay'))}
+            if signal:
+                point_count = 8 if signal.get('高低板车标志') else 4
+                reference.update(source='PLC DB200', scan_time=signal.get('received_at'),
+                    corner_points_xyz_mm=[radar_db200_compare.site_point(signal, n) for n in range(1, point_count + 1)])
         states = {'queued': '等待处理', 'running': '正在计算', 'completed': '已完成',
                   'partial': '需复核', 'failed': '失败', 'preempted': '已中断，自动任务优先'}
         missing = '---'
@@ -1813,13 +2279,15 @@ class MainWindow(QMainWindow):
             ['扫描 / 完成', dims([r.get('scan_time'), r.get('measured_at')], '---'), reference.get('scan_time', '---')],
             ['点云文件', r.get('point_cloud_path') or '---', reference.get('pcd_path', '---')],
         ]
-        if automatic and self.field_receiver and r.get('run_id') is not None:
-            serial = self._vehicle_serials([r]).get(r['run_id'])
-            pairs.append(['PLC 流水号', '', serial])
+        if automatic and self.field_receiver:
+            pairs.append(['PLC 流水号', '', self.field_session_serial])
         self._fill_table(self.tb_radar, pairs)
         for column in (1, 2):
             if self.tb_radar.cellWidget(0, column) is None:
                 self.tb_radar.setCellWidget(0, column, CornerCoordinatesGrid(self.tb_radar))
+        if self.field_receiver and automatic:
+            for column in (1, 2):
+                self.tb_radar.cellWidget(0, column).set_slot_count(8 if self._display_board == 'high_low' else 4)
         corner_ids = display.get('corner_ids') or stored_result.get('corner_ids')
         self.tb_radar.cellWidget(0, 1).set_points(corners, corner_ids)
         self.tb_radar.cellWidget(0, 2).set_points(reference.get('corner_points_xyz_mm') or [], reference.get('corner_ids'))
@@ -1847,9 +2315,12 @@ class MainWindow(QMainWindow):
             self.tb_board.resizeRowsToContents()
 
         # 海康：主图按对应流程/Pn显示，二维识别不冒充三维坐标。
-        hik_rows = self.db.fetch('hik_photo',order='photo_id')
-        pallet_rows = self.db.fetch('pallet_task',order='pallet_id')
+        hik_rows = self._display_rows('hik_photo',order='photo_id')
+        pallet_rows = self._display_rows('pallet_task',order='pallet_id')
         self._active_reference = reference
+        newest_hik = max(hik_rows, key=lambda row: row.get('photo_id') or 0, default={})
+        self._overview_corner = f"P{newest_hik['corner_no']}" if newest_hik.get('corner_no') else None
+        self._overview_pallet = max((p.get('round_no') or 0 for p in pallet_rows), default=0) or None
         self._sync_camera_workspace(hik_rows,pallet_rows)
         self._fill_table(self.tb_hik, [[
             h["corner_no"],
@@ -1879,10 +2350,10 @@ class MainWindow(QMainWindow):
         self._fill_table(self.tb_vert, [[
             f"Run{v['run_id']}-托{v['pallet_id']}",
             v.get("center_deflect_0"), v.get("center_deflect_1"), v.get("captured_at"),
-        ] for v in self.db.fetch("verticality_check", order="check_id")])
+        ] for v in self._display_rows("verticality_check", order="check_id")])
 
         # 下传记录
-        transfers = self.db.fetch("transfer_log", order="transfer_id DESC", limit=120)
+        transfers = self._display_rows("transfer_log", order="transfer_id DESC", limit=120)
         self._fill_table(self.tb_transfer, [[
             t["sent_at"], t["group_code"], t["step_code"],
             "本地留档" if t.get("parse_status") == "仅本地记录" else "发送",
@@ -1894,7 +2365,7 @@ class MainWindow(QMainWindow):
 
         # 梅卡本机与DB200现场比对（偏差现算，不入库）
         try:
-            comparisons = self.db.fetch("mech_db200_compare", order="compare_id DESC", limit=80)
+            comparisons = self._display_rows("mech_db200_compare", order="compare_id DESC", limit=80)
             def _diff(ours, sites):
                 if all(v is not None for v in ours + sites):
                     d = [round(ours[i] - sites[i], 3) for i in range(3)]
@@ -1921,7 +2392,7 @@ class MainWindow(QMainWindow):
 
         # 雷达本机扫描与 DB200 现场雷达的对应关系
         try:
-            links = self.db.fetch("radar_db200_link", order="link_id DESC", limit=80)
+            links = self._display_rows("radar_db200_link", order="link_id DESC", limit=80)
             serials = self._vehicle_serials(links)
             self._fill_table(self.tb_radar_link, [[
                 serials.get(link.get("run_id")), link.get("run_id"), link.get("measure_id"),
@@ -1932,7 +2403,7 @@ class MainWindow(QMainWindow):
 
         # 雷达角点本机 vs DB200 现场（偏差现算，不入库）
         try:
-            radar_cmps = self.db.fetch("radar_db200_compare", order="compare_id DESC", limit=120)
+            radar_cmps = self._display_rows("radar_db200_compare", order="compare_id DESC", limit=120)
             rows = []
             for c in radar_cmps:
                 our = [c.get("our_x"), c.get("our_y"), c.get("our_z")]
@@ -1950,7 +2421,7 @@ class MainWindow(QMainWindow):
 
         # 海康角点本机 vs DB200 拍照结果坐标（偏差现算，不入库）
         try:
-            hik_cmps = self.db.fetch("hik_db200_compare", order="compare_id DESC", limit=120)
+            hik_cmps = self._display_rows("hik_db200_compare", order="compare_id DESC", limit=120)
             serials = self._vehicle_serials(hik_cmps)
             rows = []
             for c in hik_cmps:
@@ -1970,16 +2441,19 @@ class MainWindow(QMainWindow):
 
         # DB200 状态
         rows, history = self.db200.snapshot()
+        if self.field_receiver:
+            rows = self._current_plc_status_rows(rows)
         self._fill_table(self.tb_db200, [[
             r["label"], r["start_flag"], r["done_flag"],
             r["payload"] if self.field_receiver else f"{r['step']} · {r['payload']}"
         ] for r in rows])
         # 梅卡信号链：等车次建立、照片到齐、算法出结果时各自推进，不轮询配对。
-        if self.field_receiver:
+        if self.field_receiver and self._field_listening and not self.replay_mode:
             self._try_register_mech_group()
             self._try_bind_mech_pending()
         if self.field_receiver:
-            status, detail = self.field_receiver.status()
+            status, detail = (self.field_receiver.status() if self._field_listening
+                              else ("停止中" if self._field_stopping else "未监听", ""))
             self.plc_status.setText(status)
             self.plc_status.setToolTip(f"{self.field_receiver.connection_info}\n{detail}".rstrip())
             if detail and self._plc_notice != detail:
