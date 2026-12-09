@@ -243,6 +243,11 @@ CREATE_SQL = {
 
 EXTENSION_COLUMNS = {
     "hik_photo": {
+        "sample_key": "CHAR(36) NULL COMMENT 'DB200视觉角点信号sample_key'",
+        "site_result_x": "DOUBLE NULL COMMENT 'DB200拍照结果坐标X(mm)'",
+        "site_result_y": "DOUBLE NULL COMMENT 'DB200拍照结果坐标Y(mm)'",
+        "site_result_z": "DOUBLE NULL COMMENT 'DB200拍照结果坐标Z(mm)'",
+        "site_result_r": "DOUBLE NULL COMMENT 'DB200拍照结果坐标R(度)'",
         "capture_meta_json": "LONGTEXT NULL",
         "capture_image_signature": "CHAR(64) NULL",
         "world_result_json": "LONGTEXT NULL",

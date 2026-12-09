@@ -40,6 +40,29 @@ CAMERA_SYNC_SCRIPTS = {
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".hibag"}
 
 
+def _iter_camera_images(folder, kind):
+    """海康同步保留 YYYYMMDD/类别 相对路径，只把 intensity 里的图当角点图。
+
+    Depth 也是 png，直接 rglob 会把深度预览当角点图预识别，反而错配。
+    梅卡仍按原来的单层目录扫。
+    """
+    path = Path(folder)
+    if not path.is_dir():
+        return
+    if kind == "hik":
+        for file in path.rglob("*"):
+            if not file.is_file() or file.suffix.lower() not in IMAGE_SUFFIXES:
+                continue
+            folders = {part.casefold() for part in file.relative_to(path).parts[:-1]}
+            if "intensity" not in folders:
+                continue
+            yield file
+    else:
+        for file in path.iterdir():
+            if file.is_file() and file.suffix.lower() in IMAGE_SUFFIXES:
+                yield file
+
+
 class LidarMonitor(QObject):
     """扫描本地目录，发现新数据发信号；现场模式额外拉 SMB 共享目录。"""
 
@@ -78,6 +101,7 @@ class LidarMonitor(QObject):
         # 避免把本地残留/别处来的 PCD 错绑到当前信号。
         self.radar_signal_mode = False
         self.mech_signal_mode = False
+        self.hik_signal_mode = False
         self._radar_expect_pcd = False
         self.radarPlcSignal.connect(self._queue_radar_signal)
         self.radarFetched.connect(self._on_radar_fetched)
@@ -91,7 +115,10 @@ class LidarMonitor(QObject):
     def start(self) -> None:
         # 启动时只考虑最新既有点云；其余历史文件留给手动选择。
         self._intake.prime(self._existing(MONITOR_PCD_DIRS, {".pcd"}))
-        self._seen_images = self._existing(MONITOR_IMAGE_DIRS, IMAGE_SUFFIXES)
+        self._seen_images = (
+            self._existing([MONITOR_IMAGE_DIRS[0]], IMAGE_SUFFIXES, camera_kind="hik")
+            | self._existing([MONITOR_IMAGE_DIRS[1]], IMAGE_SUFFIXES, camera_kind="mech")
+        )
         # 与原程序一致：ITL→PCD 后台转换常驻，不受算法自动运行开关影响。
         try:
             from lidar.itl_conversion_service import ItlConversionWatcher
@@ -133,11 +160,15 @@ class LidarMonitor(QObject):
 
     # ------------------------------------------------------------------ 扫描
     @staticmethod
-    def _existing(dirs, suffixes: set[str]) -> set[str]:
+    def _existing(dirs, suffixes: set[str], *, camera_kind: str | None = None) -> set[str]:
         found: set[str] = set()
         for folder in dirs:
             path = Path(folder)
             if not path.is_dir():
+                continue
+            if camera_kind is not None:
+                for file in _iter_camera_images(path, camera_kind):
+                    found.add(str(file.resolve()))
                 continue
             for file in path.iterdir():
                 if file.is_file() and file.suffix.lower() in suffixes:
@@ -248,15 +279,10 @@ class LidarMonitor(QObject):
             if automatic:self._intake.finished(file,success=consumed)
 
     def _poll_images(self) -> None:
-        kinds = ("hik", "mech", "hik", "mech")
-        for folder, kind in zip(MONITOR_IMAGE_DIRS, kinds):
-            path = Path(folder)
-            if not path.is_dir():
-                continue
-            for file in sorted(path.iterdir()):
-                if not file.is_file() or file.suffix.lower() not in IMAGE_SUFFIXES:
+        for folder, kind in ((MONITOR_IMAGE_DIRS[0], "hik"), (MONITOR_IMAGE_DIRS[1], "mech")):
+            for file in sorted(_iter_camera_images(folder, kind)):
+                if kind != "hik" and file.suffix.lower() == ".hibag":
                     continue
-                if kind!='hik' and file.suffix.lower()=='.hibag':continue
                 key = str(file.resolve())
                 if key in self._seen_images:
                     continue
@@ -272,9 +298,13 @@ class LidarMonitor(QObject):
         实时转发到界面日志（现场能看见扫到/拷到哪个文件）。脚本默认路径是
         现场实测过的；config 里配了 JUSHEN_HIK_SHARE / JUSHEN_MECH_SHARE 则覆盖。
         """
-        tasks = [("hik", CAMERA_HIK_SHARE, MONITOR_IMAGE_DIRS[0])]
-        # 现场梅卡照片改由叉取信号触发单次拉取，常驻轮询会提前把文件搬过来，
-        # 破坏"信号亲自带文件"的一一对应关系，所以现场模式不再启动它。
+        tasks = []
+        # 现场两台相机都改由 PLC 信号触发单次拉取：常驻轮询会提前把文件搬过来，
+        # 破坏"信号齐了才拉最新一组"的一一对应关系，所以现场模式都不启动。
+        if not self.hik_signal_mode:
+            tasks.append(("hik", CAMERA_HIK_SHARE, MONITOR_IMAGE_DIRS[0]))
+        else:
+            self.monitorLog.emit('[海康] 常驻照片轮询已关闭，等待整车角点信号触发拉取')
         if not self.mech_signal_mode:
             tasks.append(("mech", CAMERA_MECH_SHARE, MONITOR_IMAGE_DIRS[1]))
         else:

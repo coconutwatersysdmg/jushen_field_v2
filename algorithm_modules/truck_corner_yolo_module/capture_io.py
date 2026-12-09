@@ -1,5 +1,6 @@
 """Read grouped field exports without treating a colored depth preview as metric depth."""
 from pathlib import Path
+import json
 import numpy as np
 
 
@@ -71,6 +72,47 @@ def load_organized_ply(path,grid_shape):
     return xyz.reshape(height,width,3)
 
 
+def load_xyz_map_json(path, shape=None):
+    """现场 XYZ 导出：JSON 按坐标网格解析；图片/其他格式返回 None 不报错。
+
+    2026-12-09 现场截图确认 XYZ 目录里是彩色图片（有缩略图），不是 JSON。
+    图片只留作配套文件存路径，不参与几何计算；世界坐标改用 Depth+PLY 或
+    手眼标定换算。只有 .json / 无后缀且能解析成 JSON 的才当坐标图。
+    """
+    path = Path(path)
+    if path.suffix.lower() not in ('', '.json', '.txt'):
+        return None
+    try:
+        raw=json.loads(path.read_text(encoding='utf-8-sig'))
+    except (ValueError, UnicodeDecodeError, OSError):
+        return None
+    data=raw
+    shape=None
+    if isinstance(raw,dict):
+        shape=raw.get('shape') or raw.get('resolution') or shape
+        for key in ('xyz_map','xyz','data','points','vertices'):
+            if key in raw:
+                data=raw[key]
+                break
+        else:
+            raise ValueError('XYZ JSON 缺少坐标数组字段（xyz_map/xyz/data/points/vertices）')
+    xyz=np.asarray(data,dtype=float)
+    if xyz.ndim==1:
+        if xyz.size%3:raise ValueError('XYZ JSON 一维数组长度不是 3 的倍数')
+        xyz=xyz.reshape(-1,3)
+    if xyz.ndim!=3 or xyz.shape[-1]!=3:
+        if shape and xyz.ndim==2 and xyz.shape[-1]==3:
+            height,width=map(int,shape[:2])
+            if xyz.shape[0]==height*width:
+                xyz=xyz.reshape(height,width,3)
+        elif shape and xyz.ndim==1 and xyz.size==int(shape[0])*int(shape[1])*3:
+            height,width=map(int,shape[:2])
+            xyz=xyz.reshape(height,width,3)
+        else:
+            raise ValueError('XYZ JSON 无法还原为按像素索引的 (高,宽,3) 网格')
+    return xyz
+
+
 def load_capture_geometry(capture):
     depth=capture.get('depth');preview=False;shape=capture.get('pointcloud_grid_shape')
     if capture.get('depth_path'):
@@ -81,6 +123,8 @@ def load_capture_geometry(capture):
         if depth.ndim not in (2,3):raise ValueError('深度图维度无效')
         shape=tuple(depth.shape[:2]);preview=depth.ndim!=2 or depth.dtype==np.uint8
     xyz=capture.get('xyz_map')
+    if xyz is None and capture.get('xyz_map_path'):
+        xyz=load_xyz_map_json(capture['xyz_map_path'],shape)  # 图片返回 None，继续走 PLY/Depth
     cloud=capture.get('pointcloud_path')
     if xyz is None and cloud:
         cloud=Path(cloud)

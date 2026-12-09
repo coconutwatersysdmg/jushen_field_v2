@@ -353,3 +353,113 @@ def _under(path: Path, folder: Path) -> bool:
     except ValueError:
         return False
 
+
+def _hik_group_modules():
+    """延迟导入项目内的海康配组纯函数（只依赖标准库），保持单一真源。"""
+    import sys
+    root = Path(__file__).resolve().parents[1]
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+    from services import hik_corner_groups as hik
+    return hik
+
+
+def _copy_one(source_file: Path, root: Path, dest: Path, sig=None) -> bool:
+    """原子拷一个文件；本地已存在直接返回 True，失败返回 False。"""
+    rel = str(source_file.relative_to(root))
+    target = dest / rel
+    if target.exists():
+        return True
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.parent / f'.fetch-{os.getpid()}-{target.name}.part'
+    try:
+        shutil.copy2(source_file, tmp)
+        if sig is not None and signature(source_file) != sig:
+            tmp.unlink(missing_ok=True)
+            return False
+        os.replace(tmp, target)
+    except OSError as exc:
+        tmp.unlink(missing_ok=True)
+        log(f"  拷贝失败：{rel}（{exc}）")
+        return False
+    log(f"  已拉取：{rel}")
+    return True
+
+
+def pull_latest_groups_hik(*, host: str, user: str, password: str, source: str,
+                           dest: Path, count: int, stable_s: float = 1.0,
+                           gap_s: float = 10.0) -> None:
+    """整车信号齐后单次拉取：取工控机上最新 count 组海康角点照片。
+
+    一组 = 秒级 stamp 相近（间隔<=gap_s）的 intensity / Depth / PLY / XYZ。
+    intensity+Depth+XYZ 先拷完就打印 HIK_GROUPS_READY，界面立即登记并开算；
+    PLY（现场单个约 243MB）随后在同一进程后台继续拷，拉完打印 PLY_DONE，不挡主流程。
+    本地已有的 stamp 组跳过，防止把上一车的照片重复绑到本车。
+    """
+    root = Path(source)
+    dest = Path(dest)
+    dest.mkdir(parents=True, exist_ok=True)
+    if not auth(host, user, password, source):
+        log("认证没通过，已停止拉取。")
+        raise SystemExit(1)
+    if not root.is_dir():
+        log(f"源目录打不开：{source}")
+        raise SystemExit(1)
+
+    hik = _hik_group_modules()
+    files = _all_files(root)
+    groups = hik.group_captures(files, gap_s=gap_s)
+    local = _all_files(dest) if dest.is_dir() else []
+    have = {str(p.relative_to(dest)) for p in local}
+
+    fresh = []
+    for group in groups:
+        if not group['intensity']:
+            continue
+        rel = str(Path(group['intensity'][0]).relative_to(root))
+        if rel in have:
+            continue
+        fresh.append(group)
+    if len(fresh) < count:
+        log(f'NOT_ENOUGH_GROUPS：需要 {count} 组，工控机上只有 {len(fresh)} 组未拉过的新组')
+        return
+    selected = fresh[-count:]
+    log(f"选定最新 {len(selected)} 组：{[g['stamp'] for g in selected]}")
+
+    quick = [Path(p) for group in selected
+             for kind in ('intensity', 'depth', 'xyz') for p in group[kind]]
+    signatures: dict[Path, tuple[int, int]] = {}
+    for attempt in range(5):
+        signatures = {p: signature(p) for p in quick}
+        if stable_s <= 0:
+            break
+        time.sleep(stable_s)
+        if all(signature(p) == sig for p, sig in signatures.items()):
+            break
+        log("照片组还在写入，重新等待...")
+    else:
+        log("NOT_ENOUGH_GROUPS：照片组持续变化，未拷贝")
+        return
+    for p in quick:
+        _copy_one(p, root, dest, signatures.get(p))
+    if not all((dest / p.relative_to(root)).exists() for p in quick):
+        log("NOT_ENOUGH_GROUPS：快速三件套未能全部落地")
+        return
+
+    manifest = []
+    for group in selected:
+        # PLY 也带相对路径：后台落地后算法能找到；登记时若还没落地会按 Depth 降级。
+        paths = [str(Path(p).relative_to(root))
+                 for kind in ('intensity', 'depth', 'xyz', 'ply') for p in group[kind]]
+        manifest.append(group['stamp'] + '|' + ','.join(paths))
+    log('HIK_GROUPS_READY:' + str(len(selected)) + '|' + ';'.join(manifest))
+
+    plies = [Path(p) for group in selected for p in group['ply']]
+    if not plies:
+        log("PLY_DONE：工控机本批没有 PLY 文件")
+        return
+    log(f"后台拉取 {len(plies)} 个 PLY（现场单个约 243MB），不挡登记与计算...")
+    for p in plies:
+        _copy_one(p, root, dest)
+    log('PLY_DONE')
+

@@ -71,8 +71,33 @@ class FakeMonitor(QObject):
 
 
 class FakeDB:
-    def __init__(self): self.tables = {}
+    def __init__(self):
+        self.tables = {}
+        self.corner_rows = []
+
     def fetch(self, table, **kwargs): return self.tables.get(table, [])
+
+    def insert(self, table, values):
+        rows = self.tables.setdefault(table, [])
+        row = dict(values)
+        primary = ('photo_id' if table == 'hik_photo' else
+                   'pallet_id' if table == 'pallet_task' else 'id')
+        row[primary] = len(rows) + 1
+        rows.append(row)
+        return row[primary]
+
+    def update(self, table, key, value, fields):
+        for row in self.tables.get(table, []):
+            if row.get(key) == value:
+                row.update(fields)
+                return 1
+        return 0
+
+    def _run_sql(self, sql, params=None, fetch=False):
+        if 'plc_db200_corner_send' in sql and fetch:
+            key = str((params or ())[0])
+            return [dict(row) for row in self.corner_rows if str(row.get('sample_key')) == key]
+        return []
 
 
 
@@ -135,6 +160,81 @@ class NativeLayoutTests(unittest.TestCase):
         self.assertTrue(window.btn_ack.isHidden())
         self.assertTrue(window.rb_auto.isHidden())
         self.assertEqual(window.tb_db200.item(0, 1).text(), "---")
+
+    def test_hik_signals_batch_register_corners_with_db200_pose(self):
+        """信号齐→单次拉取落地→按到达顺序配 P1..P4，坐标取 DB200。"""
+        import ui as ui_module
+        from datetime import datetime, timedelta
+
+        window = self.window()
+        window.cb_corner.setCurrentText('4')
+        window.engine.running = True          # 现场流程在跑，才有当前车次
+        window.engine.current_run_id = 7
+        keys = [f'hik-{i}' for i in range(1, 5)]
+        for index, key in enumerate(keys, 1):
+            self.db.corner_rows.append({
+                'sample_key': key,
+                'received_at': datetime(2026, 12, 9, 11, 15, 6) + timedelta(seconds=index * 20),
+                '拍照位坐标X': 1000.0 + index, '拍照位坐标Y': 2000.0,
+                '拍照位坐标Z': 3000.0, '拍照位坐标R': 90.0,
+                '拍照结果坐标X': 4000.0 + index, '拍照结果坐标Y': 5000.0,
+                '拍照结果坐标Z': 6000.0, '拍照结果坐标R': 0.0,
+            })
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / '20261209' / 'intensity').mkdir(parents=True)
+            for i in range(1, 5):
+                (root / '20261209' / 'intensity' / f'P{i}.png').write_bytes(b'fakepng')
+            with patch.object(ui_module, 'MONITOR_IMAGE_DIRS', (root, root)):
+                for key in keys:
+                    window._on_db200_signal('视觉角点send', key, '2026-12-09 11:15:06')
+                self.assertEqual(len(window._hik_signals), 4)
+                # 模拟"工控机拉回 4 组"的脚本输出：stamp|相对路径,... 用 ; 分隔
+                body = ';'.join(
+                    f'20261209_11150{i}|20261209/intensity/P{i}.png,20261209/Depth/P{i}.png,'
+                    f'20261209/PLY/P{i}.ply,20261209/XYZ/P{i}.png'
+                    for i in range(1, 5))
+                window._on_hik_group_ready(body)   # 解析 → hikBatchReady → 登记
+        rows = self.db.tables['hik_photo']
+        self.assertEqual(len(rows), 4)
+        self.assertEqual([row['corner_no'] for row in rows], [1, 2, 3, 4])
+        self.assertEqual([row['sample_key'] for row in rows], keys)
+        self.assertAlmostEqual(rows[0]['capture_x'], 1001.0)
+        self.assertAlmostEqual(rows[0]['site_result_x'], 4001.0)
+        self.assertEqual(window._hik_signals, [])
+        self.assertFalse(window._hik_batch_busy)
+        meta = json.loads(rows[0]['capture_meta_json'])
+        self.assertTrue(meta['pointcloud_path'].endswith('P1.ply'))
+        self.assertTrue(meta['xyz_map_path'].endswith('P1.png'))
+
+    def test_hik_run_id_never_falls_back_to_latest_vehicle_run(self):
+        """没有当前车次时不猜车次号：不登记任何角点。"""
+        from datetime import datetime
+        window = self.window()
+        window.cb_corner.setCurrentText('4')
+        window.engine.running = False          # 流程没在跑
+        self.db.tables['vehicle_run'] = [{'run_id': 99}]   # 库里有历史车次，但不能拿它顶
+        self.assertIsNone(window._current_run_id())
+        keys = [f'hik-{i}' for i in range(1, 5)]
+        pairs = list(zip([(k, '2026-12-09 11:15:06') for k in keys],
+                         [dict(stamp=f'20261209_11150{i}', stamps=[f'20261209_11150{i}'],
+                               intensity=[f'/tmp/P{i}.png'], depth=[], ply=[], xyz=[])
+                          for i in range(1, 5)]))
+        window._on_hik_batch_ready(pairs)
+        self.assertEqual(self.db.tables.get('hik_photo', []), [])
+
+    def test_hik_expected_count_reads_db200_board_flag(self):
+        """板型从本车雷达绑定信号读：高低板=8，平板=4。"""
+        window = self.window()
+        window.engine.running = True
+        window.engine.current_run_id = 7
+        self.db._run_sql = lambda sql, params=None, fetch=False: (
+            [{'高低板车标志': 1}] if fetch else [])   # radar_send 子查询命中
+        self.assertEqual(window._hik_expected_count(), 8)
+        self.db._run_sql = lambda sql, params=None, fetch=False: (
+            [{'高低板车标志': 0}] if fetch else [])
+        self.assertEqual(window._hik_expected_count(), 4)
 
     def test_automatic_and_demo_have_separate_pages_and_ram_clouds(self):
         from lidar_workspace import LidarWorkspace

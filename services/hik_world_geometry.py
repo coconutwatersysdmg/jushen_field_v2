@@ -67,7 +67,7 @@ class HikWorldGeometry:
         from services.camera_pose_runtime import image_signature
         meta=self.capture_meta(record);parts=dict(profile=self.profile(),meta=meta,pose=[record.get(f'capture_{axis}') for axis in 'xyzr'])
         files={}
-        for key in ('hibag_path','depth_path','pointcloud_path','registration'):
+        for key in ('hibag_path','depth_path','pointcloud_path','xyz_map_path','registration'):
             path=meta.get(key)
             if isinstance(path,str):
                 try:files[key]=image_signature(path)

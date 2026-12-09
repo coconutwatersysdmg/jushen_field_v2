@@ -136,10 +136,15 @@ def _point_cell(text: str) -> QTableWidgetItem:
 
 
 class MainWindow(QMainWindow):
-    # 接收线程只发信号，梅卡拉文件/配对都在界面线程做。
+    # 接收线程只发信号，各相机拉文件/配对都在界面线程做。
     mechPlcSignal = Signal(str, str)
     mechGroupReady = Signal(str, str)
     mechFetchFailed = Signal()
+    # 海康按整车攒角点信号：静默期到了触发单次拉取，拉完一次性登记整车角点。
+    hikPlcSignal = Signal(str, str)
+    hikGroupReady = Signal(object)     # 拉取脚本输出 HIK_GROUPS_READY 后的组列表
+    hikFetchFailed = Signal()          # 没拉到新组，重试
+    hikBatchReady = Signal(object)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -159,6 +164,7 @@ class MainWindow(QMainWindow):
         # 现场接 DB200 时才启用信号门控；模拟模式仍按文件落地自动算。
         self.monitor.radar_signal_mode = bool(self.field_receiver)
         self.monitor.mech_signal_mode = bool(self.field_receiver)
+        self.monitor.hik_signal_mode = bool(self.field_receiver)
         self.latest_pcd = ""
         self.latest_camera = ""
         self._latest_auto_result = {}; self._latest_auto_path = ""
@@ -174,6 +180,24 @@ class MainWindow(QMainWindow):
         self._mech_slot_run: int | None = None
         self._mech_slot = 0                          # 1右 1左 2右 2左 …
         self._mech_wait_logged = False
+        # 海康独立信号通道：一个信号=一个角点，整车拍完再统一登记/计算。
+        self._hik_signals: list[tuple[str, str]] = []
+        self._hik_batch_timer = QTimer(self)       # 攒够角点数后的短确认
+        self._hik_batch_timer.setSingleShot(True)
+        self._hik_batch_timer.setInterval(5000)
+        self._hik_batch_timer.timeout.connect(self._on_hik_quiet)
+        self._hik_quiet_timer = QTimer(self)       # 角点数不足时的长静默兜底
+        self._hik_quiet_timer.setSingleShot(True)
+        self._hik_quiet_timer.setInterval(60000)
+        self._hik_quiet_timer.timeout.connect(self._on_hik_quiet)
+        self._hik_batch_busy = False
+        self._hik_fetch_process = None
+        self._hik_fetch_retries = 0
+        self._hik_batch_count: int | None = None      # 本车角点数，触发时锁定，重试不再重算
+        self._hik_pending_pairs = None                # 拉到组但车次还没建立时暂存，绝不重拉
+        self._hik_pending_timer = QTimer(self)        # 等车次建立后直接登记这批组
+        self._hik_pending_timer.setInterval(3000)
+        self._hik_pending_timer.timeout.connect(self._flush_hik_pending)
         self._last_radar_link_ts = 0.0
         self._radar_link_warning = ""
         self.monitor.workflow_id_provider = lambda: (self.engine.current_run_id if self.engine.running else None)
@@ -536,6 +560,10 @@ class MainWindow(QMainWindow):
         self.mechPlcSignal.connect(self._queue_mech_signal)
         self.mechGroupReady.connect(self._on_mech_group_ready)
         self.mechFetchFailed.connect(self._on_mech_fetch_failed)
+        self.hikPlcSignal.connect(self._queue_hik_signal)
+        self.hikGroupReady.connect(self._on_hik_group_ready)
+        self.hikFetchFailed.connect(self._on_hik_fetch_failed)
+        self.hikBatchReady.connect(self._on_hik_batch_ready)
         self.monitor.monitorLog.connect(self._log)
         self.log_toggle.toggled.connect(self._on_log_toggled)
         self._mode_changed()
@@ -598,6 +626,8 @@ class MainWindow(QMainWindow):
             self.monitor.on_plc_radar_signal(sample_key, received_at)
         elif area == "视觉引导叉取send":
             self.mechPlcSignal.emit(str(sample_key), str(received_at))
+        elif area == "视觉角点send":
+            self.hikPlcSignal.emit(str(sample_key), str(received_at))
 
     def _on_radar_ready(self, path: str, result: dict) -> None:
         # A previous automatic job may finish after a newer file has queued.
@@ -915,6 +945,212 @@ class MainWindow(QMainWindow):
         except Exception as exc:self._log(f'[相机] 像素结果保存失败：{exc}')
         self._try_bind_mech_pending()
 
+    # ------------------------------------------------------- 海康角点信号通道
+    def _hik_expected_count(self) -> int:
+        """每车角点个数 = 雷达原始板型：高低板 8、平板 4（现场实测 0/1）。
+
+        取本车 run_id 对应的雷达绑定信号里的板型，不猜"最新一条"。
+        取不到就退回界面角点数选择，并记录日志。
+        """
+        run_id = self._current_run_id()
+        if run_id is not None:
+            try:
+                rows = self.db._run_sql(
+                    "SELECT `高低板车标志` FROM `plc_db200_radar_send` "
+                    "WHERE `sample_key`=(SELECT `sample_key` FROM `radar_db200_link` "
+                    "WHERE `run_id`=%s ORDER BY `link_id` DESC LIMIT 1) LIMIT 1",
+                    (int(run_id),), fetch=True)
+                if rows and rows[0].get('高低板车标志') is not None:
+                    return 8 if int(rows[0]['高低板车标志']) else 4
+            except Exception:
+                pass
+        board = self._latest_auto_result or {}
+        flag = board.get('is_high_low_board', board.get('high_low_board_flag'))
+        if flag is not None:
+            return 8 if flag else 4
+        try:
+            return int(self.cb_corner.currentText())
+        except (TypeError, ValueError):
+            return 8
+
+    def _current_run_id(self) -> int | None:
+        """车次锚点：只认流程引擎当前车次，不再取数据库最新一条猜。"""
+        return self.engine.current_run_id if self.engine.running else None
+
+    def _queue_hik_signal(self, sample_key, received_at) -> None:
+        """一个上升沿=一个角点；攒够整车角点再一次性登记。"""
+        key = str(sample_key)
+        if any(k == key for k, _ in self._hik_signals):
+            return
+        self._hik_signals.append((key, str(received_at)))
+        self._hik_quiet_timer.start()           # 角点缺失时的兜底
+        if len(self._hik_signals) >= self._hik_expected_count():
+            self._hik_batch_timer.start()       # 够数后再确认没有第 5/9 个信号
+        self._log(f'[海康] 角点信号 {key[:8]} 已登记（本车 {len(self._hik_signals)} 个），等整车拍完')
+
+    def _on_hik_quiet(self) -> None:
+        """整车拍完：此刻才去工控机单次拉最新 N 组（不再常驻提前拉）。"""
+        if self._hik_batch_busy or not self._hik_signals:
+            return
+        self._hik_batch_timer.stop()
+        self._hik_quiet_timer.stop()
+        self._hik_batch_busy = True
+        self._hik_fetch_retries = 0
+        count = self._hik_expected_count()
+        self._hik_batch_count = count       # 锁定本车角点数，重试期间板型判断变了也不改
+        self._log(f'[海康] 整车 {len(self._hik_signals)} 个角点信号已到齐，去工控机拉最新 {count} 组照片')
+        self._start_hik_group_fetch(count)
+
+    def _start_hik_group_fetch(self, count: int) -> None:
+        """信号齐后单次拉取；现场常驻同步已停，此刻工控机上的最新 N 组就是本车。"""
+        script = Path(__file__).resolve().parent / 'scripts' / 'camera_sync_hik.py'
+        if not script.is_file():
+            self._log(f'[海康] 同步脚本缺失：{script}')
+            self._hik_batch_busy = False
+            return
+        env = os.environ.copy()
+        env['PYTHONIOENCODING'] = 'utf-8'
+        if CAMERA_SHARE_PASSWORD:
+            env.setdefault('HIK_SMB_PASSWORD', CAMERA_SHARE_PASSWORD)
+        command = [sys.executable, '-u', str(script), '--latest-groups', str(count),
+                   '--dest', str(MONITOR_IMAGE_DIRS[0])]
+        if CAMERA_HIK_SHARE:
+            command += ['--source', CAMERA_HIK_SHARE]
+        if CAMERA_SHARE_USER:
+            command += ['--user', CAMERA_SHARE_USER]
+        try:
+            process = subprocess.Popen(
+                command, cwd=str(script.parent.parent), env=env,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, encoding='utf-8', errors='replace', bufsize=1,
+                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        except Exception as exc:
+            self._log(f'[海康] 拉取进程启动失败：{exc}')
+            self._hik_batch_busy = False
+            return
+        self._hik_fetch_process = process
+
+        def read_log():
+            ready = False
+            try:
+                for line in process.stdout:
+                    text = line.rstrip()
+                    self.monitor.monitorLog.emit('[海康共享] ' + text)
+                    if 'HIK_GROUPS_READY:' in text:
+                        body = text.split('HIK_GROUPS_READY:', 1)[1]
+                        self.hikGroupReady.emit(body.strip())
+                        ready = True
+                    elif 'NOT_ENOUGH_GROUPS' in text:
+                        self.hikFetchFailed.emit()
+                        ready = True
+            except Exception as exc:
+                self.monitor.monitorLog.emit(f'[海康共享] 日志读取异常：{exc}')
+            finally:
+                try:
+                    process.stdout.close()
+                except Exception:
+                    pass
+                if not ready:
+                    self.hikFetchFailed.emit()
+
+        threading.Thread(target=read_log, name='hik-group-fetch', daemon=True).start()
+
+    def _on_hik_fetch_failed(self) -> None:
+        """没拉到新组：有限次重试同一信号组，避免一辆车永远卡住。"""
+        self._hik_fetch_retries += 1
+        if self._hik_fetch_retries > 3:
+            self._log(f'[海康] 连续 {self._hik_fetch_retries} 次没拉到新照片组，跳过本车')
+            self._hik_signals.clear()
+            self._hik_batch_busy = False
+            return
+        self._log(f'[海康] 尚未拉到新照片组，3 秒后重试（第 {self._hik_fetch_retries} 次）')
+        count = self._hik_batch_count or self._hik_expected_count()
+        QTimer.singleShot(3000, lambda: self._start_hik_group_fetch(count))
+
+    def _on_hik_group_ready(self, body: str) -> None:
+        """解析脚本输出 stamp|相对路径,...;...，按信号到达顺序配 P1..Pn。"""
+        try:
+            groups = []
+            for chunk in body.split(';'):
+                stamp, _, paths = chunk.partition('|')
+                group = dict(stamp=stamp, stamps=[stamp], intensity=[], depth=[],
+                             ply=[], xyz=[], complete=True)
+                for raw in paths.split(','):
+                    if not raw:
+                        continue
+                    low = raw.casefold()
+                    if '/intensity/' in low or '\\intensity\\' in low:
+                        group['intensity'].append(str(MONITOR_IMAGE_DIRS[0] / raw))
+                    elif '/depth/' in low or '\\depth\\' in low:
+                        group['depth'].append(str(MONITOR_IMAGE_DIRS[0] / raw))
+                    elif '/ply/' in low or '\\ply\\' in low:
+                        group['ply'].append(str(MONITOR_IMAGE_DIRS[0] / raw))
+                    elif '/xyz/' in low or '\\xyz\\' in low:
+                        group['xyz'].append(str(MONITOR_IMAGE_DIRS[0] / raw))
+                groups.append(group)
+            signals = list(self._hik_signals)
+            if len(groups) != len(signals):
+                self._log(f'[海康] 拉到 {len(groups)} 组但收到 {len(signals)} 个信号，数量不符，跳过本车')
+                self._hik_signals.clear()
+                self._hik_batch_busy = False
+                return
+            self._hik_signals.clear()
+            self.hikBatchReady.emit(list(zip(signals, groups)))
+        except Exception as exc:
+            self._log(f'[海康] 拉取结果解析失败：{type(exc).__name__}: {exc}')
+            self._hik_batch_busy = False
+
+    def _on_hik_batch_ready(self, pairs) -> None:
+        """整车角点一次登记：信号顺序=角点顺序，拍照位姿/现场结果取 DB200。"""
+        try:
+            from services.hik_corner_groups import build_capture_meta
+            run_id = self._current_run_id()
+            if run_id is None:
+                # 照片已经拉下来了，绝不能放回队列重拉：脚本按 stamp 去重会跳过这批，
+                # 反而拉到上一车的旧图。原样暂存，等车次一建立就直接登记这批。
+                self._hik_pending_pairs = list(pairs)
+                if not self._hik_pending_timer.isActive():
+                    self._hik_pending_timer.start()
+                self._log('[海康] 照片已配组，但流程引擎没有当前车次；不猜车次、也不重拉，等车次建立后直接登记')
+                return
+            for index, ((key, received), group) in enumerate(pairs, 1):
+                site = self.db._run_sql(
+                    "SELECT `received_at`,`拍照位坐标X`,`拍照位坐标Y`,`拍照位坐标Z`,`拍照位坐标R`,"
+                    "`拍照结果坐标X`,`拍照结果坐标Y`,`拍照结果坐标Z`,`拍照结果坐标R` "
+                    "FROM `plc_db200_corner_send` WHERE `sample_key`=%s LIMIT 1",
+                    (str(key),), fetch=True)
+                site = site[0] if site else {}
+                pose = [site.get(f'拍照位坐标{axis}') for axis in 'XYZR']
+                pose = [float(value) for value in pose] if all(value is not None for value in pose) else None
+                result = [site.get(f'拍照结果坐标{axis}') for axis in 'XYZR']
+                result = [float(value) for value in result] if all(value is not None for value in result) else []
+                photo_id = self.receive_hik_capture(
+                    group['intensity'][0], f'P{index}', run_id=run_id,
+                    capture_pose=pose, captured_at=received or site.get('received_at'),
+                    capture_meta=build_capture_meta(group))
+                fields = {'sample_key': str(key)}
+                fields.update({f'site_result_{axis.lower()}': result[i] for i, axis in enumerate('XYZR') if result})
+                self.db.update('hik_photo', 'photo_id', photo_id, fields)
+                self._log(f'[海康] 信号 {str(key)[:8]} → P{index}（{Path(group["intensity"][0]).name}）')
+            self._log(f'[海康] 整车 {len(pairs)} 个角点已登记，等待像素识别与世界坐标换算')
+        except Exception as exc:
+            self._log(f'[海康] 整车登记失败：{type(exc).__name__}: {exc}')
+        finally:
+            self._hik_batch_busy = False
+
+    def _flush_hik_pending(self) -> None:
+        """车次建立后，把暂存的照片组按原配对直接登记（不再碰工控机）。"""
+        pairs = self._hik_pending_pairs
+        if not pairs:
+            self._hik_pending_timer.stop()
+            return
+        if self._current_run_id() is None:
+            self._log('[海康] 暂存照片组仍在等当前车次，继续等待')
+            return
+        self._hik_pending_pairs = None
+        self._hik_pending_timer.stop()
+        self._on_hik_batch_ready(pairs)
+
     # ------------------------------------------------------- 梅卡信号通道
     def _queue_mech_signal(self, sample_key, received_at) -> None:
         """叉取信号入队（界面线程）；只管梅卡，不挡雷达和海康。"""
@@ -1132,9 +1368,10 @@ class MainWindow(QMainWindow):
                 ['拍照时间',record.get('captured_at')],
                 ['单张耗时',f"{output['elapsed_s']:.2f} 秒" if output.get('elapsed_s') is not None else None],
                 ['流程编号',record.get('run_id')],
-                ['当前标定',workspace.processor.calibration_source() if hasattr(workspace.processor,'calibration_source') else '第二组.mfa']]
+                ['当前标定',workspace.processor.calibration_source() if hasattr(workspace.processor,'calibration_source') else '第二组.mfa'],
+                ['现场角点结果 PLC 坐标','']]
             self._fill_table(table,pairs)
-            for row,column,axes in ((0,1,('X','Y','Z')),(1,1,('X','Y','Z','R'))):
+            for row,column,axes in ((0,1,('X','Y','Z')),(1,1,('X','Y','Z','R')),(8,1,('X','Y','Z','R'))):
                 grid=table.cellWidget(row,column)
                 if grid is None:
                     grid=CornerCoordinatesGrid(table,slot_count=count,axes=axes);table.setCellWidget(row,column,grid)
@@ -1147,8 +1384,11 @@ class MainWindow(QMainWindow):
             poses=[[workspace._bindings.get(name,{}).get(f'capture_{axis}') for axis in 'xyzr'] for name in names]
             table.cellWidget(1,1).set_points(poses,names)
             table.cellWidget(1,1).setToolTip('每个角点照片对应的实际PLC拍照位姿；XYZ：mm，R：度')
+            sites=[[workspace._bindings.get(name,{}).get(f'site_result_{axis}') for axis in 'xyzr'] for name in names]
+            table.cellWidget(8,1).set_points(sites,names)
+            table.cellWidget(8,1).setToolTip('DB200 拍照结果坐标XYZR；与本软件世界坐标逐角点对照')
             table.resizeRowsToContents()
-            for row in (0,1):table.setRowHeight(row,table.cellWidget(row,1).sizeHint().height()+16)
+            for row in (0,1,8):table.setRowHeight(row,table.cellWidget(row,1).sizeHint().height()+16)
             table.item(3,1).setToolTip(path)
             table.item(5,1).setToolTip('所选单张图像的后台处理耗时：读取/解码、YOLO 检测和三维换算；首张含模型加载与初始化，不含排队时间。')
         else:
