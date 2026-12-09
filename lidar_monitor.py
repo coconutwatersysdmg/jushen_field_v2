@@ -12,6 +12,7 @@ import os
 import subprocess
 import sys
 import threading
+from collections import deque
 from pathlib import Path
 from typing import Any
 
@@ -50,6 +51,10 @@ class LidarMonitor(QObject):
     cameraImageReady = Signal(str, str)    # 图片路径, 'hik' / 'mech'
     monitorLog = Signal(str)
 
+    # PLC 雷达信号到达：sample_key, received_at(文本)。接收线程只发信号，不碰界面。
+    radarPlcSignal = Signal(str, str)
+    radarFetched = Signal(str, bool)   # sample_key, 是否拉到文件（拉取线程回传）
+
     def __init__(self, db: Database, parent=None):
         super().__init__(parent)
         self.db = db
@@ -64,6 +69,17 @@ class LidarMonitor(QObject):
         self._futures = {}
         self._jobs_lock = threading.RLock()
         self._itl_watcher = None
+        # PLC 信号驱动：待处理信号队列 + 当前正在拉/算的信号（一次一辆车）
+        self._radar_signal_queue: deque[tuple[str, str]] = deque()
+        self._radar_active_key: str | None = None
+        self._radar_received_at: str = ""
+        self._radar_fetch_process = None
+        # 现场信号模式：只有信号触发拉到文件后才允许自动算法提交，
+        # 避免把本地残留/别处来的 PCD 错绑到当前信号。
+        self.radar_signal_mode = False
+        self._radar_expect_pcd = False
+        self.radarPlcSignal.connect(self._queue_radar_signal)
+        self.radarFetched.connect(self._on_radar_fetched)
         self.timer = QTimer(self)
         self.timer.setInterval(700)
         self.timer.timeout.connect(self.poll)
@@ -87,12 +103,11 @@ class LidarMonitor(QObject):
             self.monitorLog.emit("[雷达] ITL→PCD 自动转换已启动（同原程序）")
         except Exception as exc:
             self.monitorLog.emit(f"[雷达] ITL→PCD 自动转换启动失败：{exc}")
-        if RADAR_SYNC_ENABLED:
-            self._start_sync_script()
+        # 共享目录拉取改为 PLC 信号触发：收到雷达上升沿才拉一次最新 ITL，
+        # 不再常驻轮询（原 _start_sync_script 停用）。
         self._start_camera_sync()
         self.timer.start()
-        mode = "自动：共享目录拉取及本地监听" if RADAR_SYNC_ENABLED else "本地监听：共享拉取已关闭"
-        self.monitorLog.emit(f"[文件夹监控] {mode}；新数据后台接收、处理并更新对应页面")
+        self.monitorLog.emit("[文件夹监控] 雷达 ITL 改为 PLC 信号触发拉取；相机共享实时拉取 + 本地监听运行中")
         self.monitorLog.emit(f"[雷达] ITL 保存：{RADAR_ITL_DIR}；PCD 保存：{RADAR_PCD_DIR}")
 
     def stop(self) -> None:
@@ -110,7 +125,7 @@ class LidarMonitor(QObject):
                     self.records.fail(job, '软件关闭，任务尚未开始，可重新处理')
                     self._intake.finished(job['pcd_path'],success=False)
         self._pool.shutdown(wait=False,cancel_futures=True)
-        processes = ([self._sync_process] if self._sync_process else []) + self._camera_sync_processes
+        processes = ([self._radar_fetch_process] if self._radar_fetch_process else []) + self._camera_sync_processes
         for proc in processes:
             if proc and proc.poll() is None:
                 proc.terminate()
@@ -138,7 +153,10 @@ class LidarMonitor(QObject):
     def _poll_pcd(self) -> None:
         paths=self._existing(MONITOR_PCD_DIRS,{'.pcd'})
         ready=self._intake.ready(paths)
-        if RADAR_AUTO_ALGORITHM and not self._stopping.is_set():
+        auto_allowed = RADAR_AUTO_ALGORITHM and not self._stopping.is_set()
+        if self.radar_signal_mode and not self._radar_expect_pcd:
+            auto_allowed = False   # 现场：没有拉到信号对应的新 ITL 前不提交，防止错绑
+        if auto_allowed:
             for file in ready:
                 self._intake.started(file)
                 try:self._submit(file,source_mode='automatic')
@@ -200,6 +218,9 @@ class LidarMonitor(QObject):
                 self.records.complete(job,result);consumed=True
                 result['persisted']=True
             else:result['persisted']=False
+            if automatic:
+                # 算完当场绑定 PLC 信号与本次测量（成功/部分成功都写对应关系）
+                self._bind_radar_result(result)
             if not self._stopping.is_set():
                 self.monitorLog.emit(f"[雷达] {'已保存记录 '+str(job['measure_id']) if automatic else '手动演示完成（未保存）'}：{file.name}，{len(result.get('corner_points_xyz_mm') or [])} 角点")
                 signal.emit(str(file.resolve()),result)
@@ -213,6 +234,10 @@ class LidarMonitor(QObject):
             if automatic:
                 try:self.records.fail(job,message)
                 except Exception as store_error:message+=f'；失败记录保存异常：{store_error}'
+            if automatic:
+                self._bind_radar_result(dict(lidar_measure_id=job['measure_id'],
+                                             workflow_run_id=job.get('run_id'),
+                                             scan_time=job.get('scan_time')))
             if not self._stopping.is_set():
                 self.monitorLog.emit(f"[雷达] 处理失败：{file.name}：{message}")
                 signal.emit(str(file.resolve()),dict(success=False,error=message,message=message,
@@ -297,37 +322,108 @@ class LidarMonitor(QObject):
             except Exception as exc:
                 self.monitorLog.emit(f"[相机] {label}共享拉取启动失败：{exc}")
 
-    def _start_sync_script(self) -> None:
+    def on_plc_radar_signal(self, sample_key: str, received_at) -> None:
+        """DB200 雷达上升沿写库成功后由界面线程调用：登记信号并排队处理。"""
+        from services.radar_db200_link import _fmt, _dt
+        at = _fmt(_dt(received_at)) if _dt(received_at) else str(received_at)
+        self.radarPlcSignal.emit(str(sample_key), at)
+
+    def _queue_radar_signal(self, sample_key: str, received_at: str) -> None:
+        """信号入队（界面线程）；一次只处理一辆车，其余排队。"""
+        if any(key == sample_key for key, _ in self._radar_signal_queue):
+            return
+        if self._radar_active_key == sample_key:
+            return
+        self._radar_signal_queue.append((sample_key, received_at))
+        self.monitorLog.emit(
+            f"[雷达] PLC 信号 {sample_key[:8]} 已登记，等待拉取最新 ITL（队列 {len(self._radar_signal_queue)}）")
+        self._pump_radar_signals()
+
+    def _pump_radar_signals(self) -> None:
+        """空闲时取一个信号，触发一次最新 ITL 拉取。"""
+        if self._radar_active_key is not None or not self._radar_signal_queue:
+            return
+        if RADAR_AUTO_ALGORITHM is False:
+            self.monitorLog.emit('[雷达] 自动算法已关闭，信号仅登记不拉取')
+            return
+        key, received = self._radar_signal_queue.popleft()
+        self._radar_active_key = key
+        self._radar_received_at = received
+        self._radar_expect_pcd = False
         try:
             cfg = json.loads(LIDAR_CONFIG.read_text(encoding="utf-8"))
-            if not cfg.get('enabled',True):
-                self.monitorLog.emit('[雷达] 配置已关闭共享拉取；本地监听及手动处理仍可用')
-                return
+            if not cfg.get('enabled', True):
+                raise RuntimeError('lidar_pipeline.json 已关闭共享拉取')
             command = [
                 "powershell.exe", "-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass",
                 "-File", str(LIDAR_SCRIPT), "-SourcePath", str(cfg["source_share"]),
                 "-DestinationPath", str(RADAR_ITL_DIR),
-                "-IntervalSeconds", str(max(1, int(cfg.get("poll_seconds", 10)))),
-                "-StableSeconds", str(max(0, int(cfg.get("stable_seconds", 3)))),
+                "-MaxScans", "1", "-LatestOne",
             ]
-            command += ['-SyncExisting'] if cfg.get('sync_existing',False) else ['-LatestOnlyOnStart']
-            self._sync_process = subprocess.Popen(
+            process = subprocess.Popen(
                 command, cwd=str(LIDAR_SCRIPT.parent.parent),
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=True, encoding='utf-8', errors='replace',
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
-            process=self._sync_process
+            self._radar_fetch_process = process
             def read_log():
+                pulled = False
                 try:
                     for line in process.stdout:
-                        if self._stopping.is_set():break
-                        self.monitorLog.emit('[共享接收] '+line.rstrip())
-                finally:process.stdout.close()
-            threading.Thread(target=read_log,name='lidar-sync-output',daemon=True).start()
-            self.monitorLog.emit(f"[雷达] 共享目录拉取已启动：{cfg['source_share']}")
+                        if self._stopping.is_set():
+                            break
+                        text = line.rstrip()
+                        if 'COPIED:' in text or 'Copying:' in text:
+                            pulled = True
+                        self.monitorLog.emit('[雷达共享] ' + text)
+                except Exception as exc:
+                    self.monitorLog.emit(f'[雷达共享] 日志读取异常：{exc}')
+                finally:
+                    try:
+                        process.stdout.close()
+                    except Exception:
+                        pass
+                    self.radarFetched.emit(sample_key, pulled)
+            threading.Thread(target=read_log, name='radar-signal-pull', daemon=True).start()
+            self.monitorLog.emit(
+                f"[雷达] 信号 {key[:8]} → 工控机拉取最新 ITL（received {received}）")
         except Exception as exc:
-            self.monitorLog.emit(f"[雷达] 共享目录拉取启动失败：{exc}")
+            self.monitorLog.emit(f"[雷达] 信号 {key[:8]} 拉取启动失败：{exc}")
+            self._radar_active_key = None
+            self._pump_radar_signals()
+
+    def _on_radar_fetched(self, sample_key: str, pulled: bool) -> None:
+        """单次拉取结束：拉到文件则等 ITL→PCD→算法链路，没拉到就放行下一个信号。"""
+        if self._radar_active_key != sample_key:
+            return
+        if not pulled:
+            self.monitorLog.emit(
+                f"[雷达] 信号 {sample_key[:8]}：共享目录没有可拉的新 ITL/PCD，跳过该信号")
+            self._radar_active_key = None
+            self._pump_radar_signals()
+        else:
+            self._radar_expect_pcd = True
+            self.monitorLog.emit(
+                f"[雷达] 信号 {sample_key[:8]}：已拉到最新 ITL，等待转 PCD 并计算后写入对应关系")
+
+    def _bind_radar_result(self, result: dict) -> None:
+        """算法完成后把当前信号与本次测量绑定；随后放行队列中的下一辆车。"""
+        key = self._radar_active_key
+        if not key or not result.get('lidar_measure_id'):
+            return
+        self._radar_active_key = None
+        self._radar_expect_pcd = False
+        from services.radar_db200_link import bind
+        stats = bind(
+            self.db, sample_key=key, received_at=self._radar_received_at,
+            measure_id=result['lidar_measure_id'], run_id=result.get('workflow_run_id'),
+            scan_time=result.get('scan_time'))
+        if stats.get('inserted'):
+            self.monitorLog.emit(f"[雷达] 信号 {key[:8]} 与测量 {result['lidar_measure_id']} 已绑定")
+        elif stats.get('error'):
+            self.monitorLog.emit(f"[雷达] 对应关系写入失败：{stats['error']}")
+        self._pump_radar_signals()
 
     # ------------------------------------------------------------------ 落库
     def _log(self, message: str) -> None:

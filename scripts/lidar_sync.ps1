@@ -8,7 +8,8 @@
     [switch]$SkipAuthentication,
     [double]$StableSeconds = 0,
     [switch]$SyncExisting,
-    [switch]$LatestOnlyOnStart
+    [switch]$LatestOnlyOnStart,
+    [switch]$LatestOne
 )
 
 $ErrorActionPreference = "Stop"
@@ -88,6 +89,11 @@ while ($MaxScans -le 0 -or $Scan -lt $MaxScans) {
         }
         $RemoteFiles = @(Get-ChildItem -LiteralPath $RemoteShare -File -Force -ErrorAction Stop |
             Sort-Object -Property @{ Expression = { Get-CaptureDate $_ }; Descending = $true })
+        if ($LatestOne) {
+            # PLC 信号触发：只取最新的一个 ITL（或现场若直接给 PCD），不扫历史。
+            $RemoteFiles = @($RemoteFiles | Where-Object { $_.Extension -ieq '.itl' -or $_.Extension -ieq '.pcd' } | Select-Object -First 1)
+            Write-SyncLog "SIGNAL MODE: newest ITL/PCD only: $($RemoteFiles.Count) candidate"
+        }
         if ($ItlOnly) {
             $RemoteFiles = @($RemoteFiles | Where-Object { $_.Extension -ieq ".itl" })
             Write-SyncLog "CONNECTED: ITL source is accessible."

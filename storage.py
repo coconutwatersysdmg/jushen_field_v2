@@ -223,9 +223,9 @@ CREATE_SQL = {
           `measure_id` INT NULL COMMENT '本机radar_measure测量记录',
           `sample_key` CHAR(36) CHARACTER SET ascii NULL COMMENT 'DB200雷达采集批次',
           `match_time` DATETIME(3) NULL COMMENT 'DB200信号的received_at（本机钟），同时作为配对去重键',
-          `scan_time` DATETIME NULL COMMENT '配上的ITL文件名解析出的雷达工控机扫描时间',
+          `scan_time` DATETIME NULL COMMENT '信号触发拉到的ITL文件名解析出的雷达工控机扫描时间',
           `db_received_at` DATETIME(3) NULL COMMENT 'DB200本机采集时间',
-          `time_gap_s` DOUBLE NULL COMMENT '信号工控机时刻−扫描时间的残差秒数（现场计算耗时）',
+          `time_gap_s` DOUBLE NULL COMMENT 'received_at−scan_time秒数（含时钟差，仅留档不参与配对）',
           PRIMARY KEY (`link_id`), KEY `idx_radar_link_run` (`run_id`),
           KEY `idx_radar_link_time` (`match_time`)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci

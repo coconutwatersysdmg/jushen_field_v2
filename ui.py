@@ -139,9 +139,14 @@ class MainWindow(QMainWindow):
         self.mech_store = MechCaptureStore(self.db)
         self.db200 = create_gateway(self.db)
         self.field_receiver = self.db200 if isinstance(self.db200, FieldDB200) else None
+        if self.field_receiver:
+            # 写库成功后从接收线程通知；只发 Qt 信号，界面线程再转给 monitor。
+            self.field_receiver.on_signal = self._on_db200_signal
         self.engine = FlowEngine(self.db, self.db200, self)
         self.bridge = TwinBridge(self)
         self.monitor = LidarMonitor(self.db, self)
+        # 现场接 DB200 时才启用信号门控；模拟模式仍按文件落地自动算。
+        self.monitor.radar_signal_mode = bool(self.field_receiver)
         self.latest_pcd = ""
         self.latest_camera = ""
         self._latest_auto_result = {}; self._latest_auto_path = ""
@@ -341,7 +346,8 @@ class MainWindow(QMainWindow):
         self.btn_compare = QPushButton("重新比对")
         self.btn_compare.setObjectName('primary')
         compare_bar.addWidget(self.btn_compare)
-        self.btn_radar_link = QPushButton("重新对应")
+        self.btn_radar_link = QPushButton("雷达重拉最新")
+        self.btn_radar_link.setToolTip("按最新一条 PLC 雷达信号重新拉取最新 ITL 并计算绑定（补历史用）")
         compare_bar.addWidget(self.btn_radar_link)
         compare_bar.addStretch(1)
         transfer_l.addLayout(compare_bar)
@@ -349,7 +355,7 @@ class MainWindow(QMainWindow):
             "车次", "托盘", "照片", "本机插取XYZ(mm)", "现场插取XYZ(mm)", "偏差XYZ(mm)", "偏差模长",
         ])
         transfer_l.addWidget(self.tb_compare, 1)
-        transfer_l.addWidget(QLabel("雷达本机扫描 ↔ DB200 现场雷达（只存对应关系，实测偏差 25 分钟）"))
+        transfer_l.addWidget(QLabel("雷达本机扫描 ↔ DB200 现场雷达（PLC 信号触发拉取，算完即绑定，只存对应关系）"))
         self.tb_radar_link = self._make_table([
             "车次", "测量ID", "扫描时间(工控机)", "DB采样标识", "DB接收时间(本机)", "残差(s)",
         ])
@@ -504,7 +510,7 @@ class MainWindow(QMainWindow):
             self.radar_preview.result_ready.connect(self._on_workspace_manual_result)
         self.monitor.cameraImageReady.connect(self._on_camera_ready)
         self.btn_compare.clicked.connect(lambda: self._run_compare(force=True))
-        self.btn_radar_link.clicked.connect(lambda: self._run_radar_link(force=True))
+        self.btn_radar_link.clicked.connect(self._on_radar_relink)
         self.monitor.monitorLog.connect(self._log)
         self.log_toggle.toggled.connect(self._on_log_toggled)
         self._mode_changed()
@@ -561,6 +567,12 @@ class MainWindow(QMainWindow):
                 self.radar_preview.set_result(result)
         self.refresh()
 
+    def _on_db200_signal(self, area, sample_key, received_at) -> None:
+        """接收线程回调：雷达 send 上升沿写库成功后，转到界面线程触发拉取。"""
+        if area != "雷达数据send" or not hasattr(self, 'monitor'):
+            return
+        self.monitor.on_plc_radar_signal(sample_key, received_at)
+
     def _on_radar_ready(self, path: str, result: dict) -> None:
         # A previous automatic job may finish after a newer file has queued.
         # Its record is already saved; keep the newest submission on screen.
@@ -568,8 +580,6 @@ class MainWindow(QMainWindow):
         completed_id=result.get('lidar_measure_id')
         if isinstance(latest_id,int) and isinstance(completed_id,int) and completed_id<latest_id:
             return
-        if hasattr(self, '_run_radar_link'):
-            self._run_radar_link()
         self._latest_auto_path = path; self._latest_auto_result = result
         if hasattr(self.radar_preview, 'set_input_path'):
             self.radar_preview.set_input_path(path, mode='automatic')
@@ -899,21 +909,6 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             self._log(f'[DB200比对] 异常：{type(exc).__name__}: {exc}')
 
-    def _run_radar_link(self, *, force: bool = False, settle_s: float | None = None) -> None:
-        """雷达对应：以 DB200 信号为准取信号前最后一个 ITL 扫描。"""
-        import time as _time
-        now = _time.monotonic()
-        if not force and now - self._last_radar_link_ts < 3.0:
-            return
-        self._last_radar_link_ts = now
-        try:
-            from services.radar_db200_link import link_all
-            stats = link_all(self.db, run_id=self.engine.current_run_id,
-                             settle_s=0 if force else settle_s)
-            self._report_link(stats, '雷达', self._radar_link_warning, '_radar_link_warning')
-        except Exception as exc:
-            self._log(f'[雷达对应] 异常：{type(exc).__name__}: {exc}')
-
     def _report_link(self, stats: dict, source: str, prev_warning: str, warn_attr: str) -> None:
         err = stats.get('error')
         if err:
@@ -929,9 +924,29 @@ class MainWindow(QMainWindow):
             self._log(f'[{source}] 新配 {added} 条，待文件到齐 {stats.get("pending", 0)} 条')
 
     def _run_compare(self, *, force: bool = False) -> None:
-        """手动"重新比对"：两路都按信号驱动重跑一遍，用于补历史数据。"""
+        """手动"重新比对"：仅梅卡路按信号驱动重跑补历史。
+
+        雷达已改为 PLC 信号触发拉取+算完绑定，无需也不应手动重跑。
+        """
         self._run_mech_link(force=True)
-        self._run_radar_link(force=True)
+
+    def _on_radar_relink(self) -> None:
+        """补历史：取最近一条尚未绑定的雷达信号，走正常拉取→计算→绑定链路。"""
+        try:
+            from services.radar_db200_link import DB200_TABLE, LINK_TABLE
+            rows = self.db._run_sql(
+                f"SELECT `sample_key`,`received_at` FROM `{DB200_TABLE}` ORDER BY `received_at` DESC LIMIT 20",
+                fetch=True)
+            linked = {str(r.get('sample_key')) for r in self.db.fetch(LINK_TABLE, limit=2000)}
+            for row in rows or []:
+                key = str(row.get('sample_key') or '')
+                if key and key not in linked:
+                    self.monitor.on_plc_radar_signal(key, row.get('received_at'))
+                    self._log(f'[雷达] 已按最新未绑定信号 {key[:8]} 触发重拉')
+                    return
+            self._log('[雷达] 没有未绑定的雷达信号可重拉')
+        except Exception as exc:
+            self._log(f'[雷达] 重拉触发失败：{type(exc).__name__}: {exc}')
 
     def _refresh_camera_comparison(self, reference):
         workspace=self.camera_workspace;record=workspace.current_record
@@ -1265,7 +1280,6 @@ class MainWindow(QMainWindow):
         if self.field_receiver and latest and latest != self._last_db200_payload:
             self._last_db200_payload = latest
         self._run_mech_link()
-        self._run_radar_link()
         if self.field_receiver:
             status, detail = self.field_receiver.status()
             self.plc_status.setText(status)

@@ -169,6 +169,42 @@ class RisingEdgeArchiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(radar_rev, receiver._saved_at)
         self.assertEqual(receiver._saved_at[radar_send], calls[1][2])
 
+    async def test_radar_rise_notifies_signal_after_successful_save(self):
+        db = accepting_db()
+        notices = []
+        receiver = FieldDB200(db, protocol="s7", poll_s=0.001,
+                              on_signal=lambda area, key, when: notices.append((area, key, when)))
+        rise = poll(starts=[RADAR], length=46)
+        await self.receive(receiver, [poll(), rise, poll()])
+        self.assertEqual(len(notices), 1)
+        area, key, when = notices[0]
+        self.assertEqual(area, RADAR + "send")
+        self.assertEqual(key, db.save_db200_cycle.call_args.args[3])
+        self.assertEqual(when, db.save_db200_cycle.call_args.args[2])
+
+    async def test_failed_save_does_not_notify_and_vision_area_still_notifies(self):
+        db = Mock()
+        notices = []
+        receiver = FieldDB200(db, protocol="s7", poll_s=0.001,
+                              on_signal=lambda area, key, when: notices.append((area, key, when)))
+        corner = poll(starts=[CORNER])
+        # 第一次写库失败不通知；第二次成功只通知角点 send（UI 侧再按区域过滤）。
+        db.save_db200_cycle.side_effect = [OSError("boom"),
+                                           dict.fromkeys(selected(corner, CORNER), 1)]
+        await self.receive(receiver, [poll(), corner, corner])
+        self.assertEqual([n[0] for n in notices], [CORNER + "send"])
+
+    async def test_notification_error_does_not_stop_receiver(self):
+        db = accepting_db()
+        calls = []
+        def explode(area, key, when):
+            calls.append(area)
+            raise RuntimeError("callback broken")
+        receiver = FieldDB200(db, protocol="s7", poll_s=0.001, on_signal=explode)
+        await self.receive(receiver, [poll(), poll(starts=[RADAR], length=46), poll()])
+        self.assertEqual(calls, [RADAR + "send"])
+        self.assertEqual(db.save_db200_cycle.call_count, 1)
+
     async def test_first_read_after_disconnect_cannot_trigger_using_old_low(self):
         db = accepting_db()
         receiver = FieldDB200(db, protocol="s7", poll_s=0.001)

@@ -45,8 +45,10 @@ class FieldDB200:
     """按各组的开始上升沿归档当轮 send 和可读的 rev。"""
 
     def __init__(self, db, *, endpoint=None, poll_s=None, root_id=OPCUA_ROOT_NODEID,
-                 protocol=None):
+                 protocol=None, on_signal=None):
         self.db = db
+        # 写库成功后通知 UI（后台线程调用；UI 侧用 Qt 信号转到界面线程）。
+        self.on_signal = on_signal
         # Keep explicit opc.tcp URLs usable by callers of the earlier receiver.
         self.protocol = protocol or ("opcua" if endpoint and endpoint.strip().startswith("opc.tcp://")
                                      else PLC_PROTOCOL)
@@ -209,6 +211,16 @@ class FieldDB200:
             else:
                 with self._lock:
                     self._saved_at.update(dict.fromkeys(saved, sampled_at))
+                if callable(self.on_signal):
+                    # 一个上升沿只按 send 区通知一次（rev 是同批镜像，不重复通知）；
+                    # 回调只做入队/发信号，不做写库或界面操作。
+                    for area in saved:
+                        if area.endswith("rev"):
+                            continue
+                        try:
+                            self.on_signal(area, key, sampled_at)
+                        except Exception:
+                            logging.getLogger(__name__).exception("DB200 信号通知失败")
                 return
 
     def status(self):
