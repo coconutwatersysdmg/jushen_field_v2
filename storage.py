@@ -68,6 +68,8 @@ TABLES = {
         "compare_id", "run_id", "pallet_id", "photo_path", "match_time",
         "our_x", "our_y", "our_z",
         "site_x", "site_y", "site_z",
+        "our_capture_x", "our_capture_y", "our_capture_z",
+        "site_capture_x", "site_capture_y", "site_capture_z",
     },
     "radar_db200_link": {
         "link_id", "run_id", "measure_id", "sample_key", "match_time",
@@ -212,6 +214,12 @@ CREATE_SQL = {
           `site_x` DOUBLE NULL COMMENT 'DB200拍照结果坐标X(插取点,mm)',
           `site_y` DOUBLE NULL COMMENT 'DB200拍照结果坐标Y(插取点,mm)',
           `site_z` DOUBLE NULL COMMENT 'DB200拍照结果坐标Z(插取点,mm)',
+          `our_capture_x` DOUBLE NULL COMMENT '本机拍照位X(mm，flange_pose换算)',
+          `our_capture_y` DOUBLE NULL COMMENT '本机拍照位Y(mm，flange_pose换算)',
+          `our_capture_z` DOUBLE NULL COMMENT '本机拍照位Z(mm，flange_pose换算)',
+          `site_capture_x` DOUBLE NULL COMMENT 'DB200拍照位坐标X(mm)',
+          `site_capture_y` DOUBLE NULL COMMENT 'DB200拍照位坐标Y(mm)',
+          `site_capture_z` DOUBLE NULL COMMENT 'DB200拍照位坐标Z(mm)',
           PRIMARY KEY (`compare_id`), KEY `idx_cmp_run` (`run_id`), KEY `idx_cmp_time` (`match_time`)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
         COMMENT='梅卡本机插取点与DB200现场插取点比对：一个托盘一条'
@@ -286,6 +294,14 @@ EXTENSION_COLUMNS = {
     },
     "transfer_log": {
         "step_code": "VARCHAR(30) NULL DEFAULT NULL COMMENT '对应流程图步骤'",
+    },
+    "mech_db200_compare": {
+        "our_capture_x": "DOUBLE NULL COMMENT '本机拍照位X(mm，flange_pose换算)'",
+        "our_capture_y": "DOUBLE NULL COMMENT '本机拍照位Y(mm，flange_pose换算)'",
+        "our_capture_z": "DOUBLE NULL COMMENT '本机拍照位Z(mm，flange_pose换算)'",
+        "site_capture_x": "DOUBLE NULL COMMENT 'DB200拍照位坐标X(mm)'",
+        "site_capture_y": "DOUBLE NULL COMMENT 'DB200拍照位坐标Y(mm)'",
+        "site_capture_z": "DOUBLE NULL COMMENT 'DB200拍照位坐标Z(mm)'",
     },
 }
 

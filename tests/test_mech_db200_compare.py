@@ -74,10 +74,11 @@ class FakeDB:
         return []
 
 
-def _signal(key, at, site=(1500., 6200., 1300.)):
+def _signal(key, at, site=(1500., 6200., 1300.), capture=(-20., 300., 1800.)):
     return dict(sample_key=key, received_at=at,
                 **{f"拍照结果坐标{a}": site[i] for i, a in enumerate("XYZ")},
-                **{f"拍照位坐标{a}": -999. for a in "XYZR"})
+                **{f"拍照位坐标{a}": capture[i] for i, a in enumerate("XYZ")},
+                **{"拍照位坐标R": 90.})
 
 
 class BindTest(unittest.TestCase):
@@ -85,14 +86,28 @@ class BindTest(unittest.TestCase):
         db = FakeDB()
         stats = M.bind(db, sample_key="sig-1", received_at="2026-12-09 10:00:00.000",
                        run_id=7, pallet_id=3, photo_path="rgb_image_20261209_095500_000.jpg",
-                       our_xyz=(1502., 6199., 1301.), site_xyz=(1500., 6200., 1300.))
+                       our_xyz=(1502., 6199., 1301.), site_xyz=(1500., 6200., 1300.),
+                       our_capture_xyz=(-19., 301., 1799.),
+                       site_capture_xyz=(-20., 300., 1800.))
         self.assertEqual(stats["inserted"], 1)
         row = db.rows[0]
         self.assertEqual(row["match_time"], "2026-12-09 10:00:00.000")
         self.assertEqual([row[f"our_{a}"] for a in "xyz"], [1502., 6199., 1301.])
         self.assertEqual([row[f"site_{a}"] for a in "xyz"], [1500., 6200., 1300.])
+        self.assertEqual([row[f"our_capture_{a}"] for a in "xyz"], [-19., 301., 1799.])
+        self.assertEqual([row[f"site_capture_{a}"] for a in "xyz"], [-20., 300., 1800.])
         self.assertNotIn("time_gap_s", row)
         self.assertNotIn("sample_key", row)
+        self.assertNotIn("our_capture_r", row)
+        self.assertNotIn("site_capture_r", row)
+
+    def test_bind_allows_missing_capture_side(self):
+        db = FakeDB()
+        M.bind(db, sample_key="sig-1", received_at="2026-12-09 10:00:00.000",
+               our_xyz=(1., 2., 3.), site_xyz=(1., 2., 3.))
+        row = db.rows[0]
+        self.assertEqual([row[f"our_capture_{a}"] for a in "xyz"], [None, None, None])
+        self.assertEqual([row[f"site_capture_{a}"] for a in "xyz"], [None, None, None])
 
     def test_same_received_at_is_not_written_twice(self):
         db = FakeDB()
@@ -103,17 +118,33 @@ class BindTest(unittest.TestCase):
         self.assertEqual(stats["skipped"], 1)
         self.assertEqual(len(db.rows), 1)
 
-    def test_bind_result_uses_site_pick_pose_not_capture_pose(self):
+    def test_bind_result_writes_both_capture_and_pick(self):
         db = FakeDB()
         db.db200["sig-9"] = _signal("sig-9", "2026-12-09 11:22:33.456")
         db.pallets[12] = dict(pallet_id=12, run_id=8,
                               pick_photo_path="rgb_image_20261209_111100_000.jpg",
+                              **{f"pick_result_{a}": 100. + i for i, a in enumerate("XYZ")},
+                              **{f"pick_capture_{a.lower()}": 10. + i for i, a in enumerate("XYZ")})
+        stats = M.bind_result(db, sample_key="sig-9", pallet_id=12)
+        self.assertEqual(stats["inserted"], 1)
+        row = db.rows[0]
+        # 插取点取拍照结果坐标，不是拍照位坐标
+        self.assertEqual([row[f"site_{a}"] for a in "xyz"], [1500., 6200., 1300.])
+        # 拍照位取拍照位坐标，本机侧取 flange_pose 换算的 pick_capture
+        self.assertEqual([row[f"site_capture_{a}"] for a in "xyz"], [-20., 300., 1800.])
+        self.assertEqual([row[f"our_capture_{a}"] for a in "xyz"], [10., 11., 12.])
+        self.assertEqual(row["pallet_id"], 12)
+        self.assertEqual(row["run_id"], 8)
+
+    def test_bind_result_capture_can_be_empty(self):
+        db = FakeDB()
+        db.db200["sig-9"] = _signal("sig-9", "2026-12-09 11:22:33.456")
+        db.pallets[12] = dict(pallet_id=12, run_id=8,
                               **{f"pick_result_{a}": 100. + i for i, a in enumerate("XYZ")})
         stats = M.bind_result(db, sample_key="sig-9", pallet_id=12)
         self.assertEqual(stats["inserted"], 1)
-        self.assertEqual([db.rows[0][f"site_{a}"] for a in "xyz"], [1500., 6200., 1300.])
-        self.assertEqual(db.rows[0]["pallet_id"], 12)
-        self.assertEqual(db.rows[0]["run_id"], 8)
+        self.assertEqual([db.rows[0][f"our_capture_{a}"] for a in "xyz"], [None, None, None])
+        self.assertEqual([db.rows[0][f"site_capture_{a}"] for a in "xyz"], [-20., 300., 1800.])
 
     def test_bind_result_waits_for_our_coordinates(self):
         db = FakeDB()

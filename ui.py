@@ -372,7 +372,9 @@ class MainWindow(QMainWindow):
         compare_bar.addStretch(1)
         transfer_l.addLayout(compare_bar)
         self.tb_compare = self._make_table([
-            "车次", "托盘", "照片", "本机插取XYZ(mm)", "现场插取XYZ(mm)", "偏差XYZ(mm)", "偏差模长",
+            "车次", "托盘", "照片",
+            "本机拍照XYZ(mm)", "现场拍照XYZ(mm)", "拍照偏差XYZ(mm)", "拍照偏差模长",
+            "本机插取XYZ(mm)", "现场插取XYZ(mm)", "偏差XYZ(mm)", "偏差模长",
         ])
         transfer_l.addWidget(self.tb_compare, 1)
         transfer_l.addWidget(QLabel("雷达本机扫描 ↔ DB200 现场雷达（PLC 信号触发拉取，算完即绑定，只存对应关系）"))
@@ -1409,17 +1411,23 @@ class MainWindow(QMainWindow):
         # 梅卡本机与DB200现场比对（偏差现算，不入库）
         try:
             comparisons = self.db.fetch("mech_db200_compare", order="compare_id DESC", limit=80)
+            def _diff(ours, sites):
+                if all(v is not None for v in ours + sites):
+                    d = [round(ours[i] - sites[i], 3) for i in range(3)]
+                    return d, round(sum(x * x for x in d) ** 0.5, 3)
+                return None, None
+
             def _diff_row(c):
+                our_cap = [c.get("our_capture_x"), c.get("our_capture_y"), c.get("our_capture_z")]
+                site_cap = [c.get("site_capture_x"), c.get("site_capture_y"), c.get("site_capture_z")]
+                cap_d, cap_norm = _diff(our_cap, site_cap)
                 our = [c.get("our_x"), c.get("our_y"), c.get("our_z")]
                 site = [c.get("site_x"), c.get("site_y"), c.get("site_z")]
-                if all(v is not None for v in our + site):
-                    d = [round(our[i] - site[i], 3) for i in range(3)]
-                    norm = round(sum(x * x for x in d) ** 0.5, 3)
-                else:
-                    d, norm = None, None
+                d, norm = _diff(our, site)
                 return [
                     c.get("run_id"), c.get("pallet_id"),
                     Path(c.get("photo_path") or "").name or "---",
+                    our_cap, site_cap, cap_d, cap_norm,
                     our, site, d, norm,
                 ]
             self._fill_table(self.tb_compare, [_diff_row(c) for c in comparisons])
