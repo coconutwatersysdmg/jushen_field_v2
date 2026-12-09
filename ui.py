@@ -10,6 +10,7 @@ import threading
 from collections import deque
 from math import isfinite
 from pathlib import Path
+from time import monotonic
 
 from PySide6.QtCore import Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor
@@ -40,7 +41,9 @@ from ui_style import WORKBENCH_STYLE, interface_font
 from coordinate_grid import CornerCoordinatesGrid
 from camera_workspace import CameraWorkspace
 from services.camera_capture_store import CameraCaptureStore
+from services.camera_pose_runtime import image_signature
 from services.mech_capture_store import MechCaptureStore
+from services import mech_db200_compare
 from mech_camera_workspace import PoseCoordinatesGrid,pallet_position
 
 QML_FILE = Path(__file__).resolve().parent / "twin" / "qml" / "TwinScene.qml"
@@ -138,8 +141,8 @@ def _point_cell(text: str) -> QTableWidgetItem:
 class MainWindow(QMainWindow):
     # 接收线程只发信号，梅卡拉文件/配对都在界面线程做。
     mechPlcSignal = Signal(str, str)
-    mechGroupReady = Signal(str, str)
-    mechFetchFailed = Signal()
+    mechGroupReady = Signal(str, str, str)
+    mechFetchFailed = Signal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -169,8 +172,10 @@ class MainWindow(QMainWindow):
         self._mech_active_key: str | None = None
         self._mech_active_received: str = ""
         self._mech_fetch_process = None
+        self._mech_fetch_ambiguous = False
         self._mech_ready_group: tuple[str, str] | None = None
-        self._mech_pending: dict[int, str] = {}     # pallet_id -> sample_key
+        self._mech_pending: dict[int, tuple[str, str]] = {}  # pallet_id -> (sample_key, photo_path)
+        self._mech_display_cache = None
         self._mech_slot_run: int | None = None
         self._mech_slot = 0                          # 1右 1左 2右 2左 …
         self._mech_wait_logged = False
@@ -361,9 +366,9 @@ class MainWindow(QMainWindow):
         self.tb_transfer = self._make_table(["时间", "数据组", "步骤", "事件", "详情", "ACK", "解析结果"])
         transfer_l.addWidget(self.tb_transfer, 1)
         compare_bar = QHBoxLayout()
-        compare_bar.addWidget(QLabel("梅卡本机结果 vs DB200 现场（信号触发拉取，算完即绑定）"))
-        self.btn_compare = QPushButton("梅卡重拉最新")
-        self.btn_compare.setToolTip("按最近一条未绑定的叉取信号重新拉取最新照片并计算绑定（补历史用）")
+        compare_bar.addWidget(QLabel("梅卡插取点与 DB200 现场坐标对比"))
+        self.btn_compare = QPushButton("重试梅卡取图")
+        self.btn_compare.setToolTip("重试当前叉取信号的取图或登记")
         self.btn_compare.setObjectName('primary')
         compare_bar.addWidget(self.btn_compare)
         self.btn_radar_link = QPushButton("雷达重拉最新")
@@ -910,8 +915,16 @@ class MainWindow(QMainWindow):
 
     def _on_camera_processed(self, payload):
         try:
-            if payload['job']['device']=='mech':self.mech_store.save_prediction(payload)
-            else:self.camera_store.save_prediction(payload)
+            job = payload['job']
+            if job['device'] == 'mech':
+                saved = self.mech_store.save_prediction(payload)
+                if saved and job.get('phase') == 'pick' and not job['record'].get('_sample_preview'):
+                    pallet_id, path = job['record']['pallet_id'], str(job['path'])
+                    signal = mech_db200_compare.lookup_photo_signal(self.db, photo_path=path, pallet_id=pallet_id)
+                    if signal and signal.get('sample_key'):
+                        self._mech_pending[pallet_id] = (str(signal['sample_key']), path)
+            else:
+                self.camera_store.save_prediction(payload)
         except Exception as exc:self._log(f'[相机] 像素结果保存失败：{exc}')
         self._try_bind_mech_pending()
 
@@ -920,6 +933,19 @@ class MainWindow(QMainWindow):
         """叉取信号入队（界面线程）；只管梅卡，不挡雷达和海康。"""
         key = str(sample_key)
         if self._mech_active_key == key or any(k == key for k, _ in self._mech_queue):
+            return
+        registering = any(k == self._mech_active_key for k, _ in self._mech_pending.values())
+        if self._mech_active_key and not self._mech_ready_group and not registering:
+            # The camera supplies a latest group, with no PLC key. Once two
+            # triggers overlap, the returned photo cannot identify either one.
+            self._log(f'[梅卡] 信号 {self._mech_active_key[:8]} / {key[:8]} 取图重叠，照片待匹配')
+            self._mech_fetch_ambiguous = self._mech_fetch_process is not None
+            if not self._mech_fetch_ambiguous:
+                self._mech_active_key = None
+            return
+        if self._mech_queue:
+            waiting, _ = self._mech_queue.popleft()
+            self._log(f'[梅卡] 信号 {waiting[:8]} / {key[:8]} 均未取得照片，待匹配')
             return
         self._mech_queue.append((key, str(received_at)))
         self._log(f'[梅卡] PLC 信号 {key[:8]} 已登记，等待拉取照片（队列 {len(self._mech_queue)}）')
@@ -936,6 +962,9 @@ class MainWindow(QMainWindow):
 
     def _start_mech_group_fetch(self) -> None:
         """信号触发一次最新照片组拉取；常驻同步在现场模式下已停掉。"""
+        key = self._mech_active_key
+        if not key or self._mech_fetch_process is not None:
+            return
         script = Path(__file__).resolve().parent / 'scripts' / 'camera_sync_mech.py'
         if not script.is_file():
             self._log(f'[梅卡] 同步脚本缺失：{script}')
@@ -974,10 +1003,10 @@ class MainWindow(QMainWindow):
                     if 'GROUP_READY:' in text:
                         body = text.split('GROUP_READY:', 1)[1]
                         stamp, _, paths = body.partition('|')
-                        self.mechGroupReady.emit(stamp.strip(), paths.strip())
+                        self.mechGroupReady.emit(key, stamp.strip(), paths.strip())
                         ready = True
                     elif 'NO_NEW_GROUP' in text:
-                        self.mechFetchFailed.emit()
+                        self.mechFetchFailed.emit(key)
                         ready = True
             except Exception as exc:
                 self.monitor.monitorLog.emit(f'[梅卡共享] 日志读取异常：{exc}')
@@ -987,21 +1016,35 @@ class MainWindow(QMainWindow):
                 except Exception:
                     pass
                 if not ready:
-                    self.mechFetchFailed.emit()
+                    self.mechFetchFailed.emit(key)
 
         threading.Thread(target=read_log, name='mech-group-fetch', daemon=True).start()
 
-    def _on_mech_fetch_failed(self) -> None:
-        """没拉到新照片组：过几秒重试同一信号，不占住后面的车。"""
-        QTimer.singleShot(3000, self._retry_mech_fetch)
+    def _on_mech_fetch_failed(self, key: str) -> None:
+        if self._mech_active_key != key:
+            return
+        self._mech_fetch_process = None
+        if self._mech_fetch_ambiguous:
+            self._mech_fetch_ambiguous = False
+            self._mech_active_key = None
+            self._pump_mech_signal()
+            return
+        QTimer.singleShot(3000, lambda: self._retry_mech_fetch(key))
 
-    def _retry_mech_fetch(self) -> None:
-        if self._mech_active_key is None or self._mech_ready_group is not None:
+    def _retry_mech_fetch(self, key: str) -> None:
+        if (self._mech_active_key != key or self._mech_ready_group is not None
+                or any(signal_key == key for signal_key, _ in self._mech_pending.values())):
             return
         self._log(f'[梅卡] 信号 {self._mech_active_key[:8]} 尚未拉到新照片组，重试')
         self._start_mech_group_fetch()
 
-    def _on_mech_group_ready(self, stamp: str, paths: str) -> None:
+    def _on_mech_group_ready(self, key: str, stamp: str, paths: str) -> None:
+        if self._mech_active_key != key:
+            return
+        if self._mech_fetch_ambiguous:
+            self._on_mech_fetch_failed(key)
+            return
+        self._mech_fetch_process = None
         self._mech_ready_group = (stamp, paths)
         self._try_register_mech_group()
 
@@ -1028,31 +1071,45 @@ class MainWindow(QMainWindow):
             return
         photo = Path(MONITOR_IMAGE_DIRS[1]) / rgb
         if not photo.is_file():
-            QTimer.singleShot(1000, self._try_register_mech_group)
             return
-        if run_id != self._mech_slot_run:
-            self._mech_slot_run = run_id
-            self._mech_slot = 0
-        self._mech_slot += 1
-        number = self._mech_slot
-        row_no = (number + 1) // 2
-        side = 'right' if number % 2 else 'left'
         key = self._mech_active_key
-        self._mech_ready_group = None
         try:
-            pallet_id = self.receive_mech_capture(str(photo), 'pick', run_id=run_id,
-                                                  row_no=row_no, side=side)
+            existing = self.db.fetch('pallet_task', where='pick_photo_path=%s',
+                                     params=(str(photo.resolve()),), limit=2)
+            if existing:
+                signal = mech_db200_compare.lookup_photo_signal(self.db, photo_path=str(photo))
+                if signal and str(signal.get('sample_key')) == key:
+                    self._mech_ready_group = self._mech_active_key = None
+                    self._pump_mech_signal()
+                    return
+                self._log(f'[梅卡] {photo.name} 已被登记，等待本信号的下一组照片')
+                self._mech_ready_group = None
+                self._on_mech_fetch_failed(key)
+                return
+            if run_id != self._mech_slot_run:
+                slots = self.db.fetch('pallet_task', where='run_id=%s', params=(run_id,))
+                self._mech_slot = max((int(row['round_no']) for row in slots
+                                       if row.get('pick_photo_path') and row.get('round_no')), default=0)
+                self._mech_slot_run = run_id
+            number = self._mech_slot + 1
+            row_no = (number + 1) // 2
+            side = 'right' if number % 2 else 'left'
+            # Persist the identity before publishing the photo to inference or selection.
+            row = self.mech_store.register(str(photo), 'pick', run_id=run_id, row_no=row_no, side=side)
         except Exception as exc:
-            self._log(f'[梅卡] 登记托盘失败：{exc}')
-            self._mech_active_key = None
-            self._pump_mech_signal()
+            if not self._mech_wait_logged:
+                self._log(f'[梅卡] 登记托盘失败：{exc}')
+                self._mech_wait_logged = True
             return
-        self._mech_pending[int(pallet_id)] = key
-        self._log(f'[梅卡] 信号 {key[:8]} → 托盘 {pallet_id}（第{row_no}排{side}），等待算法结果')
-        self._refresh_camera_gallery()
+        pallet_id = int(row['pallet_id'])
+        self._mech_ready_group = None
+        self._mech_slot = number
+        self._mech_pending[pallet_id] = (key, str(photo))
+        self._try_bind_mech_pending()
+        self._on_camera_ready(str(photo), 'mech', mech_selection=(run_id, 'pick', number))
 
     def _try_bind_mech_pending(self) -> None:
-        """算完当场绑定：信号 sample_key ↔ 本机托盘，坐标全从两侧记录现取。"""
+        """登记即保存现场坐标。该照片的算法完成后，再更新同一条比较记录。"""
         if not self._mech_pending:
             return
         try:
@@ -1060,14 +1117,15 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             self._log(f'[DB200比对] 绑定服务加载失败：{exc}')
             return
-        for pallet_id, key in list(self._mech_pending.items()):
+        for pallet_id, (key, path) in list(self._mech_pending.items()):
             try:
-                stats = bind_result(self.db, sample_key=key, pallet_id=pallet_id)
+                stats = bind_result(self.db, sample_key=key, pallet_id=pallet_id, photo_path=path)
             except Exception as exc:
                 stats = dict(error=f'{type(exc).__name__}: {exc}')
-            if stats.get('inserted') or stats.get('skipped'):
+            if stats.get('inserted') or stats.get('updated') or stats.get('skipped'):
                 self._mech_pending.pop(pallet_id, None)
                 self._mech_wait_logged = False
+                self._mech_display_cache = None
                 if self._mech_active_key == key:
                     self._mech_active_key = None
                     self._pump_mech_signal()
@@ -1078,27 +1136,18 @@ class MainWindow(QMainWindow):
                 self._log(f'[DB200比对] {stats["error"]}')
 
     def _on_mech_relink(self) -> None:
-        """补历史：取最近一条尚未写入对比表的叉取信号，走正常链路。"""
+        """Retry the active fetch; an old unbound signal has no known camera group."""
         if not self.field_receiver:
             self._log('[梅卡] 重新拉取仅在现场 DB200 模式下可用')
             return
-        try:
-            from services.mech_db200_compare import _fmt
-            rows = self.db._run_sql(
-                "SELECT `sample_key`,`received_at` FROM `plc_db200_fork_send` "
-                "ORDER BY `received_at` DESC LIMIT 30", fetch=True)
-            bound = {str(r.get('match_time')) for r in self.db.fetch('mech_db200_compare', limit=2000)}
-            for row in rows:
-                key = str(row.get('sample_key') or '')
-                if not key or _fmt(row.get('received_at')) in bound:
-                    continue
-                if self._mech_active_key == key or any(k == key for k, _ in self._mech_queue):
-                    continue
-                self._queue_mech_signal(key, row.get('received_at'))
-                return
-            self._log('[梅卡] 最近 30 条叉取信号都已绑定')
-        except Exception as exc:
-            self._log(f'[梅卡] 重新拉取失败：{type(exc).__name__}: {exc}')
+        if self._mech_ready_group:
+            self._try_register_mech_group()
+        elif self._mech_pending:
+            self._try_bind_mech_pending()
+        elif self._mech_active_key and not self._mech_fetch_process:
+            self._retry_mech_fetch(self._mech_active_key)
+        else:
+            self._log('[梅卡] 正在拉取照片' if self._mech_fetch_process else '[梅卡] 等待新的叉取信号')
 
     def _on_radar_relink(self) -> None:
         """补历史：取最近一条尚未绑定的雷达信号，走正常拉取→计算→绑定链路。"""
@@ -1117,6 +1166,42 @@ class MainWindow(QMainWindow):
             self._log('[雷达] 没有未绑定的雷达信号可重拉')
         except Exception as exc:
             self._log(f'[雷达] 重拉触发失败：{type(exc).__name__}: {exc}')
+
+    def _plc_signal_for_pick_photo(self, record, path):
+        if record.get('_sample_preview') or self.camera_workspace.mech.preview_active:
+            return None, '样本预览'
+        if not path or not record.get('pallet_id') or not record.get('pick_photo_path'):
+            return None, '待匹配'
+        photo = Path(path).resolve()
+        identity = (record['pallet_id'], str(photo))
+        if Path(record['pick_photo_path']).resolve() != photo:
+            return None, '待匹配'
+        cached = self._mech_display_cache
+        if cached and cached[0] == identity and (cached[1] or monotonic() < cached[2]):
+            return cached[1], cached[3]
+        try:
+            signal = mech_db200_compare.lookup_photo_signal(self.db, photo_path=str(photo), pallet_id=identity[0])
+            status = f'PLC 叉取 #{signal["id"]}' if signal and signal.get('id') is not None else (
+                '已匹配 PLC 叉取信号' if signal else '待匹配')
+        except Exception:
+            signal, status = None, 'PLC 绑定读取失败'
+        self._mech_display_cache = (identity, signal, monotonic() + 1, status)
+        return signal, status
+
+    @staticmethod
+    def _stored_pick_xyz(record, path):
+        signature = record.get('pick_algorithm_image_signature')
+        if (not signature or record.get('_sample_preview') or not path or not record.get('pick_photo_path')
+                or Path(record['pick_photo_path']).resolve() != Path(path).resolve()
+                or record.get('pick_image_signature') not in (None, signature)):
+            return None
+        values = [record.get('pick_result_' + axis) for axis in 'xyz']
+        try:
+            if all(v is not None and isfinite(float(v)) for v in values) and image_signature(path) == signature:
+                return values
+        except (OSError, ValueError, TypeError, OverflowError):
+            pass
+        return None
 
     def _refresh_camera_comparison(self, reference):
         workspace=self.camera_workspace;record=workspace.current_record
@@ -1163,18 +1248,25 @@ class MainWindow(QMainWindow):
             capture=[record.get(f'{phase}_capture_{axis}') for axis in 'xyzr']
             captured_at=record.get(phase+'_captured_at')
             if phase=='pick':
+                signal, match_status = self._plc_signal_for_pick_photo(record, path)
+                plc = signal or {}
+                plc_capture = [plc.get('拍照位坐标' + axis) for axis in 'XYZR']
+                plc_pick = [plc.get('拍照结果坐标' + axis) for axis in 'XYZ']
                 captured_at=captured_at or record.get('started_at')
                 pairs=[['当前排位',position,''],['拍照位 PLC 坐标','',''],
                     ['插取点坐标','',''],['图像文件',Path(path).name if path else None,''],
                     ['拍照时间',captured_at,''],['流程编号',record.get('run_id'),''],
-                    ['来源','现场样本预览 · 不保存' if record.get('_sample_preview') else '实时数据','']]
-                pose_cells=[(1,1,capture,'XYZR'),(2,1,[None,None,None],'XYZ'),
-                    (2,2,_json_value(record.get('pick_site_xyzr_json'),[]),'XYZ')]
-                if world.get('world_ready') and prediction.get('success'):pose_cells[1]=(2,1,world['world_xyz_mm'],'XYZ')
+                    ['来源','现场样本预览 · 不保存' if record.get('_sample_preview') else '实拍记录', match_status]]
+                our_pick = None
+                if world.get('world_ready') and prediction.get('success'):
+                    our_pick = world['world_xyz_mm']
+                elif not output:
+                    our_pick = self._stored_pick_xyz(record, path)
+                pose_cells=[(1,1,plc_capture,'XYZR'),(2,1,our_pick,'XYZ'),(2,2,plc_pick,'XYZ')]
                 pairs += [['识别模型','holes.pt','---'],['识别状态',status,'---'],
                     ['处理耗时',elapsed_text,'---'],['三维状态',world.get('message'),'---'],
                     ['复核说明',output.get('error') or prediction.get('failure_reason') or '---','---']]
-                spans=(0,1,3,4,5,6)
+                spans=(0,1,3,4,5)
             else:
                 monitoring_status={'ready':'候选估算完成','not_ready':'参考深度不可用'}.get(world.get('status'),'---')
                 pairs=[['当前排位',position],['拍照位 PLC 坐标',''],
@@ -1198,11 +1290,17 @@ class MainWindow(QMainWindow):
                 pairs += [['处理耗时',elapsed_text],['估算说明',world.get('message')],
                     ['处理说明',output.get('error') or '；'.join(failures) or prediction.get('failure_reason') or '---']]
             self._fill_table(table,pairs)
+            if phase == 'pick' and signal:
+                table.item(6,2).setToolTip(f'plc_db200_fork_send · ID {plc.get("id")} · {plc.get("received_at") or ""}')
             for row in spans:table.setSpan(row,1,1,2)
             for row,column,pose,axes in pose_cells:
                 grid=table.cellWidget(row,column)
                 if grid is None:grid=PoseCoordinatesGrid(table,axes=axes);table.setCellWidget(row,column,grid)
                 grid.set_pose(pose)
+                if phase == 'pick' and (row, column) in ((1, 1), (2, 2)):
+                    source = '拍照位坐标 XYZR（R 为 PLC 原始值）' if row == 1 else '拍照结果坐标 XYZ'
+                    raw_values = '  '.join(f'{a} {v}' for a, v in zip(axes, pose) if v is not None)
+                    grid.setToolTip(f'所选照片对应的叉取信号 · {source} · {match_status}\n{raw_values}'.strip())
             table.resizeRowsToContents()
             for row in {r for r,_,_,_ in pose_cells}:table.setRowHeight(row,70)
             table.item(3 if phase=='pick' else 2,1).setToolTip(path)

@@ -45,11 +45,27 @@ class MechGroupPullTest(unittest.TestCase):
             for name in files:
                 self.assertTrue((dest / '2026-12-09' / name).is_file(), name)
 
+            # 现场共享通常保留历史照片；下一次信号不能回头取这些旧组。
+            older = '20261209_095500_000'
+            for name, content in files.items():
+                if stamp in name:
+                    (folder / name.replace(stamp, older)).write_text(content, encoding='utf-8')
             again = io.StringIO()
             with patch.object(core, 'auth', return_value=True), redirect_stdout(again):
                 core.pull_latest_group(host='x', user='u', password='p',
                                        source=str(source), dest=dest, stable_s=0)
             self.assertIn('NO_NEW_GROUP', again.getvalue())
+            self.assertFalse(list(dest.rglob('*' + older + '*')))
+
+            # RGB 拷贝成功但深度曾失败，同一组必须还能补齐。
+            missing = dest / '2026-12-09' / 'QAA-depth' / f'depth_image_{stamp}.png'
+            missing.unlink()
+            retry = io.StringIO()
+            with patch.object(core, 'auth', return_value=True), redirect_stdout(retry):
+                core.pull_latest_group(host='x', user='u', password='p',
+                                       source=str(source), dest=dest, stable_s=0)
+            self.assertIn('GROUP_READY:' + stamp, retry.getvalue())
+            self.assertTrue(missing.is_file())
 
     def test_incomplete_group_is_not_pulled(self):
         with TemporaryDirectory() as tmp:

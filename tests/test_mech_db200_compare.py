@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import unittest
 from datetime import datetime
-from pathlib import Path
+import sqlite3
 
 from services import mech_db200_compare as M
 from services.mech_photo_groups import group_photos, last_photos, photo_time
@@ -46,118 +46,167 @@ class GroupPhotosTest(unittest.TestCase):
 
 
 class FakeDB:
+    """Run actual lookup predicates and guarded updates against an in-memory store."""
     def __init__(self):
-        self.rows: list[dict] = []
-        self.db200: dict[str, dict] = {}
-        self.pallets: dict[int, dict] = {}
-        self._next = 1
+        self.conn = sqlite3.connect(":memory:")
+        self.conn.row_factory = sqlite3.Row
+        self.conn.create_function("SUBSTRING_INDEX", 3,
+                                  lambda s, sep, n: s.rsplit(sep, 1)[-1] if s else s)
+        points = ", ".join(f"{prefix}_{a} REAL" for prefix in
+                           ("our", "site", "our_capture", "site_capture") for a in "xyz")
+        self.conn.execute(f"CREATE TABLE {M.COMPARE_TABLE} (compare_id INTEGER PRIMARY KEY, "
+                          "plc_sample_key TEXT UNIQUE, plc_photo_hash TEXT UNIQUE, "
+                          f"run_id INTEGER, pallet_id INTEGER, photo_path TEXT, match_time TEXT, {points})")
+        coords = ", ".join(f"{name}{a} REAL" for name in ("拍照位坐标", "拍照结果坐标") for a in "XYZR")
+        self.conn.execute(f"CREATE TABLE {M.DB200_TABLE} (sample_key TEXT UNIQUE, received_at TEXT, {coords})")
+        ours = ", ".join(f"pick_{name}_{a} REAL" for name in ("capture", "result") for a in "xyz")
+        self.conn.execute(f"CREATE TABLE pallet_task (pallet_id INTEGER PRIMARY KEY, run_id INTEGER, "
+                          f"pick_photo_path TEXT, {ours})")
+
+    def _run_sql(self, sql, params=(), fetch=False):
+        cur = self.conn.execute(sql.replace("%s", "?"), params)
+        return [dict(row) for row in cur.fetchall()] if fetch else cur.lastrowid
 
     def insert(self, table, values):
-        row = dict(values)
-        row["compare_id"] = self._next
-        self._next += 1
-        self.rows.append(row)
-        return row["compare_id"]
+        names = ",".join(values)
+        marks = ",".join(["?"] * len(values))
+        return self._run_sql(f"INSERT INTO {table} ({names}) VALUES ({marks})", tuple(values.values()))
 
     def fetch(self, table, where="", params=(), order="", limit=0):
-        if table == M.COMPARE_TABLE:
-            return list(self.rows)
-        if table == "pallet_task" and params:
-            row = self.pallets.get(int(params[0]))
-            return [dict(row)] if row else []
-        return []
-
-    def _run_sql(self, sql, params=None, fetch=False):
-        if "plc_db200_fork_send" in sql and params:
-            row = self.db200.get(str(params[0]))
-            return [dict(row)] if row else []
-        return []
+        sql = f"SELECT * FROM {table}"
+        if where:
+            sql += " WHERE " + where
+        if order:
+            sql += " ORDER BY " + order
+        if limit:
+            sql += f" LIMIT {limit}"
+        return self._run_sql(sql, params, fetch=True)
 
 
-def _signal(key, at, site=(1500., 6200., 1300.), capture=(-20., 300., 1800.)):
-    return dict(sample_key=key, received_at=at,
-                **{f"拍照结果坐标{a}": site[i] for i, a in enumerate("XYZ")},
-                **{f"拍照位坐标{a}": capture[i] for i, a in enumerate("XYZ")},
-                **{"拍照位坐标R": 90.})
+STAMP = "2026-12-09 11:22:33.456"
+PHOTO_A = r"C:\line2\set_a\rgb.jpg"
+PHOTO_B = r"C:\line2\set_b\rgb.jpg"
 
 
 class BindTest(unittest.TestCase):
-    def test_bind_writes_both_sides_without_offset(self):
-        db = FakeDB()
-        stats = M.bind(db, sample_key="sig-1", received_at="2026-12-09 10:00:00.000",
-                       run_id=7, pallet_id=3, photo_path="rgb_image_20261209_095500_000.jpg",
-                       our_xyz=(1502., 6199., 1301.), site_xyz=(1500., 6200., 1300.),
-                       our_capture_xyz=(-19., 301., 1799.),
-                       site_capture_xyz=(-20., 300., 1800.))
-        self.assertEqual(stats["inserted"], 1)
-        row = db.rows[0]
-        self.assertEqual(row["match_time"], "2026-12-09 10:00:00.000")
-        self.assertEqual([row[f"our_{a}"] for a in "xyz"], [1502., 6199., 1301.])
-        self.assertEqual([row[f"site_{a}"] for a in "xyz"], [1500., 6200., 1300.])
-        self.assertEqual([row[f"our_capture_{a}"] for a in "xyz"], [-19., 301., 1799.])
-        self.assertEqual([row[f"site_capture_{a}"] for a in "xyz"], [-20., 300., 1800.])
-        self.assertNotIn("time_gap_s", row)
-        self.assertNotIn("sample_key", row)
-        self.assertNotIn("our_capture_r", row)
-        self.assertNotIn("site_capture_r", row)
+    def setUp(self):
+        self.db = FakeDB()
+        self.addCleanup(self.db.conn.close)
 
-    def test_bind_allows_missing_capture_side(self):
-        db = FakeDB()
-        M.bind(db, sample_key="sig-1", received_at="2026-12-09 10:00:00.000",
-               our_xyz=(1., 2., 3.), site_xyz=(1., 2., 3.))
-        row = db.rows[0]
-        self.assertEqual([row[f"our_capture_{a}"] for a in "xyz"], [None, None, None])
-        self.assertEqual([row[f"site_capture_{a}"] for a in "xyz"], [None, None, None])
+    def signal(self, key="s1", at=STAMP, site=(0, 6200, 1300, 75), capture=(-20, 300, 0, 90)):
+        values = {"sample_key": key, "received_at": at}
+        for prefix, pose in (("拍照结果坐标", site), ("拍照位坐标", capture)):
+            values.update({prefix + a: v for a, v in zip("XYZR", pose)})
+        self.db.insert(M.DB200_TABLE, values)
 
-    def test_same_received_at_is_not_written_twice(self):
-        db = FakeDB()
-        kw = dict(sample_key="sig-1", received_at="2026-12-09 10:00:00.000",
-                  our_xyz=(1., 2., 3.), site_xyz=(1., 2., 3.))
-        M.bind(db, **kw)
-        stats = M.bind(db, **dict(kw, sample_key="sig-2"))
-        self.assertEqual(stats["skipped"], 1)
-        self.assertEqual(len(db.rows), 1)
+    def task(self, path=PHOTO_A, *, result=(None, None, None)):
+        values = {"pallet_id": 7, "run_id": 9, "pick_photo_path": path}
+        values.update({f"pick_result_{a}": v for a, v in zip("xyz", result)})
+        values.update({f"pick_capture_{a}": v for a, v in zip("xyz", (0, -30, 88))})
+        self.db.insert("pallet_task", values)
 
-    def test_bind_result_writes_both_capture_and_pick(self):
-        db = FakeDB()
-        db.db200["sig-9"] = _signal("sig-9", "2026-12-09 11:22:33.456")
-        db.pallets[12] = dict(pallet_id=12, run_id=8,
-                              pick_photo_path="rgb_image_20261209_111100_000.jpg",
-                              **{f"pick_result_{a}": 100. + i for i, a in enumerate("XYZ")},
-                              **{f"pick_capture_{a.lower()}": 10. + i for i, a in enumerate("XYZ")})
-        stats = M.bind_result(db, sample_key="sig-9", pallet_id=12)
-        self.assertEqual(stats["inserted"], 1)
-        row = db.rows[0]
-        # 插取点取拍照结果坐标，不是拍照位坐标
-        self.assertEqual([row[f"site_{a}"] for a in "xyz"], [1500., 6200., 1300.])
-        # 拍照位取拍照位坐标，本机侧取 flange_pose 换算的 pick_capture
-        self.assertEqual([row[f"site_capture_{a}"] for a in "xyz"], [-20., 300., 1800.])
-        self.assertEqual([row[f"our_capture_{a}"] for a in "xyz"], [10., 11., 12.])
-        self.assertEqual(row["pallet_id"], 12)
-        self.assertEqual(row["run_id"], 8)
+    def lookup(self, path, pallet=7):
+        return M.lookup_photo_signal(self.db, photo_path=path, pallet_id=pallet)
 
-    def test_bind_result_capture_can_be_empty(self):
-        db = FakeDB()
-        db.db200["sig-9"] = _signal("sig-9", "2026-12-09 11:22:33.456")
-        db.pallets[12] = dict(pallet_id=12, run_id=8,
-                              **{f"pick_result_{a}": 100. + i for i, a in enumerate("XYZ")})
-        stats = M.bind_result(db, sample_key="sig-9", pallet_id=12)
-        self.assertEqual(stats["inserted"], 1)
-        self.assertEqual([db.rows[0][f"our_capture_{a}"] for a in "xyz"], [None, None, None])
-        self.assertEqual([db.rows[0][f"site_capture_{a}"] for a in "xyz"], [-20., 300., 1800.])
+    def test_persist_site_immediately_and_complete_same_row_from_lowercase_mysql_columns(self):
+        self.signal()
+        self.task()
+        args = dict(sample_key="s1", pallet_id=7, photo_path=PHOTO_A)
+        initial = M.bind_result(self.db, **args)
+        self.assertEqual((initial["inserted"], initial["complete"]), (1, False))
+        row = self.db.fetch(M.COMPARE_TABLE)[0]
+        self.assertEqual(row["plc_sample_key"], "s1")
+        self.assertEqual([row["our_" + a] for a in "xyz"], [None] * 3)
+        self.assertEqual([row["site_" + a] for a in "xyz"], [0, 6200, 1300])
+        self.assertEqual([row["our_capture_" + a] for a in "xyz"], [0, -30, 88])
+        self.assertEqual([row["site_capture_" + a] for a in "xyz"], [-20, 300, 0])
+        self.assertEqual(self.lookup(PHOTO_A)["拍照结果坐标R"], 75)
 
-    def test_bind_result_waits_for_our_coordinates(self):
-        db = FakeDB()
-        db.db200["sig-9"] = _signal("sig-9", "2026-12-09 11:22:33.456")
-        db.pallets[12] = dict(pallet_id=12, run_id=8, pick_result_x=None,
-                              pick_result_y=None, pick_result_z=None)
-        stats = M.bind_result(db, sample_key="sig-9", pallet_id=12)
-        self.assertEqual(stats["inserted"], 0)
-        self.assertEqual(db.rows, [])
+        self.db._run_sql("UPDATE pallet_task SET pick_result_x=0, pick_result_y=-18, pick_result_z=42")
+        finished = M.bind_result(self.db, **args)
+        self.assertEqual((finished["updated"], finished["complete"]), (1, True))
+        self.assertEqual(M.bind_result(self.db, **args)["skipped"], 1)
+        [after] = self.db.fetch(M.COMPARE_TABLE)
+        self.assertEqual(row["compare_id"], after["compare_id"])
+        self.assertEqual([after["our_" + a] for a in "xyz"], [0, -18, 42])
+
+    def test_two_paths_same_basename_same_pallet_and_same_millisecond(self):
+        self.signal()
+        self.signal("s2", site=(14, 15, 16, 17), capture=(21, 22, 23, 24))
+        self.task()
+        M.bind_result(self.db, sample_key="s1", pallet_id=7, photo_path=PHOTO_A)
+        self.db._run_sql("UPDATE pallet_task SET pick_photo_path=?, pick_result_x=50, "
+                         "pick_result_y=52, pick_result_z=53", (PHOTO_B,))
+        M.bind_result(self.db, sample_key="s2", pallet_id=7, photo_path=PHOTO_B)
+        self.assertEqual(self.lookup(PHOTO_A.replace("\\", "/").upper())["sample_key"], "s1")
+        raw = self.lookup(PHOTO_B)
+        self.assertEqual(raw["sample_key"], "s2")
+        self.assertEqual([raw["拍照位坐标" + a] for a in "XYZR"], [21, 22, 23, 24])
+        self.assertEqual([raw["拍照结果坐标" + a] for a in "XYZR"], [14, 15, 16, 17])
+        self.assertIsNone(self.lookup(PHOTO_A, pallet=8))
+        self.assertIsNone(self.lookup(""))
+        self.assertIsNone(self.lookup(r"C:\other\rgb.jpg"))
+
+        old = M.bind_result(self.db, sample_key="s1", pallet_id=7, photo_path=PHOTO_A)
+        self.assertFalse(old["complete"])
+        self.assertIn("error", M.bind_result(self.db, sample_key="s1", pallet_id=7, photo_path=PHOTO_B))
+        self.signal("s3")
+        self.assertIn("error", M.bind_result(self.db, sample_key="s3", pallet_id=7, photo_path=PHOTO_A))
+        rows = self.db.fetch(M.COMPARE_TABLE, order="compare_id")
+        self.assertEqual(len(rows), 2)
+        self.assertIsNone(rows[0]["our_x"])
+        self.assertEqual(rows[1]["our_x"], 50)
+
+    def test_missing_photo_or_unknown_signal_cannot_create_an_unmatched_row(self):
+        self.signal()
+        self.task("")
+        self.assertIn("error", M.bind_result(self.db, sample_key="s1", pallet_id=7))
+        self.assertIn("error", M.bind_result(self.db, sample_key="unknown", pallet_id=7, photo_path=PHOTO_A))
+        self.assertEqual(self.db.fetch(M.COMPARE_TABLE), [])
+
+    def test_unregistered_path_on_stale_callback_cannot_establish_a_binding(self):
+        self.signal()
+        self.task(path=PHOTO_B, result=(110, 220, 330))
+        stats = M.bind_result(self.db, sample_key="s1", pallet_id=7, photo_path=PHOTO_A)
+        self.assertIn("error", stats)
+        self.assertIsNone(self.lookup(PHOTO_A))
+        self.assertEqual(self.db.fetch(M.COMPARE_TABLE), [])
+
+    def legacy(self, path=PHOTO_A, stamp=STAMP, **extra):
+        values = dict(pallet_id=7, run_id=9, photo_path=path, match_time=stamp, **extra)
+        return self.db.insert(M.COMPARE_TABLE, values)
+
+    def test_uniquely_resolved_legacy_row_can_be_completed_without_duplication(self):
+        self.signal()
+        self.task(result=(82, 83, 84))
+        old_id = self.legacy()
+        self.assertEqual(self.lookup(PHOTO_A)["sample_key"], "s1")
+        self.assertIsNone(self.db.fetch(M.COMPARE_TABLE)[0]["plc_sample_key"])
+        self.assertEqual(M.bind_result(self.db, sample_key="s1", pallet_id=7)["updated"], 1)
+        [row] = self.db.fetch(M.COMPARE_TABLE)
+        self.assertEqual((row["compare_id"], row["plc_sample_key"], row["our_x"]), (old_id, "s1", 82))
+
+    def test_legacy_time_matching_requires_unique_signal_and_unique_photo(self):
+        self.task()
+        self.signal()
+        self.signal("s2")
+        self.legacy()
+        self.assertIsNone(self.lookup(PHOTO_A))
+        self.assertIn("error", M.bind_result(self.db, sample_key="s1", pallet_id=7))
+        self.db._run_sql(f"DELETE FROM {M.DB200_TABLE} WHERE sample_key=?", ("s2",))
+        self.legacy(PHOTO_B)
+        self.assertIsNone(self.lookup(PHOTO_A))
+        self.assertIsNone(self.lookup(PHOTO_B))
+        self.assertTrue(all(row["plc_sample_key"] is None for row in self.db.fetch(M.COMPARE_TABLE)))
+
+    def test_missing_explicit_key_cannot_fall_back_to_a_different_signal_at_same_time(self):
+        self.signal()
+        self.legacy(plc_sample_key="missing")
+        self.assertIsNone(self.lookup(PHOTO_A))
 
     def test_no_clock_offset_logic_left(self):
         for name in ("link_all", "upsert_our", "upsert_db200", "OFFSET_S", "SETTLE_S"):
-            self.assertFalse(hasattr(M, name), f"{name} 已删除，不应再出现")
+            self.assertFalse(hasattr(M, name))
 
 
 if __name__ == "__main__":
