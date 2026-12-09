@@ -9,15 +9,18 @@ from storage import now_text
 class CameraCaptureStore:
     def __init__(self,db):self.db=db
 
-    def register_hik(self,path,point_id,*,run_id,capture_pose=None,captured_at=None,capture_meta=None):
+    def register_hik(self,path,point_id,*,run_id,capture_pose=None,captured_at=None,capture_meta=None,signal_fields=None):
         name=point_name(point_id)
         if name is None:raise ValueError('海康图像必须指定 P1～P8 角点编号')
         if not isinstance(run_id,int) or isinstance(run_id,bool) or run_id<=0:
             raise ValueError('海康图像必须指定现场对应的流程编号')
         path=Path(path).resolve()
         if not path.is_file():raise ValueError('海康图像文件不存在')
-        values=dict(run_id=run_id,corner_no=int(name[1:]),photo_path=str(path),captured_at=captured_at or now_text())
+        values=dict(run_id=run_id,corner_no=int(name[1:]),photo_path=str(path),
+                    captured_at=captured_at or now_text(),source_captured_at=captured_at)
         values['capture_image_signature']=image_signature(path)
+        if signal_fields:
+            values.update(signal_fields)
         if capture_meta is not None:values['capture_meta_json']=json.dumps(capture_meta,ensure_ascii=False,allow_nan=False)
         if capture_pose is not None:
             if len(capture_pose) not in (3,4):raise ValueError('拍照位需为 XYZ 或 XYZR')

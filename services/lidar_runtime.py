@@ -53,14 +53,14 @@ class ResidentLidarRuntime:
                                   initial_load_and_warmup_s=round(time.perf_counter()-start, 6))
             return dict(self._metadata, reused=False, prepare_s=self._metadata['initial_load_and_warmup_s'])
 
-    def process_file(self, path, *, progress=None, result_tag='radar_view'):
+    def process_file(self, path, *, progress=None, result_tag='radar_view', result_root=None):
         with self._lock:
             metadata = self.prepare(progress)
             service = self._service
             service.progress_callback = progress
             service._pipeline.progress_callback = progress
             try:
-                result = service.process_file(path, result_tag=result_tag)
+                result = service.process_file(path, result_tag=result_tag, result_root=result_root)
                 result['model_runtime'] = metadata
                 return result
             finally:

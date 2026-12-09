@@ -1,261 +1,337 @@
-/*
- Navicat Premium Data Transfer
-
- Source Server         : localhost
- Source Server Type    : MySQL
- Source Server Version : 80030
- Source Host           : localhost:3306
- Source Schema         : jushen_field_test
-
- Target Server Type    : MySQL
- Target Server Version : 80030
- File Encoding         : 65001
-
- Date: 08/12/2026 16:25:30
-*/
-
+-- 空库安装用结构脚本。在 MySQL 客户端选择目标数据库后执行。
+-- 已有业务库请启动本版程序，程序按实际字段属性升级并保留历史数据。
+-- 表与字段的中文说明可通过 SHOW FULL COLUMNS 查看；机械视图说明见 result_view_dictionary。
 SET NAMES utf8mb4;
-SET FOREIGN_KEY_CHECKS = 0;
 
--- ----------------------------
--- Table structure for hik_photo
--- ----------------------------
-DROP TABLE IF EXISTS `hik_photo`;
-CREATE TABLE `hik_photo`  (
-  `photo_id` int(0) NOT NULL AUTO_INCREMENT COMMENT '记录编号，自增',
-  `run_id` int(0) NULL DEFAULT NULL COMMENT '车次编号，逻辑对应 vehicle_run.run_id',
-  `vehicle_serial` SMALLINT NULL COMMENT '所属车次从PLC DBW304读取的流水号',
-  `corner_no` tinyint(0) NULL DEFAULT NULL COMMENT '角点编号1~8，Bool@102.0（待确认6：8个位还是一个编号）',
-  `photo_path` varchar(500) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL DEFAULT NULL COMMENT '照片路径（待确认11：DB200无此字段，本地留底）',
-  `capture_x` double NULL DEFAULT NULL COMMENT '拍照位坐标X Real@104（待确认5：发这组还是结果坐标）',
-  `capture_y` double NULL DEFAULT NULL COMMENT '拍照位坐标Y Real@108',
-  `capture_z` double NULL DEFAULT NULL COMMENT '拍照位坐标Z Real@112',
-  `capture_r` double NULL DEFAULT NULL COMMENT '拍照位坐标R Real@116（待确认2：单位）',
-  `result_x` double NULL DEFAULT NULL COMMENT '拍照结果坐标X Real@120（待确认5）',
-  `result_y` double NULL DEFAULT NULL COMMENT '拍照结果坐标Y Real@124',
-  `result_z` double NULL DEFAULT NULL COMMENT '拍照结果坐标Z Real@128',
-  `result_r` double NULL DEFAULT NULL COMMENT '拍照结果坐标R Real@132',
-  `captured_at` datetime(0) NULL DEFAULT NULL COMMENT '拍照时间',
-  `capture_meta_json` longtext CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL,
-  `capture_image_signature` char(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL DEFAULT NULL,
-  `world_result_json` longtext CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL,
-  `world_calibration_signature` char(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL DEFAULT NULL,
-  `world_coordinate_frame` varchar(30) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL DEFAULT NULL,
-  `camera_geometry_status` varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL DEFAULT NULL,
-  `pixel_u` double NULL DEFAULT NULL COMMENT 'YOLO原图角点u像素',
-  `pixel_v` double NULL DEFAULT NULL COMMENT 'YOLO原图角点v像素',
-  `pose_confidence` double NULL DEFAULT NULL,
-  `pose_elapsed_s` double NULL DEFAULT NULL,
-  `pose_status` varchar(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL DEFAULT NULL,
-  `pose_error` text CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL,
-  `pose_pixel_json` longtext CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL,
-  `pose_image_signature` char(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL DEFAULT NULL,
-  `pose_model_signature` char(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL DEFAULT NULL,
-  PRIMARY KEY (`photo_id`) USING BTREE
-) ENGINE = InnoDB AUTO_INCREMENT = 1 CHARACTER SET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT = '海康角点表：一个角点一条' ROW_FORMAT = Dynamic;
+CREATE TABLE IF NOT EXISTS `vehicle_run` (
+  `run_id` int NOT NULL AUTO_INCREMENT COMMENT '车次编号',
+  `vehicle_type` varchar(50) COLLATE utf8mb4_unicode_ci DEFAULT NULL COMMENT '车型：平板/高低板',
+  `plate_no` varchar(50) COLLATE utf8mb4_unicode_ci DEFAULT NULL COMMENT '车牌号',
+  `start_time` datetime DEFAULT NULL COMMENT '开始时间',
+  `end_time` datetime DEFAULT NULL COMMENT '结束时间',
+  `status` varchar(20) COLLATE utf8mb4_unicode_ci DEFAULT NULL COMMENT '进行中/已完成/中止',
+  `vehicle_serial` smallint DEFAULT NULL COMMENT 'PLC雷达流水号，1至30000循环',
+  `plc_endpoint` varchar(2048) COLLATE utf8mb4_unicode_ci DEFAULT NULL COMMENT '由该PLC采集流程建立的车次',
+  PRIMARY KEY (`run_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='现场装车车次及起止状态';
 
--- ----------------------------
--- Table structure for mech_db200_compare
--- ----------------------------
-DROP TABLE IF EXISTS `mech_db200_compare`;
-CREATE TABLE `mech_db200_compare`  (
-  `compare_id` int(0) NOT NULL AUTO_INCREMENT,
-  `run_id` int(0) NULL DEFAULT NULL COMMENT '车次',
-  `vehicle_serial` SMALLINT NULL COMMENT '所属车次从PLC DBW304读取的流水号',
-  `pallet_id` int(0) NULL DEFAULT NULL COMMENT '托盘',
-  `photo_path` varchar(500) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL DEFAULT NULL COMMENT '本次计算用的照片',
-  `match_time` datetime(3) NULL DEFAULT NULL COMMENT '配对的叉取上升沿被本机采集的时间',
-  `plc_sample_key` char(36) CHARACTER SET ascii NULL UNIQUE COMMENT 'plc_db200_fork_send.sample_key',
-  `plc_photo_hash` char(64) CHARACTER SET ascii NULL UNIQUE COMMENT '规范化照片完整路径的SHA-256',
-  `our_x` double NULL DEFAULT NULL COMMENT '本机算的插取点X(mm)',
-  `our_y` double NULL DEFAULT NULL COMMENT '本机算的插取点Y(mm)',
-  `our_z` double NULL DEFAULT NULL COMMENT '本机算的插取点Z(mm)',
-  `site_x` double NULL DEFAULT NULL COMMENT 'DB200拍照结果坐标X(插取点,mm)',
-  `site_y` double NULL DEFAULT NULL COMMENT 'DB200拍照结果坐标Y(插取点,mm)',
-  `site_z` double NULL DEFAULT NULL COMMENT 'DB200拍照结果坐标Z(插取点,mm)',
-  `our_capture_x` double NULL COMMENT '本机拍照位X(mm，flange_pose换算)',
-  `our_capture_y` double NULL COMMENT '本机拍照位Y(mm，flange_pose换算)',
-  `our_capture_z` double NULL COMMENT '本机拍照位Z(mm，flange_pose换算)',
-  `site_capture_x` double NULL COMMENT 'DB200拍照位坐标X(mm)',
-  `site_capture_y` double NULL COMMENT 'DB200拍照位坐标Y(mm)',
-  `site_capture_z` double NULL COMMENT 'DB200拍照位坐标Z(mm)',
-  PRIMARY KEY (`compare_id`) USING BTREE,
-  INDEX `idx_cmp_run`(`run_id`) USING BTREE,
-  INDEX `idx_cmp_time`(`match_time`) USING BTREE
-) ENGINE = InnoDB AUTO_INCREMENT = 3 CHARACTER SET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT = '梅卡本机插取点与DB200现场插取点比对：一个托盘一条' ROW_FORMAT = Dynamic;
+CREATE TABLE IF NOT EXISTS `radar_measure` (
+  `measure_id` int NOT NULL AUTO_INCREMENT COMMENT '本机雷达测量编号',
+  `run_id` int DEFAULT NULL COMMENT '内部车次编号，对应 vehicle_run.run_id',
+  `high_low_board_flag` tinyint DEFAULT NULL COMMENT '本机板型，1 高低板、0 平板、NULL 未确定',
+  `has_dunnage` int DEFAULT NULL COMMENT '本机临时支撑物识别，1 有、0 无、NULL 未确定',
+  `has_front_baffle` int DEFAULT NULL COMMENT '本机前挡板识别，1 有、0 无、NULL 未确定',
+  `length` int DEFAULT NULL COMMENT '本机计算的首块板长度，mm',
+  `width` int DEFAULT NULL COMMENT '本机计算的首块板宽度，mm',
+  `height` int DEFAULT NULL COMMENT '本机计算的首块板平均板面高度，mm',
+  `deflection_angle` int DEFAULT NULL COMMENT '本机估算的车板方向偏转角，度',
+  `front_board_length` int DEFAULT NULL COMMENT '本机计算的前车板长度，mm',
+  `front_board_width` int DEFAULT NULL COMMENT '本机计算的前车板宽度，mm',
+  `front_board_height` int DEFAULT NULL COMMENT '本机计算的前车板平均板面高度，mm',
+  `rear_board_length` int DEFAULT NULL COMMENT '本机计算的后车板长度，mm',
+  `rear_board_width` int DEFAULT NULL COMMENT '本机计算的后车板宽度，mm',
+  `rear_board_height` int DEFAULT NULL COMMENT '本机计算的后车板平均板面高度，mm',
+  `corners_json` varchar(2000) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL COMMENT '本机按几何点序保存的角点 XYZ 列表，mm',
+  `comp_axe1` int DEFAULT NULL COMMENT '人工补偿参数 AxE1 原值',
+  `comp_axe2` int DEFAULT NULL COMMENT '人工补偿参数 AxE2 原值',
+  `comp_ay` int DEFAULT NULL COMMENT '人工补偿参数 Ay 原值',
+  `point_cloud_path` varchar(500) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL COMMENT '本次计算所用点云的本地路径',
+  `scan_time` datetime DEFAULT NULL COMMENT '旧版扫描时间，源文件名不可解析时可能来自修改时间',
+  `measured_at` datetime DEFAULT NULL COMMENT '本次算法计算结束的本机时间',
+  `rough_corners_json` varchar(2000) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL COMMENT '雷达本机粗定位角点 XYZ 列表，mm',
+  `hik_guide_json` varchar(2000) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL COMMENT '与本次雷达测量明确关联的现场海康引导坐标组',
+  `manual_compensation_json` varchar(500) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL COMMENT '本次测量的人工补偿参数原文',
+  `source_captured_at` datetime(3) DEFAULT NULL COMMENT '工控机源点云的实际扫描时间，无法可靠读取时为空',
+  `source_mode` varchar(12) COLLATE utf8mb4_unicode_ci DEFAULT NULL COMMENT 'automatic/manual',
+  `source_file_name` varchar(255) COLLATE utf8mb4_unicode_ci DEFAULT NULL COMMENT '原始点云文件名',
+  `file_signature` char(64) COLLATE utf8mb4_unicode_ci DEFAULT NULL COMMENT '提交时的文件版本',
+  `processing_status` varchar(20) COLLATE utf8mb4_unicode_ci DEFAULT NULL COMMENT 'queued/running/completed/partial/failed',
+  `processing_error` text COLLATE utf8mb4_unicode_ci COMMENT '处理失败或复核原因',
+  `result_json_path` varchar(500) COLLATE utf8mb4_unicode_ci DEFAULT NULL COMMENT '完整算法结果文件',
+  `segmented_cloud_path` varchar(500) COLLATE utf8mb4_unicode_ci DEFAULT NULL COMMENT '完整分割点云文件',
+  `algorithm_result_json` longtext COLLATE utf8mb4_unicode_ci COMMENT '本软件完整计算结果',
+  `reference_result_json` longtext COLLATE utf8mb4_unicode_ci COMMENT '现场参考数据，未接入留空',
+  `comparison_json` longtext COLLATE utf8mb4_unicode_ci COMMENT '同坐标系下的比对结果，未对齐留空',
+  `vehicle_serial` smallint DEFAULT NULL COMMENT '所属车次从PLC DBW304读取的流水号',
+  PRIMARY KEY (`measure_id`),
+  KEY `idx_radar_run` (`run_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='每次本机雷达测量及其几何结果';
 
--- ----------------------------
--- Table structure for pallet_task
--- ----------------------------
-DROP TABLE IF EXISTS `pallet_task`;
-CREATE TABLE `pallet_task`  (
-  `pallet_id` int(0) NOT NULL AUTO_INCREMENT COMMENT '记录编号，自增',
-  `run_id` int(0) NULL DEFAULT NULL COMMENT '车次编号，逻辑对应 vehicle_run.run_id',
-  `vehicle_serial` SMALLINT NULL COMMENT '所属车次从PLC DBW304读取的流水号',
-  `round_no` int(0) NULL DEFAULT NULL COMMENT '本车第几托盘，从1开始',
-  `pick_photo_path` varchar(500) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL DEFAULT NULL COMMENT '插孔照片路径（待确认11：DB200无此字段）',
-  `pick_capture_x` double NULL DEFAULT NULL COMMENT '拍插孔时拍照位坐标X Real@2，清单要求下传',
-  `pick_capture_y` double NULL DEFAULT NULL COMMENT '拍照位坐标Y Real@6',
-  `pick_capture_z` double NULL DEFAULT NULL COMMENT '拍照位坐标Z Real@10',
-  `pick_capture_r` double NULL DEFAULT NULL COMMENT '拍照位坐标R Real@14（待确认2：单位）',
-  `pick_result_x` double NULL DEFAULT NULL COMMENT '算法插取坐标X Real@18，清单要求下传',
-  `pick_result_y` double NULL DEFAULT NULL COMMENT '插取坐标Y Real@22',
-  `pick_result_z` double NULL DEFAULT NULL COMMENT '插取坐标Z Real@26',
-  `pick_result_r` double NULL DEFAULT NULL COMMENT '插取坐标R Real@30',
-  `place_capture_x` double NULL DEFAULT NULL COMMENT '放货后叉臂停稳拍照位X（待确认7：DB200四组里找不到对应字段）',
-  `place_capture_y` double NULL DEFAULT NULL COMMENT '放货后拍照位Y（待确认7）',
-  `place_capture_z` double NULL DEFAULT NULL COMMENT '放货后拍照位Z（待确认7）',
-  `place_capture_r` double NULL DEFAULT NULL COMMENT '放货后拍照位R（待确认7）',
-  `place_photo_path` varchar(500) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL DEFAULT NULL COMMENT '放货后照片路径（待确认11）',
-  `pick_done` tinyint(0) NULL DEFAULT NULL COMMENT '插取完成1/0（待确认11：DB200无对应字段）',
-  `started_at` datetime(0) NULL DEFAULT NULL COMMENT '本托盘开始时间',
-  `finished_at` datetime(0) NULL DEFAULT NULL COMMENT '本托盘结束时间',
-  `pick_capture_meta_json` longtext CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL,
-  `place_capture_meta_json` longtext CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL,
-  `pick_algorithm_result_json` longtext CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL,
-  `place_algorithm_result_json` longtext CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL,
-  `pick_algorithm_model_signature` char(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL DEFAULT NULL,
-  `place_algorithm_model_signature` char(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL DEFAULT NULL,
-  `pick_algorithm_image_signature` char(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL DEFAULT NULL,
-  `place_algorithm_image_signature` char(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL DEFAULT NULL,
-  `pick_site_xyzr_json` varchar(1000) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL DEFAULT NULL COMMENT '现场返回的插取点XYZR，与本软件结果分开',
-  `pick_captured_at` datetime(3) NULL DEFAULT NULL,
-  `place_captured_at` datetime(3) NULL DEFAULT NULL,
-  `pick_image_signature` char(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL DEFAULT NULL,
-  `place_image_signature` char(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL DEFAULT NULL,
-  `place_plc_json` varchar(1000) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL DEFAULT NULL COMMENT '放货位PLC坐标',
-  `actual_pose_json` varchar(1000) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL DEFAULT NULL COMMENT '货物实际位置',
-  `deviation_json` varchar(1000) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL DEFAULT NULL COMMENT '实际位置与放货位偏差',
-  PRIMARY KEY (`pallet_id`) USING BTREE
-) ENGINE = InnoDB AUTO_INCREMENT = 2 CHARACTER SET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT = '托盘作业表：一个托盘一条' ROW_FORMAT = Dynamic;
+CREATE TABLE IF NOT EXISTS `hik_photo` (
+  `photo_id` int NOT NULL AUTO_INCREMENT COMMENT '本机海康拍摄记录编号',
+  `run_id` int DEFAULT NULL COMMENT '内部车次编号，对应 vehicle_run.run_id',
+  `corner_no` tinyint DEFAULT NULL COMMENT '本次拍摄对应的物理角点编号 P1 至 P8',
+  `photo_path` varchar(500) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL COMMENT '海康角点强度图原始文件路径',
+  `capture_x` double DEFAULT NULL COMMENT '拍摄时使用的实际拍照位 X，mm',
+  `capture_y` double DEFAULT NULL COMMENT '拍摄时使用的实际拍照位 Y，mm',
+  `capture_z` double DEFAULT NULL COMMENT '拍摄时使用的实际拍照位 Z，mm',
+  `capture_r` double DEFAULT NULL COMMENT '拍摄时使用的实际拍照位 R，转动轴原值',
+  `result_x` double DEFAULT NULL COMMENT '本机角点世界坐标 X，mm',
+  `result_y` double DEFAULT NULL COMMENT '本机角点世界坐标 Y，mm',
+  `result_z` double DEFAULT NULL COMMENT '本机角点世界坐标 Z，mm',
+  `result_r` double DEFAULT NULL COMMENT '历史角点姿态 R；无算法结果时为空',
+  `captured_at` datetime DEFAULT NULL COMMENT '原有拍摄登记时间，历史数据可来自本机或 PLC 接收时间',
+  `shot_no` tinyint unsigned DEFAULT NULL COMMENT '海康本车实际拍摄次序，平板 1 至 4，高低板 1 至 6',
+  `source_captured_at` datetime(3) DEFAULT NULL COMMENT '工控机海康原图的拍摄时间，无法可靠读取时为空',
+  `match_status` varchar(32) COLLATE utf8mb4_unicode_ci DEFAULT NULL COMMENT '海康文件组与 PLC 角点事件的匹配依据或待核对状态',
+  `sample_key` char(36) COLLATE utf8mb4_unicode_ci DEFAULT NULL COMMENT 'DB200视觉角点信号sample_key',
+  `site_result_x` double DEFAULT NULL COMMENT 'DB200拍照结果坐标X(mm)',
+  `site_result_y` double DEFAULT NULL COMMENT 'DB200拍照结果坐标Y(mm)',
+  `site_result_z` double DEFAULT NULL COMMENT 'DB200拍照结果坐标Z(mm)',
+  `site_result_r` double DEFAULT NULL COMMENT 'DB200拍照结果坐标R(度)',
+  `capture_meta_json` longtext CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci COMMENT '拍摄时同步的深度、点云、位姿和元数据',
+  `capture_image_signature` char(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL COMMENT '首次登记原图时的文件版本签名',
+  `world_result_json` longtext CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci COMMENT '世界坐标换算详情及所用标定',
+  `world_calibration_signature` char(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL COMMENT '三维换算所用几何输入和标定版本签名',
+  `world_coordinate_frame` varchar(30) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL COMMENT '本机输出三维点的坐标系',
+  `camera_geometry_status` varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL COMMENT '深度、点云等几何输入处理状态',
+  `pixel_u` double DEFAULT NULL COMMENT 'YOLO原图角点u像素',
+  `pixel_v` double DEFAULT NULL COMMENT 'YOLO原图角点v像素',
+  `pose_confidence` double DEFAULT NULL COMMENT '原图像素角点识别置信度',
+  `pose_elapsed_s` double DEFAULT NULL COMMENT '角点检测用时，秒',
+  `pose_status` varchar(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL COMMENT '角点算法推理状态',
+  `pose_error` text CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci COMMENT '角点算法错误或缺少输入原因',
+  `pose_pixel_json` longtext CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci COMMENT '原图坐标系下的像素检测结果',
+  `pose_image_signature` char(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL COMMENT '本次角点推理使用的原图版本签名',
+  `pose_model_signature` char(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL COMMENT '本次角点推理使用的模型版本签名',
+  `vehicle_serial` smallint DEFAULT NULL COMMENT '所属车次从PLC DBW304读取的流水号',
+  PRIMARY KEY (`photo_id`),
+  KEY `idx_hik_run` (`run_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='海康单次角点拍摄及本机识别';
 
--- ----------------------------
--- Table structure for plc_db200_corner_rev
--- ----------------------------
-DROP TABLE IF EXISTS `plc_db200_corner_rev`;
-CREATE TABLE `plc_db200_corner_rev`  (
-  `id` bigint(0) UNSIGNED NOT NULL AUTO_INCREMENT,
+CREATE TABLE IF NOT EXISTS `pallet_task` (
+  `pallet_id` int NOT NULL AUTO_INCREMENT COMMENT '本机托盘作业编号',
+  `run_id` int DEFAULT NULL COMMENT '内部车次编号，对应 vehicle_run.run_id',
+  `round_no` int DEFAULT NULL COMMENT '本车内托盘的顺序编号，从 1 起，每排先右后左',
+  `pick_photo_path` varchar(500) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL COMMENT '叉取原始彩色图本地路径',
+  `pick_capture_x` double DEFAULT NULL COMMENT '叉取拍照位 X，mm',
+  `pick_capture_y` double DEFAULT NULL COMMENT '叉取拍照位 Y，mm',
+  `pick_capture_z` double DEFAULT NULL COMMENT '叉取拍照位 Z，mm',
+  `pick_capture_r` double DEFAULT NULL COMMENT '叉取拍照位 R，转动轴原值',
+  `pick_result_x` double DEFAULT NULL COMMENT '本机插取点 X，PLC 基坐标系，mm',
+  `pick_result_y` double DEFAULT NULL COMMENT '本机插取点 Y，PLC 基坐标系，mm',
+  `pick_result_z` double DEFAULT NULL COMMENT '本机插取点 Z，PLC 基坐标系，mm',
+  `pick_result_r` double DEFAULT NULL COMMENT '本机插取点 R，未提供时为空',
+  `place_capture_x` double DEFAULT NULL COMMENT '放置后监测拍照位 X，mm',
+  `place_capture_y` double DEFAULT NULL COMMENT '放置后监测拍照位 Y，mm',
+  `place_capture_z` double DEFAULT NULL COMMENT '放置后监测拍照位 Z，mm',
+  `place_capture_r` double DEFAULT NULL COMMENT '放置后监测拍照位 R，转动轴原值',
+  `place_photo_path` varchar(500) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL COMMENT '放置后监测原始彩色图本地路径',
+  `pick_done` tinyint DEFAULT NULL COMMENT '现场插取或放货完成反馈；NULL 为尚无反馈',
+  `started_at` datetime DEFAULT NULL COMMENT '托盘任务开始时间',
+  `finished_at` datetime DEFAULT NULL COMMENT '托盘任务完成时间',
+  `place_plc_json` varchar(1000) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL COMMENT '现场放货位坐标及元数据，仅有实际记录时填写',
+  `actual_pose_json` varchar(1000) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL COMMENT '货物实际位置记录，数值与单位按来源保留',
+  `deviation_json` varchar(1000) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL COMMENT '托盘放置偏差或人工观察记录；各项保留原始单位',
+  `pick_source_captured_at` datetime(3) DEFAULT NULL COMMENT '工控机梅卡原始彩色图的拍摄时间，无法可靠读取时为空',
+  `pick_match_status` varchar(32) COLLATE utf8mb4_unicode_ci DEFAULT NULL COMMENT '叉取照片组与 PLC 信号的匹配依据或待核对状态',
+  `manual_observed_at` datetime(3) DEFAULT NULL COMMENT '操作员选择或填写的放置后实际观测时间',
+  `manual_recorded_at` datetime(3) DEFAULT NULL COMMENT '操作员提交放置后监测记录的本机时间',
+  `manual_operator` varchar(100) COLLATE utf8mb4_unicode_ci DEFAULT NULL COMMENT '放置后监测记录的登记人',
+  `manual_note` text COLLATE utf8mb4_unicode_ci COMMENT '人工填写的放置后实测数据或观察说明',
+  `pick_capture_meta_json` longtext CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci COMMENT '叉取深度、位姿、标定及其他同步采集元数据',
+  `place_capture_meta_json` longtext CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci COMMENT '放置后监测深度、位姿、标定及其他同步采集元数据',
+  `pick_algorithm_result_json` longtext CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci COMMENT '叉取本机算法推理、空间信息及复核详情',
+  `place_algorithm_result_json` longtext CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci COMMENT '放置后监测本机算法推理、空间信息及复核详情',
+  `pick_algorithm_model_signature` char(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL COMMENT '叉取使用的模型版本签名',
+  `place_algorithm_model_signature` char(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL COMMENT '放置后监测使用的模型版本签名',
+  `pick_algorithm_image_signature` char(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL COMMENT '叉取本次推理使用的照片版本签名',
+  `place_algorithm_image_signature` char(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL COMMENT '放置后监测本次推理使用的照片版本签名',
+  `pick_site_xyzr_json` varchar(1000) COLLATE utf8mb4_unicode_ci DEFAULT NULL COMMENT '现场返回的插取点XYZR，与本软件结果分开',
+  `pick_captured_at` datetime(3) DEFAULT NULL COMMENT '叉取拍照登记时间，历史记录可回退本机时间',
+  `place_captured_at` datetime(3) DEFAULT NULL COMMENT '放置后监测拍照登记时间，历史记录可回退本机时间',
+  `pick_image_signature` char(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL COMMENT '叉取原始照片登记时的文件版本签名',
+  `place_image_signature` char(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL COMMENT '放置后监测原始照片登记时的文件版本签名',
+  `vehicle_serial` smallint DEFAULT NULL COMMENT '所属车次从PLC DBW304读取的流水号',
+  PRIMARY KEY (`pallet_id`),
+  KEY `idx_pallet_run` (`run_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='每个托盘的叉取、放置及人工监测';
+
+CREATE TABLE IF NOT EXISTS `verticality_check` (
+  `check_id` int NOT NULL AUTO_INCREMENT COMMENT '垂直度检查记录编号',
+  `run_id` int DEFAULT NULL COMMENT '内部车次编号，对应 vehicle_run.run_id',
+  `pallet_id` int DEFAULT NULL COMMENT '本机托盘作业编号',
+  `center_deflect_0` int DEFAULT NULL COMMENT '垂直度源记录的中心点 0 偏转值',
+  `center_deflect_1` int DEFAULT NULL COMMENT '垂直度源记录的中心点 1 偏转值',
+  `captured_at` datetime DEFAULT NULL COMMENT '本次垂直度检查的采集时间',
+  `vehicle_serial` smallint DEFAULT NULL COMMENT '所属车次从PLC DBW304读取的流水号',
+  PRIMARY KEY (`check_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='历史与现场垂直度记录';
+
+CREATE TABLE IF NOT EXISTS `transfer_log` (
+  `transfer_id` int NOT NULL AUTO_INCREMENT COMMENT '本地流程记录编号',
+  `run_id` int DEFAULT NULL COMMENT '内部车次编号，对应 vehicle_run.run_id',
+  `pallet_id` int DEFAULT NULL COMMENT '本机托盘作业编号',
+  `group_code` varchar(30) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL COMMENT '雷达、角点、叉取或垂直度业务组代码',
+  `step_code` varchar(30) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL COMMENT '该记录所属装车流程步骤',
+  `payload_json` varchar(4000) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL COMMENT '本次流程记录的实际业务载荷',
+  `sent_at` datetime DEFAULT NULL COMMENT '本机登记或传输的时间',
+  `ack_received` tinyint DEFAULT NULL COMMENT '是否收到确认；没有回执时为空',
+  `parse_status` varchar(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL COMMENT '本次记录的处理或解析状态',
+  `vehicle_serial` smallint DEFAULT NULL COMMENT '所属车次从PLC DBW304读取的流水号',
+  PRIMARY KEY (`transfer_id`),
+  KEY `idx_transfer_run` (`run_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='装车步骤的本地留档或模拟传输日志';
+
+CREATE TABLE IF NOT EXISTS `mech_db200_compare` (
+  `compare_id` int NOT NULL AUTO_INCREMENT COMMENT '本机与现场结果比对记录编号',
+  `run_id` int DEFAULT NULL COMMENT '车次',
+  `pallet_id` int DEFAULT NULL COMMENT '托盘',
+  `photo_path` varchar(500) COLLATE utf8mb4_unicode_ci DEFAULT NULL COMMENT '本次计算用的照片',
+  `match_time` datetime(3) DEFAULT NULL COMMENT '配对的叉取上升沿被本机采集的时间',
+  `plc_sample_key` char(36) CHARACTER SET ascii COLLATE ascii_general_ci DEFAULT NULL COMMENT 'plc_db200_fork_send.sample_key',
+  `plc_photo_hash` char(64) CHARACTER SET ascii COLLATE ascii_general_ci DEFAULT NULL COMMENT '规范化照片完整路径的SHA-256',
+  `our_x` double DEFAULT NULL COMMENT '本机算的插取点X(mm)',
+  `our_y` double DEFAULT NULL COMMENT '本机算的插取点Y(mm)',
+  `our_z` double DEFAULT NULL COMMENT '本机算的插取点Z(mm)',
+  `site_x` double DEFAULT NULL COMMENT 'DB200拍照结果坐标X(插取点,mm)',
+  `site_y` double DEFAULT NULL COMMENT 'DB200拍照结果坐标Y(插取点,mm)',
+  `site_z` double DEFAULT NULL COMMENT 'DB200拍照结果坐标Z(插取点,mm)',
+  `our_capture_x` double DEFAULT NULL COMMENT '本机拍照位X(mm，flange_pose换算)',
+  `our_capture_y` double DEFAULT NULL COMMENT '本机拍照位Y(mm，flange_pose换算)',
+  `our_capture_z` double DEFAULT NULL COMMENT '本机拍照位Z(mm，flange_pose换算)',
+  `site_capture_x` double DEFAULT NULL COMMENT 'DB200拍照位坐标X(mm)',
+  `site_capture_y` double DEFAULT NULL COMMENT 'DB200拍照位坐标Y(mm)',
+  `site_capture_z` double DEFAULT NULL COMMENT 'DB200拍照位坐标Z(mm)',
+  `vehicle_serial` smallint DEFAULT NULL COMMENT '所属车次从PLC DBW304读取的流水号',
+  PRIMARY KEY (`compare_id`),
+  UNIQUE KEY `plc_sample_key` (`plc_sample_key`),
+  UNIQUE KEY `plc_photo_hash` (`plc_photo_hash`),
+  KEY `idx_cmp_run` (`run_id`),
+  KEY `idx_cmp_time` (`match_time`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='梅卡本机插取点与DB200现场插取点比对：一个托盘一条';
+
+CREATE TABLE IF NOT EXISTS `radar_db200_link` (
+  `link_id` int NOT NULL AUTO_INCREMENT COMMENT '本机测量与现场采样的关联编号',
+  `run_id` int DEFAULT NULL COMMENT '车次',
+  `measure_id` int DEFAULT NULL COMMENT '本机radar_measure测量记录',
+  `sample_key` char(36) CHARACTER SET ascii COLLATE ascii_general_ci DEFAULT NULL COMMENT 'DB200雷达采集批次',
+  `match_time` datetime(3) DEFAULT NULL COMMENT 'DB200信号的received_at（本机钟），同时作为配对去重键',
+  `scan_time` datetime DEFAULT NULL COMMENT '信号触发拉到的ITL文件名解析出的雷达工控机扫描时间',
+  `db_received_at` datetime(3) DEFAULT NULL COMMENT 'DB200本机采集时间',
+  `time_gap_s` double DEFAULT NULL COMMENT 'received_at−scan_time秒数（含时钟差，仅留档不参与配对）',
+  `vehicle_serial` smallint DEFAULT NULL COMMENT '所属车次从PLC DBW304读取的流水号',
+  PRIMARY KEY (`link_id`),
+  KEY `idx_radar_link_run` (`run_id`),
+  KEY `idx_radar_link_time` (`match_time`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='雷达本机扫描与DB200现场雷达数据对应关系：一车一条';
+
+CREATE TABLE IF NOT EXISTS `radar_db200_compare` (
+  `compare_id` int NOT NULL AUTO_INCREMENT COMMENT '本机与现场结果比对记录编号',
+  `run_id` int DEFAULT NULL COMMENT '车次',
+  `measure_id` int DEFAULT NULL COMMENT '本机radar_measure测量记录',
+  `sample_key` char(36) CHARACTER SET ascii COLLATE ascii_general_ci DEFAULT NULL COMMENT 'DB200雷达采集批次',
+  `corner_no` tinyint DEFAULT NULL COMMENT '角点序号1~8，与PLC坐标Xn/Yn/Zn对齐',
+  `match_time` datetime(3) DEFAULT NULL COMMENT 'DB200信号的received_at（本机钟）',
+  `scan_time` datetime DEFAULT NULL COMMENT 'ITL文件名解析的雷达工控机扫描时间',
+  `point_cloud_path` varchar(500) COLLATE utf8mb4_unicode_ci DEFAULT NULL COMMENT '本次计算用的点云文件',
+  `our_x` double DEFAULT NULL COMMENT '本机算法角点X(mm)',
+  `our_y` double DEFAULT NULL COMMENT '本机算法角点Y(mm)',
+  `our_z` double DEFAULT NULL COMMENT '本机算法角点Z(mm)',
+  `site_x` double DEFAULT NULL COMMENT 'DB200现场角点X(mm，坐标Xn)',
+  `site_y` double DEFAULT NULL COMMENT 'DB200现场角点Y(mm，坐标Yn)',
+  `site_z` double DEFAULT NULL COMMENT 'DB200现场角点Z(mm，坐标Zn)',
+  PRIMARY KEY (`compare_id`),
+  UNIQUE KEY `uq_radar_cmp` (`sample_key`,`corner_no`),
+  KEY `idx_radar_cmp_run` (`run_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='雷达本机角点与DB200现场角点比对：一个角点一条，平板4条/高低板8条';
+
+CREATE TABLE IF NOT EXISTS `hik_db200_compare` (
+  `compare_id` int NOT NULL AUTO_INCREMENT COMMENT '本机与现场结果比对记录编号',
+  `run_id` int DEFAULT NULL COMMENT '车次，来自同一信号的hik_photo登记',
+  `sample_key` char(36) CHARACTER SET ascii COLLATE ascii_general_ci DEFAULT NULL COMMENT 'plc_db200_corner_send.sample_key，一个信号一个角点',
+  `corner_no` tinyint DEFAULT NULL COMMENT '本次实拍的物理点号 P1 至 P8，拍照顺序单独记录',
+  `photo_id` int DEFAULT NULL COMMENT '本机hik_photo.photo_id',
+  `photo_path` varchar(500) COLLATE utf8mb4_unicode_ci DEFAULT NULL COMMENT '本次计算用的intensity照片',
+  `match_time` datetime(3) DEFAULT NULL COMMENT 'DB200角点信号被本机采集的时间',
+  `our_x` double DEFAULT NULL COMMENT '本机算法世界坐标X(mm)',
+  `our_y` double DEFAULT NULL COMMENT '本机算法世界坐标Y(mm)',
+  `our_z` double DEFAULT NULL COMMENT '本机算法世界坐标Z(mm)',
+  `site_x` double DEFAULT NULL COMMENT 'DB200拍照结果坐标X(mm)',
+  `site_y` double DEFAULT NULL COMMENT 'DB200拍照结果坐标Y(mm)',
+  `site_z` double DEFAULT NULL COMMENT 'DB200拍照结果坐标Z(mm)',
+  PRIMARY KEY (`compare_id`),
+  UNIQUE KEY `uq_hik_cmp_sample` (`sample_key`),
+  KEY `idx_hik_cmp_run` (`run_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='海康本机角点与DB200现场角点比对：一个角点信号一条，偏差现算不入库';
+
+CREATE TABLE IF NOT EXISTS `capture_archive` (
+  `capture_id` bigint unsigned NOT NULL AUTO_INCREMENT COMMENT '采集组内部编号',
+  `run_id` int NOT NULL COMMENT '所属车次 vehicle_run.run_id',
+  `channel` varchar(12) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL COMMENT '设备通道 hik、mech 或 radar',
+  `source_key` char(64) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL COMMENT '源设备及本轮原始采集标识的 SHA-256；跨车去重',
+  `captured_at` datetime(3) DEFAULT NULL COMMENT '工控机原始采集时间；无法可靠获取时为空',
+  `event_key` char(36) CHARACTER SET ascii COLLATE ascii_general_ci DEFAULT NULL COMMENT '本通道 PLC send 行的 sample_key，人工记录可为空',
+  `corner_no` tinyint DEFAULT NULL COMMENT '海康实拍的物理角点 P1 至 P8',
+  `pallet_seq` int DEFAULT NULL COMMENT '本车托盘序号，从 1 起',
+  `phase` varchar(32) NOT NULL COMMENT '本次采集的用途或处理阶段',
+  `archive_status` varchar(32) NOT NULL COMMENT '本轮文件复制状态，由归档任务上报',
+  `updated_at` datetime(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3) COMMENT '本机最后一次更新归档信息的时间',
+  PRIMARY KEY (`capture_id`),
+  UNIQUE KEY `uq_source_capture` (`channel`,`source_key`),
+  UNIQUE KEY `uq_capture_event` (`channel`,`event_key`),
+  KEY `idx_capture_run` (`run_id`,`channel`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='本轮采集与车次、信号及源文件组的归属';
+
+CREATE TABLE IF NOT EXISTS `capture_archive_file` (
+  `file_id` bigint unsigned NOT NULL AUTO_INCREMENT COMMENT '归档文件内部编号',
+  `capture_id` bigint unsigned NOT NULL COMMENT '对应 capture_archive.capture_id',
+  `source_path_hash` binary(32) NOT NULL COMMENT '规范化源相对路径的 SHA-256，仅用于本组文件去重',
+  `source_relpath` text NOT NULL COMMENT '相对工控机共享目录的原始路径',
+  `archive_relpath` text COMMENT '相对本机数据根目录的路径',
+  `size_bytes` bigint unsigned DEFAULT NULL COMMENT '源文件大小，单位字节',
+  `archived_at` datetime(3) DEFAULT NULL COMMENT '此文件最近一次成功校验并拷贝完成的时间',
+  PRIMARY KEY (`file_id`),
+  UNIQUE KEY `uq_capture_file` (`capture_id`,`source_path_hash`),
+  CONSTRAINT `capture_archive_file_ibfk_1` FOREIGN KEY (`capture_id`) REFERENCES `capture_archive` (`capture_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='逐文件记录工控机原始路径、车次内归档路径与完成时间';
+
+CREATE TABLE IF NOT EXISTS `result_view_dictionary` (
+  `view_name` varchar(64) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL COMMENT '机械结果 SQL 视图名称',
+  `field_name` varchar(64) NOT NULL COMMENT '视图列名；空字符串表示视图本身',
+  `field_position` smallint unsigned NOT NULL COMMENT '列的展示顺序；0 为视图说明',
+  `description` varchar(500) NOT NULL COMMENT '中文含义、单位、来源或空值语义',
+  `definition_hash` char(64) CHARACTER SET ascii COLLATE ascii_general_ci DEFAULT NULL COMMENT '本版视图 SQL 和注释的标识，记录在视图说明行',
+  `updated_at` datetime(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3) COMMENT '本说明最后一次更新的本机时间',
+  PRIMARY KEY (`view_name`,`field_name`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='机械结果视图和各列说明；MySQL 视图没有独立 COMMENT 属性';
+
+CREATE TABLE IF NOT EXISTS `plc_db200_result_state` (
+  `source_group` binary(32) NOT NULL COMMENT 'PLC 连接来源与业务分组的 SHA-256 标识',
+  `last_sample_key` char(36) CHARACTER SET ascii COLLATE ascii_general_ci DEFAULT NULL COMMENT '该来源及业务分组最近保留的采样编号',
+  PRIMARY KEY (`source_group`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='每一采集来源及数据组最近保留的结果';
+
+CREATE TABLE IF NOT EXISTS `plc_db200_result_receipt` (
+  `source_group` binary(32) NOT NULL COMMENT 'PLC 连接来源与业务分组的 SHA-256 标识',
+  `sample_key` char(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL COMMENT '当前业务区内的采样标识；不同业务区可共享同一轮编号',
+  `archived` tinyint(1) DEFAULT NULL COMMENT '是否已保留本次采样；NULL 为事务中尚待决定',
+  PRIMARY KEY (`source_group`,`sample_key`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='采样重试时复用原归档决定';
+
+CREATE TABLE IF NOT EXISTS `plc_db200_vehicle_state` (
+  `source_hash` binary(32) NOT NULL COMMENT 'PLC 采集来源的 SHA-256 标识',
+  `active_run_id` int DEFAULT NULL COMMENT '当前已开启车次的内部编号',
+  `pending_run_id` int DEFAULT NULL COMMENT '提前叉取、等候雷达开车的内部车次编号',
+  `last_run_id` int DEFAULT NULL COMMENT '上一次结束的内部车次编号',
+  `active_serial` smallint DEFAULT NULL COMMENT '当前在途车的 PLC 流水号',
+  `last_serial` smallint DEFAULT NULL COMMENT '最近一次结束车次的 PLC 流水号',
+  `photo_high` tinyint(1) NOT NULL DEFAULT '0' COMMENT '上次观测的雷达拍照完成位',
+  `end_high` tinyint(1) NOT NULL DEFAULT '0' COMMENT '上次观测的整车结束位',
+  PRIMARY KEY (`source_hash`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='每个PLC来源的在途车、待开始车及最近结束车';
+
+CREATE TABLE IF NOT EXISTS `plc_db200_vehicle_receipt` (
+  `source_hash` binary(32) NOT NULL COMMENT 'PLC 采集来源的 SHA-256 标识',
+  `poll_key` char(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL COMMENT '本次采集事务的幂等编号',
+  `signals_json` text NOT NULL COMMENT '本次采集事务已归档的业务分组及其信号编号',
+  PRIMARY KEY (`source_hash`,`poll_key`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='采集事务重试时复用已提交结果';
+
+CREATE TABLE IF NOT EXISTS `plc_db200_fork_send` (
+  `id` bigint unsigned NOT NULL AUTO_INCREMENT COMMENT '当前 DB200 业务区的本地自增采样编号',
   `sample_key` char(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL COMMENT '采样唯一标识',
-  `endpoint` varchar(2048) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL COMMENT '采集的 OPC UA 地址',
-  `received_at` datetime(3) NOT NULL COMMENT '本机采集时间',
-  `处理完毕标志` tinyint(1) NOT NULL COMMENT 'DB200 Bool 140.0',
-  `Bool1` tinyint(1) NOT NULL COMMENT 'DB200 Bool 140.1',
-  `Bool2` tinyint(1) NOT NULL COMMENT 'DB200 Bool 140.2',
-  `Bool3` tinyint(1) NOT NULL COMMENT 'DB200 Bool 140.3',
-  `Bool4` tinyint(1) NOT NULL COMMENT 'DB200 Bool 140.4',
-  `Bool5` tinyint(1) NOT NULL COMMENT 'DB200 Bool 140.5',
-  `Bool6` tinyint(1) NOT NULL COMMENT 'DB200 Bool 140.6',
-  `Bool7` tinyint(1) NOT NULL COMMENT 'DB200 Bool 140.7',
-  `Bool8` tinyint(1) NOT NULL COMMENT 'DB200 Bool 141.0',
-  `Bool9` tinyint(1) NOT NULL COMMENT 'DB200 Bool 141.1',
-  `Bool10` tinyint(1) NOT NULL COMMENT 'DB200 Bool 141.2',
-  `Bool11` tinyint(1) NOT NULL COMMENT 'DB200 Bool 141.3',
-  `Bool12` tinyint(1) NOT NULL COMMENT 'DB200 Bool 141.4',
-  `Bool13` tinyint(1) NOT NULL COMMENT 'DB200 Bool 141.5',
-  `Bool14` tinyint(1) NOT NULL COMMENT 'DB200 Bool 141.6',
-  `Bool15` tinyint(1) NOT NULL COMMENT 'DB200 Bool 141.7',
-  `Int0` smallint(0) NOT NULL COMMENT 'DB200 Int 142.0',
-  `Int1` smallint(0) NOT NULL COMMENT 'DB200 Int 144.0',
-  `Int2` smallint(0) NOT NULL COMMENT 'DB200 Int 146.0',
-  `Int3` smallint(0) NOT NULL COMMENT 'DB200 Int 148.0',
-  `vehicle_cycle_id` INT NULL COMMENT '本周期的vehicle_run.run_id',
-  `vehicle_serial` SMALLINT NULL COMMENT '来自PLC DBW304的车号；待编号时为空',
-  INDEX `idx_db200_vehicle`(`vehicle_cycle_id`),
-  PRIMARY KEY (`id`) USING BTREE,
-  UNIQUE INDEX `uq_sample_key`(`sample_key`) USING BTREE,
-  INDEX `idx_received_at`(`received_at`) USING BTREE
-) ENGINE = InnoDB AUTO_INCREMENT = 1975 CHARACTER SET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT = 'DB200 视觉角点rev' ROW_FORMAT = Dynamic;
-
--- ----------------------------
--- Table structure for plc_db200_corner_send
--- ----------------------------
-DROP TABLE IF EXISTS `plc_db200_corner_send`;
-CREATE TABLE `plc_db200_corner_send`  (
-  `id` bigint(0) UNSIGNED NOT NULL AUTO_INCREMENT,
-  `sample_key` char(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL COMMENT '采样唯一标识',
-  `endpoint` varchar(2048) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL COMMENT '采集的 OPC UA 地址',
-  `received_at` datetime(3) NOT NULL COMMENT '本机采集时间',
-  `开始处理标志` tinyint(1) NOT NULL COMMENT 'DB200 Bool 100.0',
-  `Bool1` tinyint(1) NOT NULL COMMENT 'DB200 Bool 100.1',
-  `Bool2` tinyint(1) NOT NULL COMMENT 'DB200 Bool 100.2',
-  `Bool3` tinyint(1) NOT NULL COMMENT 'DB200 Bool 100.3',
-  `Bool4` tinyint(1) NOT NULL COMMENT 'DB200 Bool 100.4',
-  `Bool5` tinyint(1) NOT NULL COMMENT 'DB200 Bool 100.5',
-  `Bool6` tinyint(1) NOT NULL COMMENT 'DB200 Bool 100.6',
-  `Bool7` tinyint(1) NOT NULL COMMENT 'DB200 Bool 100.7',
-  `Bool8` tinyint(1) NOT NULL COMMENT 'DB200 Bool 101.0',
-  `Bool9` tinyint(1) NOT NULL COMMENT 'DB200 Bool 101.1',
-  `Bool10` tinyint(1) NOT NULL COMMENT 'DB200 Bool 101.2',
-  `Bool11` tinyint(1) NOT NULL COMMENT 'DB200 Bool 101.3',
-  `Bool12` tinyint(1) NOT NULL COMMENT 'DB200 Bool 101.4',
-  `Bool13` tinyint(1) NOT NULL COMMENT 'DB200 Bool 101.5',
-  `Bool14` tinyint(1) NOT NULL COMMENT 'DB200 Bool 101.6',
-  `Bool15` tinyint(1) NOT NULL COMMENT 'DB200 Bool 101.7',
-  `拍照位` smallint(0) NOT NULL COMMENT 'DB200 Int 102.0',
-  `拍照位坐标X` double NOT NULL COMMENT 'DB200 Real 104.0',
-  `拍照位坐标Y` double NOT NULL COMMENT 'DB200 Real 108.0',
-  `拍照位坐标Z` double NOT NULL COMMENT 'DB200 Real 112.0',
-  `拍照位坐标R` double NOT NULL COMMENT 'DB200 Real 116.0',
-  `拍照结果坐标X` double NOT NULL COMMENT 'DB200 Real 120.0',
-  `拍照结果坐标Y` double NOT NULL COMMENT 'DB200 Real 124.0',
-  `拍照结果坐标Z` double NOT NULL COMMENT 'DB200 Real 128.0',
-  `拍照结果坐标R` double NOT NULL COMMENT 'DB200 Real 132.0',
-  `Int0` smallint(0) NOT NULL COMMENT 'DB200 Int 136.0',
-  `Int1` smallint(0) NOT NULL COMMENT 'DB200 Int 138.0',
-  `vehicle_cycle_id` INT NULL COMMENT '本周期的vehicle_run.run_id',
-  `vehicle_serial` SMALLINT NULL COMMENT '来自PLC DBW304的车号；待编号时为空',
-  INDEX `idx_db200_vehicle`(`vehicle_cycle_id`),
-  PRIMARY KEY (`id`) USING BTREE,
-  UNIQUE INDEX `uq_sample_key`(`sample_key`) USING BTREE,
-  INDEX `idx_received_at`(`received_at`) USING BTREE
-) ENGINE = InnoDB AUTO_INCREMENT = 1975 CHARACTER SET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT = 'DB200 视觉角点send' ROW_FORMAT = Dynamic;
-
--- ----------------------------
--- Table structure for plc_db200_fork_rev
--- ----------------------------
-DROP TABLE IF EXISTS `plc_db200_fork_rev`;
-CREATE TABLE `plc_db200_fork_rev`  (
-  `id` bigint(0) UNSIGNED NOT NULL AUTO_INCREMENT,
-  `sample_key` char(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL COMMENT '采样唯一标识',
-  `endpoint` varchar(2048) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL COMMENT '采集的 OPC UA 地址',
-  `received_at` datetime(3) NOT NULL COMMENT '本机采集时间',
-  `处理完毕标志` tinyint(1) NOT NULL COMMENT 'DB200 Bool 40.0',
-  `Bool1` tinyint(1) NOT NULL COMMENT 'DB200 Bool 40.1',
-  `Bool2` tinyint(1) NOT NULL COMMENT 'DB200 Bool 40.2',
-  `Bool3` tinyint(1) NOT NULL COMMENT 'DB200 Bool 40.3',
-  `Bool4` tinyint(1) NOT NULL COMMENT 'DB200 Bool 40.4',
-  `Bool5` tinyint(1) NOT NULL COMMENT 'DB200 Bool 40.5',
-  `Bool6` tinyint(1) NOT NULL COMMENT 'DB200 Bool 40.6',
-  `Bool7` tinyint(1) NOT NULL COMMENT 'DB200 Bool 40.7',
-  `Bool8` tinyint(1) NOT NULL COMMENT 'DB200 Bool 41.0',
-  `Bool9` tinyint(1) NOT NULL COMMENT 'DB200 Bool 41.1',
-  `Bool10` tinyint(1) NOT NULL COMMENT 'DB200 Bool 41.2',
-  `Bool11` tinyint(1) NOT NULL COMMENT 'DB200 Bool 41.3',
-  `Bool12` tinyint(1) NOT NULL COMMENT 'DB200 Bool 41.4',
-  `Bool13` tinyint(1) NOT NULL COMMENT 'DB200 Bool 41.5',
-  `Bool14` tinyint(1) NOT NULL COMMENT 'DB200 Bool 41.6',
-  `Bool15` tinyint(1) NOT NULL COMMENT 'DB200 Bool 41.7',
-  `Int0` smallint(0) NOT NULL COMMENT 'DB200 Int 42.0',
-  `Int1` smallint(0) NOT NULL COMMENT 'DB200 Int 44.0',
-  `Int2` smallint(0) NOT NULL COMMENT 'DB200 Int 46.0',
-  `Int3` smallint(0) NOT NULL COMMENT 'DB200 Int 48.0',
-  `vehicle_cycle_id` INT NULL COMMENT '本周期的vehicle_run.run_id',
-  `vehicle_serial` SMALLINT NULL COMMENT '来自PLC DBW304的车号；待编号时为空',
-  `pallet_seq` INT UNSIGNED NULL COMMENT '本车第几个叉取上升沿，从1开始',
-  INDEX `idx_db200_vehicle`(`vehicle_cycle_id`, `pallet_seq`),
-  PRIMARY KEY (`id`) USING BTREE,
-  UNIQUE INDEX `uq_sample_key`(`sample_key`) USING BTREE,
-  INDEX `idx_received_at`(`received_at`) USING BTREE
-) ENGINE = InnoDB AUTO_INCREMENT = 1975 CHARACTER SET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT = 'DB200 视觉引导叉取rev' ROW_FORMAT = Dynamic;
-
--- ----------------------------
--- Table structure for plc_db200_fork_send
--- ----------------------------
-DROP TABLE IF EXISTS `plc_db200_fork_send`;
-CREATE TABLE `plc_db200_fork_send`  (
-  `id` bigint(0) UNSIGNED NOT NULL AUTO_INCREMENT,
-  `sample_key` char(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL COMMENT '采样唯一标识',
-  `endpoint` varchar(2048) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL COMMENT '采集的 OPC UA 地址',
+  `endpoint` varchar(2048) COLLATE utf8mb4_unicode_ci NOT NULL COMMENT '采集来源的 PLC 连接地址',
   `received_at` datetime(3) NOT NULL COMMENT '本机采集时间',
   `开始处理标志` tinyint(1) NOT NULL COMMENT 'DB200 Bool 0.0',
   `Bool1` tinyint(1) NOT NULL COMMENT 'DB200 Bool 0.1',
@@ -281,175 +357,56 @@ CREATE TABLE `plc_db200_fork_send`  (
   `拍照结果坐标Y` double NOT NULL COMMENT 'DB200 Real 22.0',
   `拍照结果坐标Z` double NOT NULL COMMENT 'DB200 Real 26.0',
   `拍照结果坐标R` double NOT NULL COMMENT 'DB200 Real 30.0',
-  `Int0` smallint(0) NOT NULL COMMENT 'DB200 Int 34.0',
-  `Int1` smallint(0) NOT NULL COMMENT 'DB200 Int 36.0',
-  `Int2` smallint(0) NOT NULL COMMENT 'DB200 Int 38.0',
-  `vehicle_cycle_id` INT NULL COMMENT '本周期的vehicle_run.run_id',
-  `vehicle_serial` SMALLINT NULL COMMENT '来自PLC DBW304的车号；待编号时为空',
-  `pallet_seq` INT UNSIGNED NULL COMMENT '本车第几个叉取上升沿，从1开始',
-  INDEX `idx_db200_vehicle`(`vehicle_cycle_id`, `pallet_seq`),
-  PRIMARY KEY (`id`) USING BTREE,
-  UNIQUE INDEX `uq_sample_key`(`sample_key`) USING BTREE,
-  INDEX `idx_received_at`(`received_at`) USING BTREE
-) ENGINE = InnoDB AUTO_INCREMENT = 1 CHARACTER SET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT = 'DB200 视觉引导叉取send' ROW_FORMAT = Dynamic;
+  `Int0` smallint NOT NULL COMMENT 'DB200 Int 34.0',
+  `Int1` smallint NOT NULL COMMENT 'DB200 Int 36.0',
+  `Int2` smallint NOT NULL COMMENT 'DB200 Int 38.0',
+  `vehicle_cycle_id` int DEFAULT NULL COMMENT '本周期的vehicle_run.run_id',
+  `vehicle_serial` smallint DEFAULT NULL COMMENT '来自PLC DBW304的车号；待编号时为空',
+  `pallet_seq` int unsigned DEFAULT NULL COMMENT '本车第几个叉取上升沿，从1开始',
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uq_sample_key` (`sample_key`),
+  KEY `idx_received_at` (`received_at`),
+  KEY `idx_db200_vehicle` (`vehicle_cycle_id`,`pallet_seq`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='DB200 视觉引导叉取send';
 
--- ----------------------------
--- Table structure for plc_db200_radar_rev
--- ----------------------------
-DROP TABLE IF EXISTS `plc_db200_radar_rev`;
-CREATE TABLE `plc_db200_radar_rev`  (
-  `id` bigint(0) UNSIGNED NOT NULL AUTO_INCREMENT,
+CREATE TABLE IF NOT EXISTS `plc_db200_fork_rev` (
+  `id` bigint unsigned NOT NULL AUTO_INCREMENT COMMENT '当前 DB200 业务区的本地自增采样编号',
   `sample_key` char(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL COMMENT '采样唯一标识',
-  `endpoint` varchar(2048) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL COMMENT '采集的 OPC UA 地址',
+  `endpoint` varchar(2048) COLLATE utf8mb4_unicode_ci NOT NULL COMMENT '采集来源的 PLC 连接地址',
   `received_at` datetime(3) NOT NULL COMMENT '本机采集时间',
-  `处理完毕标志` tinyint(1) NOT NULL COMMENT 'DB200 Bool 310.0',
-  `Bool1` tinyint(1) NOT NULL COMMENT 'DB200 Bool 310.1',
-  `Bool2` tinyint(1) NOT NULL COMMENT 'DB200 Bool 310.2',
-  `Bool3` tinyint(1) NOT NULL COMMENT 'DB200 Bool 310.3',
-  `Bool4` tinyint(1) NOT NULL COMMENT 'DB200 Bool 310.4',
-  `Bool5` tinyint(1) NOT NULL COMMENT 'DB200 Bool 310.5',
-  `Bool6` tinyint(1) NOT NULL COMMENT 'DB200 Bool 310.6',
-  `Bool7` tinyint(1) NOT NULL COMMENT 'DB200 Bool 310.7',
-  `Bool8` tinyint(1) NOT NULL COMMENT 'DB200 Bool 311.0',
-  `Bool9` tinyint(1) NOT NULL COMMENT 'DB200 Bool 311.1',
-  `Bool10` tinyint(1) NOT NULL COMMENT 'DB200 Bool 311.2',
-  `Bool11` tinyint(1) NOT NULL COMMENT 'DB200 Bool 311.3',
-  `Bool12` tinyint(1) NOT NULL COMMENT 'DB200 Bool 311.4',
-  `Bool13` tinyint(1) NOT NULL COMMENT 'DB200 Bool 311.5',
-  `Bool14` tinyint(1) NOT NULL COMMENT 'DB200 Bool 311.6',
-  `Bool15` tinyint(1) NOT NULL COMMENT 'DB200 Bool 311.7',
-  `Int0` smallint(0) NOT NULL COMMENT 'DB200 Int 312.0',
-  `Int1` smallint(0) NOT NULL COMMENT 'DB200 Int 314.0',
-  `Int2` smallint(0) NOT NULL COMMENT 'DB200 Int 316.0',
-  `Int3` smallint(0) NOT NULL COMMENT 'DB200 Int 318.0',
-  `vehicle_cycle_id` INT NULL COMMENT '本周期的vehicle_run.run_id',
-  `vehicle_serial` SMALLINT NULL COMMENT '来自PLC DBW304的车号；待编号时为空',
-  INDEX `idx_db200_vehicle`(`vehicle_cycle_id`),
-  PRIMARY KEY (`id`) USING BTREE,
-  UNIQUE INDEX `uq_sample_key`(`sample_key`) USING BTREE,
-  INDEX `idx_received_at`(`received_at`) USING BTREE
-) ENGINE = InnoDB AUTO_INCREMENT = 1975 CHARACTER SET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT = 'DB200 雷达数据rev' ROW_FORMAT = Dynamic;
+  `处理完毕标志` tinyint(1) NOT NULL COMMENT 'DB200 Bool 40.0',
+  `Bool1` tinyint(1) NOT NULL COMMENT 'DB200 Bool 40.1',
+  `Bool2` tinyint(1) NOT NULL COMMENT 'DB200 Bool 40.2',
+  `Bool3` tinyint(1) NOT NULL COMMENT 'DB200 Bool 40.3',
+  `Bool4` tinyint(1) NOT NULL COMMENT 'DB200 Bool 40.4',
+  `Bool5` tinyint(1) NOT NULL COMMENT 'DB200 Bool 40.5',
+  `Bool6` tinyint(1) NOT NULL COMMENT 'DB200 Bool 40.6',
+  `Bool7` tinyint(1) NOT NULL COMMENT 'DB200 Bool 40.7',
+  `Bool8` tinyint(1) NOT NULL COMMENT 'DB200 Bool 41.0',
+  `Bool9` tinyint(1) NOT NULL COMMENT 'DB200 Bool 41.1',
+  `Bool10` tinyint(1) NOT NULL COMMENT 'DB200 Bool 41.2',
+  `Bool11` tinyint(1) NOT NULL COMMENT 'DB200 Bool 41.3',
+  `Bool12` tinyint(1) NOT NULL COMMENT 'DB200 Bool 41.4',
+  `Bool13` tinyint(1) NOT NULL COMMENT 'DB200 Bool 41.5',
+  `Bool14` tinyint(1) NOT NULL COMMENT 'DB200 Bool 41.6',
+  `Bool15` tinyint(1) NOT NULL COMMENT 'DB200 Bool 41.7',
+  `Int0` smallint NOT NULL COMMENT 'DB200 Int 42.0',
+  `Int1` smallint NOT NULL COMMENT 'DB200 Int 44.0',
+  `Int2` smallint NOT NULL COMMENT 'DB200 Int 46.0',
+  `Int3` smallint NOT NULL COMMENT 'DB200 Int 48.0',
+  `vehicle_cycle_id` int DEFAULT NULL COMMENT '本周期的vehicle_run.run_id',
+  `vehicle_serial` smallint DEFAULT NULL COMMENT '来自PLC DBW304的车号；待编号时为空',
+  `pallet_seq` int unsigned DEFAULT NULL COMMENT '本车第几个叉取上升沿，从1开始',
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uq_sample_key` (`sample_key`),
+  KEY `idx_received_at` (`received_at`),
+  KEY `idx_db200_vehicle` (`vehicle_cycle_id`,`pallet_seq`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='DB200 视觉引导叉取rev';
 
--- ----------------------------
--- Table structure for plc_db200_radar_send
--- ----------------------------
-DROP TABLE IF EXISTS `plc_db200_radar_send`;
-CREATE TABLE `plc_db200_radar_send`  (
-  `id` bigint(0) UNSIGNED NOT NULL AUTO_INCREMENT,
+CREATE TABLE IF NOT EXISTS `plc_db200_verticality_send` (
+  `id` bigint unsigned NOT NULL AUTO_INCREMENT COMMENT '当前 DB200 业务区的本地自增采样编号',
   `sample_key` char(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL COMMENT '采样唯一标识',
-  `endpoint` varchar(2048) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL COMMENT '采集的 OPC UA 地址',
-  `received_at` datetime(3) NOT NULL COMMENT '本机采集时间',
-  `开始处理标志` tinyint(1) NOT NULL COMMENT 'DB200 Bool 150.0',
-  `高低板车标志` tinyint(1) NOT NULL COMMENT 'DB200 Bool 150.1',
-  `Bool2` tinyint(1) NOT NULL COMMENT 'DB200 Bool 150.2',
-  `Bool3` tinyint(1) NOT NULL COMMENT 'DB200 Bool 150.3',
-  `Bool4` tinyint(1) NOT NULL COMMENT 'DB200 Bool 150.4',
-  `Bool5` tinyint(1) NOT NULL COMMENT 'DB200 Bool 150.5',
-  `Bool6` tinyint(1) NOT NULL COMMENT 'DB200 Bool 150.6',
-  `Bool7` tinyint(1) NOT NULL COMMENT 'DB200 Bool 150.7',
-  `Bool8` tinyint(1) NOT NULL COMMENT 'DB200 Bool 151.0',
-  `Bool9` tinyint(1) NOT NULL COMMENT 'DB200 Bool 151.1',
-  `Bool10` tinyint(1) NOT NULL COMMENT 'DB200 Bool 151.2',
-  `Bool11` tinyint(1) NOT NULL COMMENT 'DB200 Bool 151.3',
-  `Bool12` tinyint(1) NOT NULL COMMENT 'DB200 Bool 151.4',
-  `Bool13` tinyint(1) NOT NULL COMMENT 'DB200 Bool 151.5',
-  `Bool14` tinyint(1) NOT NULL COMMENT 'DB200 Bool 151.6',
-  `Bool15` tinyint(1) NOT NULL COMMENT 'DB200 Bool 151.7',
-  `有无垫木` smallint(0) NOT NULL COMMENT 'DB200 Int 152.0',
-  `有前挡板` smallint(0) NOT NULL COMMENT 'DB200 Int 154.0',
-  `长度` int(0) NOT NULL COMMENT 'DB200 DInt 156.0',
-  `宽度` int(0) NOT NULL COMMENT 'DB200 DInt 160.0',
-  `高度` int(0) NOT NULL COMMENT 'DB200 DInt 164.0',
-  `偏转角度` int(0) NOT NULL COMMENT 'DB200 DInt 168.0',
-  `前车板长度` int(0) NOT NULL COMMENT 'DB200 DInt 172.0',
-  `前车板宽度` int(0) NOT NULL COMMENT 'DB200 DInt 176.0',
-  `前车板高度` int(0) NOT NULL COMMENT 'DB200 DInt 180.0',
-  `后车板长度` int(0) NOT NULL COMMENT 'DB200 DInt 184.0',
-  `后车板宽度` int(0) NOT NULL COMMENT 'DB200 DInt 188.0',
-  `后车板高度` int(0) NOT NULL COMMENT 'DB200 DInt 192.0',
-  `坐标X1` int(0) NOT NULL COMMENT 'DB200 DInt 196.0',
-  `坐标Y1` int(0) NOT NULL COMMENT 'DB200 DInt 200.0',
-  `坐标Z1` int(0) NOT NULL COMMENT 'DB200 DInt 204.0',
-  `坐标X2` int(0) NOT NULL COMMENT 'DB200 DInt 208.0',
-  `坐标Y2` int(0) NOT NULL COMMENT 'DB200 DInt 212.0',
-  `坐标Z2` int(0) NOT NULL COMMENT 'DB200 DInt 216.0',
-  `坐标X3` int(0) NOT NULL COMMENT 'DB200 DInt 220.0',
-  `坐标Y3` int(0) NOT NULL COMMENT 'DB200 DInt 224.0',
-  `坐标Z3` int(0) NOT NULL COMMENT 'DB200 DInt 228.0',
-  `坐标X4` int(0) NOT NULL COMMENT 'DB200 DInt 232.0',
-  `坐标Y4` int(0) NOT NULL COMMENT 'DB200 DInt 236.0',
-  `坐标Z4` int(0) NOT NULL COMMENT 'DB200 DInt 240.0',
-  `坐标X5` int(0) NOT NULL COMMENT 'DB200 DInt 244.0',
-  `坐标Y5` int(0) NOT NULL COMMENT 'DB200 DInt 248.0',
-  `坐标Z5` int(0) NOT NULL COMMENT 'DB200 DInt 252.0',
-  `坐标X6` int(0) NOT NULL COMMENT 'DB200 DInt 256.0',
-  `坐标Y6` int(0) NOT NULL COMMENT 'DB200 DInt 260.0',
-  `坐标Z6` int(0) NOT NULL COMMENT 'DB200 DInt 264.0',
-  `坐标X7` int(0) NOT NULL COMMENT 'DB200 DInt 268.0',
-  `坐标Y7` int(0) NOT NULL COMMENT 'DB200 DInt 272.0',
-  `坐标Z7` int(0) NOT NULL COMMENT 'DB200 DInt 276.0',
-  `坐标X8` int(0) NOT NULL COMMENT 'DB200 DInt 280.0',
-  `坐标Y8` int(0) NOT NULL COMMENT 'DB200 DInt 284.0',
-  `坐标Z8` int(0) NOT NULL COMMENT 'DB200 DInt 288.0',
-  `人工补偿AxE1` int(0) NOT NULL COMMENT 'DB200 DInt 292.0',
-  `人工补偿AxE2` int(0) NOT NULL COMMENT 'DB200 DInt 296.0',
-  `人工补偿Ay` int(0) NOT NULL COMMENT 'DB200 DInt 300.0',
-  `Int0` smallint(0) NOT NULL COMMENT 'DB200 Int 304.0',
-  `Int1` smallint(0) NOT NULL COMMENT 'DB200 Int 306.0',
-  `Int2` smallint(0) NOT NULL COMMENT 'DB200 Int 308.0',
-  `vehicle_cycle_id` INT NULL UNIQUE COMMENT '本周期的vehicle_run.run_id',
-  `vehicle_serial` SMALLINT NULL COMMENT '来自PLC DBW304的车号；待编号时为空',
-  `radar_data_at` DATETIME(3) NULL COMMENT '本车首次观测到151.0时的雷达采集时间',
-  PRIMARY KEY (`id`) USING BTREE,
-  UNIQUE INDEX `uq_sample_key`(`sample_key`) USING BTREE,
-  INDEX `idx_received_at`(`received_at`) USING BTREE
-) ENGINE = InnoDB AUTO_INCREMENT = 1975 CHARACTER SET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT = 'DB200 雷达数据send' ROW_FORMAT = Dynamic;
-
--- ----------------------------
--- Table structure for plc_db200_verticality_rev
--- ----------------------------
-DROP TABLE IF EXISTS `plc_db200_verticality_rev`;
-CREATE TABLE `plc_db200_verticality_rev`  (
-  `id` bigint(0) UNSIGNED NOT NULL AUTO_INCREMENT,
-  `sample_key` char(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL COMMENT '采样唯一标识',
-  `endpoint` varchar(2048) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL COMMENT '采集的 OPC UA 地址',
-  `received_at` datetime(3) NOT NULL COMMENT '本机采集时间',
-  `处理完毕标志` tinyint(1) NOT NULL COMMENT 'DB200 Bool 90.0',
-  `Bool1` tinyint(1) NOT NULL COMMENT 'DB200 Bool 90.1',
-  `Bool2` tinyint(1) NOT NULL COMMENT 'DB200 Bool 90.2',
-  `Bool3` tinyint(1) NOT NULL COMMENT 'DB200 Bool 90.3',
-  `Bool4` tinyint(1) NOT NULL COMMENT 'DB200 Bool 90.4',
-  `Bool5` tinyint(1) NOT NULL COMMENT 'DB200 Bool 90.5',
-  `Bool6` tinyint(1) NOT NULL COMMENT 'DB200 Bool 90.6',
-  `Bool7` tinyint(1) NOT NULL COMMENT 'DB200 Bool 90.7',
-  `Bool8` tinyint(1) NOT NULL COMMENT 'DB200 Bool 91.0',
-  `Bool9` tinyint(1) NOT NULL COMMENT 'DB200 Bool 91.1',
-  `Bool10` tinyint(1) NOT NULL COMMENT 'DB200 Bool 91.2',
-  `Bool11` tinyint(1) NOT NULL COMMENT 'DB200 Bool 91.3',
-  `Bool12` tinyint(1) NOT NULL COMMENT 'DB200 Bool 91.4',
-  `Bool13` tinyint(1) NOT NULL COMMENT 'DB200 Bool 91.5',
-  `Bool14` tinyint(1) NOT NULL COMMENT 'DB200 Bool 91.6',
-  `Bool15` tinyint(1) NOT NULL COMMENT 'DB200 Bool 91.7',
-  `Int0` smallint(0) NOT NULL COMMENT 'DB200 Int 92.0',
-  `Int1` smallint(0) NOT NULL COMMENT 'DB200 Int 94.0',
-  `Int2` smallint(0) NOT NULL COMMENT 'DB200 Int 96.0',
-  `Int3` smallint(0) NOT NULL COMMENT 'DB200 Int 98.0',
-  `vehicle_cycle_id` INT NULL COMMENT '本周期的vehicle_run.run_id',
-  `vehicle_serial` SMALLINT NULL COMMENT '来自PLC DBW304的车号；待编号时为空',
-  INDEX `idx_db200_vehicle`(`vehicle_cycle_id`),
-  PRIMARY KEY (`id`) USING BTREE,
-  UNIQUE INDEX `uq_sample_key`(`sample_key`) USING BTREE,
-  INDEX `idx_received_at`(`received_at`) USING BTREE
-) ENGINE = InnoDB AUTO_INCREMENT = 1975 CHARACTER SET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT = 'DB200 视觉垂直度rev' ROW_FORMAT = Dynamic;
-
--- ----------------------------
--- Table structure for plc_db200_verticality_send
--- ----------------------------
-DROP TABLE IF EXISTS `plc_db200_verticality_send`;
-CREATE TABLE `plc_db200_verticality_send`  (
-  `id` bigint(0) UNSIGNED NOT NULL AUTO_INCREMENT,
-  `sample_key` char(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL COMMENT '采样唯一标识',
-  `endpoint` varchar(2048) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL COMMENT '采集的 OPC UA 地址',
+  `endpoint` varchar(2048) COLLATE utf8mb4_unicode_ci NOT NULL COMMENT '采集来源的 PLC 连接地址',
   `received_at` datetime(3) NOT NULL COMMENT '本机采集时间',
   `开始处理标志` tinyint(1) NOT NULL COMMENT 'DB200 Bool 50.0',
   `Bool1` tinyint(1) NOT NULL COMMENT 'DB200 Bool 50.1',
@@ -469,161 +426,438 @@ CREATE TABLE `plc_db200_verticality_send`  (
   `Bool15` tinyint(1) NOT NULL COMMENT 'DB200 Bool 51.7',
   `中心点_偏转0` double NOT NULL COMMENT 'DB200 Real 52.0',
   `中心点_偏转1` double NOT NULL COMMENT 'DB200 Real 56.0',
-  `Int0` smallint(0) NOT NULL COMMENT 'DB200 Int 60.0',
-  `Int1` smallint(0) NOT NULL COMMENT 'DB200 Int 62.0',
-  `Int2` smallint(0) NOT NULL COMMENT 'DB200 Int 64.0',
-  `Int3` smallint(0) NOT NULL COMMENT 'DB200 Int 66.0',
-  `Int4` smallint(0) NOT NULL COMMENT 'DB200 Int 68.0',
-  `Int5` smallint(0) NOT NULL COMMENT 'DB200 Int 70.0',
-  `Int6` smallint(0) NOT NULL COMMENT 'DB200 Int 72.0',
-  `Int7` smallint(0) NOT NULL COMMENT 'DB200 Int 74.0',
-  `Int8` smallint(0) NOT NULL COMMENT 'DB200 Int 76.0',
-  `Int9` smallint(0) NOT NULL COMMENT 'DB200 Int 78.0',
-  `Int10` smallint(0) NOT NULL COMMENT 'DB200 Int 80.0',
-  `Int11` smallint(0) NOT NULL COMMENT 'DB200 Int 82.0',
-  `Int12` smallint(0) NOT NULL COMMENT 'DB200 Int 84.0',
-  `Int13` smallint(0) NOT NULL COMMENT 'DB200 Int 86.0',
-  `Int14` smallint(0) NOT NULL COMMENT 'DB200 Int 88.0',
-  `vehicle_cycle_id` INT NULL COMMENT '本周期的vehicle_run.run_id',
-  `vehicle_serial` SMALLINT NULL COMMENT '来自PLC DBW304的车号；待编号时为空',
-  INDEX `idx_db200_vehicle`(`vehicle_cycle_id`),
-  PRIMARY KEY (`id`) USING BTREE,
-  UNIQUE INDEX `uq_sample_key`(`sample_key`) USING BTREE,
-  INDEX `idx_received_at`(`received_at`) USING BTREE
-) ENGINE = InnoDB AUTO_INCREMENT = 1975 CHARACTER SET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT = 'DB200 视觉垂直度send' ROW_FORMAT = Dynamic;
+  `Int0` smallint NOT NULL COMMENT 'DB200 Int 60.0',
+  `Int1` smallint NOT NULL COMMENT 'DB200 Int 62.0',
+  `Int2` smallint NOT NULL COMMENT 'DB200 Int 64.0',
+  `Int3` smallint NOT NULL COMMENT 'DB200 Int 66.0',
+  `Int4` smallint NOT NULL COMMENT 'DB200 Int 68.0',
+  `Int5` smallint NOT NULL COMMENT 'DB200 Int 70.0',
+  `Int6` smallint NOT NULL COMMENT 'DB200 Int 72.0',
+  `Int7` smallint NOT NULL COMMENT 'DB200 Int 74.0',
+  `Int8` smallint NOT NULL COMMENT 'DB200 Int 76.0',
+  `Int9` smallint NOT NULL COMMENT 'DB200 Int 78.0',
+  `Int10` smallint NOT NULL COMMENT 'DB200 Int 80.0',
+  `Int11` smallint NOT NULL COMMENT 'DB200 Int 82.0',
+  `Int12` smallint NOT NULL COMMENT 'DB200 Int 84.0',
+  `Int13` smallint NOT NULL COMMENT 'DB200 Int 86.0',
+  `Int14` smallint NOT NULL COMMENT 'DB200 Int 88.0',
+  `vehicle_cycle_id` int DEFAULT NULL COMMENT '本周期的vehicle_run.run_id',
+  `vehicle_serial` smallint DEFAULT NULL COMMENT '来自PLC DBW304的车号；待编号时为空',
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uq_sample_key` (`sample_key`),
+  KEY `idx_received_at` (`received_at`),
+  KEY `idx_db200_vehicle` (`vehicle_cycle_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='DB200 视觉垂直度send';
 
--- ----------------------------
--- Table structure for plc_db200_vehicle_state
--- ----------------------------
-DROP TABLE IF EXISTS `plc_db200_vehicle_state`;
-CREATE TABLE `plc_db200_vehicle_state` (
-    source_hash BINARY(32) NOT NULL PRIMARY KEY,
-    active_run_id INT NULL, pending_run_id INT NULL, last_run_id INT NULL,
-    active_serial SMALLINT NULL, last_serial SMALLINT NULL,
-    photo_high BOOLEAN NOT NULL DEFAULT 0, end_high BOOLEAN NOT NULL DEFAULT 0
-) ENGINE=InnoDB COMMENT='每个PLC来源的在途车、待开始车及最近结束车';
+CREATE TABLE IF NOT EXISTS `plc_db200_verticality_rev` (
+  `id` bigint unsigned NOT NULL AUTO_INCREMENT COMMENT '当前 DB200 业务区的本地自增采样编号',
+  `sample_key` char(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL COMMENT '采样唯一标识',
+  `endpoint` varchar(2048) COLLATE utf8mb4_unicode_ci NOT NULL COMMENT '采集来源的 PLC 连接地址',
+  `received_at` datetime(3) NOT NULL COMMENT '本机采集时间',
+  `处理完毕标志` tinyint(1) NOT NULL COMMENT 'DB200 Bool 90.0',
+  `Bool1` tinyint(1) NOT NULL COMMENT 'DB200 Bool 90.1',
+  `Bool2` tinyint(1) NOT NULL COMMENT 'DB200 Bool 90.2',
+  `Bool3` tinyint(1) NOT NULL COMMENT 'DB200 Bool 90.3',
+  `Bool4` tinyint(1) NOT NULL COMMENT 'DB200 Bool 90.4',
+  `Bool5` tinyint(1) NOT NULL COMMENT 'DB200 Bool 90.5',
+  `Bool6` tinyint(1) NOT NULL COMMENT 'DB200 Bool 90.6',
+  `Bool7` tinyint(1) NOT NULL COMMENT 'DB200 Bool 90.7',
+  `Bool8` tinyint(1) NOT NULL COMMENT 'DB200 Bool 91.0',
+  `Bool9` tinyint(1) NOT NULL COMMENT 'DB200 Bool 91.1',
+  `Bool10` tinyint(1) NOT NULL COMMENT 'DB200 Bool 91.2',
+  `Bool11` tinyint(1) NOT NULL COMMENT 'DB200 Bool 91.3',
+  `Bool12` tinyint(1) NOT NULL COMMENT 'DB200 Bool 91.4',
+  `Bool13` tinyint(1) NOT NULL COMMENT 'DB200 Bool 91.5',
+  `Bool14` tinyint(1) NOT NULL COMMENT 'DB200 Bool 91.6',
+  `Bool15` tinyint(1) NOT NULL COMMENT 'DB200 Bool 91.7',
+  `Int0` smallint NOT NULL COMMENT 'DB200 Int 92.0',
+  `Int1` smallint NOT NULL COMMENT 'DB200 Int 94.0',
+  `Int2` smallint NOT NULL COMMENT 'DB200 Int 96.0',
+  `Int3` smallint NOT NULL COMMENT 'DB200 Int 98.0',
+  `vehicle_cycle_id` int DEFAULT NULL COMMENT '本周期的vehicle_run.run_id',
+  `vehicle_serial` smallint DEFAULT NULL COMMENT '来自PLC DBW304的车号；待编号时为空',
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uq_sample_key` (`sample_key`),
+  KEY `idx_received_at` (`received_at`),
+  KEY `idx_db200_vehicle` (`vehicle_cycle_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='DB200 视觉垂直度rev';
 
--- ----------------------------
--- Table structure for plc_db200_vehicle_receipt
--- ----------------------------
-DROP TABLE IF EXISTS `plc_db200_vehicle_receipt`;
-CREATE TABLE `plc_db200_vehicle_receipt` (
-    source_hash BINARY(32) NOT NULL, poll_key CHAR(36) CHARACTER SET ascii NOT NULL,
-    signals_json TEXT NOT NULL, PRIMARY KEY(source_hash,poll_key)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='采集事务重试时复用已提交结果';
+CREATE TABLE IF NOT EXISTS `plc_db200_corner_send` (
+  `id` bigint unsigned NOT NULL AUTO_INCREMENT COMMENT '当前 DB200 业务区的本地自增采样编号',
+  `sample_key` char(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL COMMENT '采样唯一标识',
+  `endpoint` varchar(2048) COLLATE utf8mb4_unicode_ci NOT NULL COMMENT '采集来源的 PLC 连接地址',
+  `received_at` datetime(3) NOT NULL COMMENT '本机采集时间',
+  `开始处理标志` tinyint(1) NOT NULL COMMENT 'DB200 Bool 100.0',
+  `Bool1` tinyint(1) NOT NULL COMMENT 'DB200 Bool 100.1',
+  `Bool2` tinyint(1) NOT NULL COMMENT 'DB200 Bool 100.2',
+  `Bool3` tinyint(1) NOT NULL COMMENT 'DB200 Bool 100.3',
+  `Bool4` tinyint(1) NOT NULL COMMENT 'DB200 Bool 100.4',
+  `Bool5` tinyint(1) NOT NULL COMMENT 'DB200 Bool 100.5',
+  `Bool6` tinyint(1) NOT NULL COMMENT 'DB200 Bool 100.6',
+  `Bool7` tinyint(1) NOT NULL COMMENT 'DB200 Bool 100.7',
+  `Bool8` tinyint(1) NOT NULL COMMENT 'DB200 Bool 101.0',
+  `Bool9` tinyint(1) NOT NULL COMMENT 'DB200 Bool 101.1',
+  `Bool10` tinyint(1) NOT NULL COMMENT 'DB200 Bool 101.2',
+  `Bool11` tinyint(1) NOT NULL COMMENT 'DB200 Bool 101.3',
+  `Bool12` tinyint(1) NOT NULL COMMENT 'DB200 Bool 101.4',
+  `Bool13` tinyint(1) NOT NULL COMMENT 'DB200 Bool 101.5',
+  `Bool14` tinyint(1) NOT NULL COMMENT 'DB200 Bool 101.6',
+  `Bool15` tinyint(1) NOT NULL COMMENT 'DB200 Bool 101.7',
+  `拍照位` smallint NOT NULL COMMENT 'DB200 Int 102.0',
+  `拍照位坐标X` double NOT NULL COMMENT 'DB200 Real 104.0',
+  `拍照位坐标Y` double NOT NULL COMMENT 'DB200 Real 108.0',
+  `拍照位坐标Z` double NOT NULL COMMENT 'DB200 Real 112.0',
+  `拍照位坐标R` double NOT NULL COMMENT 'DB200 Real 116.0',
+  `拍照结果坐标X` double NOT NULL COMMENT 'DB200 Real 120.0',
+  `拍照结果坐标Y` double NOT NULL COMMENT 'DB200 Real 124.0',
+  `拍照结果坐标Z` double NOT NULL COMMENT 'DB200 Real 128.0',
+  `拍照结果坐标R` double NOT NULL COMMENT 'DB200 Real 132.0',
+  `Int0` smallint NOT NULL COMMENT 'DB200 Int 136.0',
+  `Int1` smallint NOT NULL COMMENT 'DB200 Int 138.0',
+  `vehicle_cycle_id` int DEFAULT NULL COMMENT '本周期的vehicle_run.run_id',
+  `vehicle_serial` smallint DEFAULT NULL COMMENT '来自PLC DBW304的车号；待编号时为空',
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uq_sample_key` (`sample_key`),
+  KEY `idx_received_at` (`received_at`),
+  KEY `idx_db200_vehicle` (`vehicle_cycle_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='DB200 视觉角点send';
 
--- ----------------------------
--- Table structure for radar_db200_link
--- ----------------------------
-DROP TABLE IF EXISTS `radar_db200_link`;
-CREATE TABLE `radar_db200_link`  (
-  `link_id` int(0) NOT NULL AUTO_INCREMENT,
-  `run_id` int(0) NULL DEFAULT NULL COMMENT '车次（本机侧写入时带）',
-  `vehicle_serial` SMALLINT NULL COMMENT '所属车次从PLC DBW304读取的流水号',
-  `measure_id` int(0) NULL DEFAULT NULL COMMENT '本机雷达记录 radar_measure.measure_id',
-  `sample_key` char(36) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL DEFAULT NULL COMMENT 'DB200 采样标识 plc_db200_radar_send.sample_key',
-  `match_time` datetime(3) NULL DEFAULT NULL COMMENT '对齐到本机时钟的配对时间：本机侧=scan_time+偏移，DB侧=received_at',
-  `scan_time` datetime(3) NULL DEFAULT NULL COMMENT '本机 PCD 扫描时间（文件名时间）',
-  `db_received_at` datetime(3) NULL DEFAULT NULL COMMENT 'DB200 received_at',
-  `time_gap_s` double NULL DEFAULT NULL COMMENT '两路对齐后的时间差秒（配对质量，非结果值）',
-  PRIMARY KEY (`link_id`) USING BTREE,
-  INDEX `idx_link_run`(`run_id`) USING BTREE,
-  INDEX `idx_link_measure`(`measure_id`) USING BTREE,
-  INDEX `idx_link_sample`(`sample_key`) USING BTREE,
-  INDEX `idx_link_time`(`match_time`) USING BTREE
-) ENGINE = InnoDB AUTO_INCREMENT = 3 CHARACTER SET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT = '雷达本机记录与DB200现场记录的对应关系：只存谁配谁+配对时间，不算数值差异' ROW_FORMAT = Dynamic;
+CREATE TABLE IF NOT EXISTS `plc_db200_corner_rev` (
+  `id` bigint unsigned NOT NULL AUTO_INCREMENT COMMENT '当前 DB200 业务区的本地自增采样编号',
+  `sample_key` char(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL COMMENT '采样唯一标识',
+  `endpoint` varchar(2048) COLLATE utf8mb4_unicode_ci NOT NULL COMMENT '采集来源的 PLC 连接地址',
+  `received_at` datetime(3) NOT NULL COMMENT '本机采集时间',
+  `处理完毕标志` tinyint(1) NOT NULL COMMENT 'DB200 Bool 140.0',
+  `Bool1` tinyint(1) NOT NULL COMMENT 'DB200 Bool 140.1',
+  `Bool2` tinyint(1) NOT NULL COMMENT 'DB200 Bool 140.2',
+  `Bool3` tinyint(1) NOT NULL COMMENT 'DB200 Bool 140.3',
+  `Bool4` tinyint(1) NOT NULL COMMENT 'DB200 Bool 140.4',
+  `Bool5` tinyint(1) NOT NULL COMMENT 'DB200 Bool 140.5',
+  `Bool6` tinyint(1) NOT NULL COMMENT 'DB200 Bool 140.6',
+  `Bool7` tinyint(1) NOT NULL COMMENT 'DB200 Bool 140.7',
+  `Bool8` tinyint(1) NOT NULL COMMENT 'DB200 Bool 141.0',
+  `Bool9` tinyint(1) NOT NULL COMMENT 'DB200 Bool 141.1',
+  `Bool10` tinyint(1) NOT NULL COMMENT 'DB200 Bool 141.2',
+  `Bool11` tinyint(1) NOT NULL COMMENT 'DB200 Bool 141.3',
+  `Bool12` tinyint(1) NOT NULL COMMENT 'DB200 Bool 141.4',
+  `Bool13` tinyint(1) NOT NULL COMMENT 'DB200 Bool 141.5',
+  `Bool14` tinyint(1) NOT NULL COMMENT 'DB200 Bool 141.6',
+  `Bool15` tinyint(1) NOT NULL COMMENT 'DB200 Bool 141.7',
+  `Int0` smallint NOT NULL COMMENT 'DB200 Int 142.0',
+  `Int1` smallint NOT NULL COMMENT 'DB200 Int 144.0',
+  `Int2` smallint NOT NULL COMMENT 'DB200 Int 146.0',
+  `Int3` smallint NOT NULL COMMENT 'DB200 Int 148.0',
+  `vehicle_cycle_id` int DEFAULT NULL COMMENT '本周期的vehicle_run.run_id',
+  `vehicle_serial` smallint DEFAULT NULL COMMENT '来自PLC DBW304的车号；待编号时为空',
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uq_sample_key` (`sample_key`),
+  KEY `idx_received_at` (`received_at`),
+  KEY `idx_db200_vehicle` (`vehicle_cycle_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='DB200 视觉角点rev';
 
--- ----------------------------
--- Table structure for radar_measure
--- ----------------------------
-DROP TABLE IF EXISTS `radar_measure`;
-CREATE TABLE `radar_measure`  (
-  `measure_id` int(0) NOT NULL AUTO_INCREMENT COMMENT '记录编号，自增',
-  `run_id` int(0) NULL DEFAULT NULL COMMENT '车次编号，逻辑对应 vehicle_run.run_id',
-  `vehicle_serial` SMALLINT NULL COMMENT '所属车次从PLC DBW304读取的流水号',
-  `high_low_board_flag` tinyint(0) NULL DEFAULT NULL COMMENT '高低板车标志 Bool@150.1（待确认1：1是高低板还是平板）',
-  `has_dunnage` int(0) NULL DEFAULT NULL COMMENT '有无垫木 Int@152，1=有 2=无',
-  `has_front_baffle` int(0) NULL DEFAULT NULL COMMENT '有前挡板 Int@154，1=有 2=无',
-  `length` int(0) NULL DEFAULT NULL COMMENT '底板长 DInt@156（待确认2：单位）',
-  `width` int(0) NULL DEFAULT NULL COMMENT '底板宽 DInt@160（待确认2：单位）',
-  `height` int(0) NULL DEFAULT NULL COMMENT '底板高 DInt@164（待确认2：单位）',
-  `deflection_angle` int(0) NULL DEFAULT NULL COMMENT '偏转角度 DInt@168（待确认2：度和单位）',
-  `front_board_length` int(0) NULL DEFAULT NULL COMMENT '前车板长 DInt@172（待确认3：要不要存）',
-  `front_board_width` int(0) NULL DEFAULT NULL COMMENT '前车板宽 DInt@176（待确认3）',
-  `front_board_height` int(0) NULL DEFAULT NULL COMMENT '前车板高 DInt@180（待确认3）',
-  `rear_board_length` int(0) NULL DEFAULT NULL COMMENT '后车板长 DInt@184（待确认3）',
-  `rear_board_width` int(0) NULL DEFAULT NULL COMMENT '后车板宽 DInt@188（待确认3）',
-  `rear_board_height` int(0) NULL DEFAULT NULL COMMENT '后车板高 DInt@192（待确认3）',
-  `corners_json` varchar(2000) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL DEFAULT NULL COMMENT '8个角点坐标，顺序X1,Y1,Z1...X8,Y8,Z8，对应DInt@196~288共24个数',
-  `comp_axe1` int(0) NULL DEFAULT NULL COMMENT '人工补偿AxE1 DInt@292，正数=更靠近车头（待确认4）',
-  `comp_axe2` int(0) NULL DEFAULT NULL COMMENT '人工补偿AxE2 DInt@296，正数=更靠近车头（待确认4）',
-  `comp_ay` int(0) NULL DEFAULT NULL COMMENT '人工补偿Ay DInt@300，正数=更靠近驾驶室（待确认4）',
-  `point_cloud_path` varchar(500) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL DEFAULT NULL COMMENT '原始点云路径（待确认11：DB200无此字段，本地留底）',
-  `scan_time` datetime(0) NULL DEFAULT NULL COMMENT '扫描时间',
-  `measured_at` datetime(0) NULL DEFAULT NULL COMMENT '测量完成时间',
-  `source_mode` varchar(12) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL DEFAULT NULL COMMENT 'automatic/manual',
-  `source_file_name` varchar(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL DEFAULT NULL COMMENT '原始点云文件名',
-  `file_signature` char(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL DEFAULT NULL COMMENT '提交时的文件版本',
-  `processing_status` varchar(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL DEFAULT NULL COMMENT 'queued/running/completed/partial/failed',
-  `processing_error` text CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL COMMENT '处理失败或复核原因',
-  `result_json_path` varchar(500) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL DEFAULT NULL COMMENT '完整算法结果文件',
-  `segmented_cloud_path` varchar(500) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL DEFAULT NULL COMMENT '完整分割点云文件',
-  `algorithm_result_json` longtext CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL COMMENT '本软件完整计算结果',
-  `reference_result_json` longtext CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL COMMENT '现场参考数据，未接入留空',
-  `comparison_json` longtext CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL COMMENT '同坐标系下的比对结果，未对齐留空',
-  `rough_corners_json` varchar(2000) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL DEFAULT NULL COMMENT '雷达粗角点留底',
-  `hik_guide_json` varchar(2000) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL DEFAULT NULL COMMENT '海康引导坐标留底',
-  `manual_compensation_json` varchar(500) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL DEFAULT NULL COMMENT '人工补偿汇总留底',
-  PRIMARY KEY (`measure_id`) USING BTREE
-) ENGINE = InnoDB AUTO_INCREMENT = 14 CHARACTER SET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT = '底板测量表：一辆车一条' ROW_FORMAT = Dynamic;
+CREATE TABLE IF NOT EXISTS `plc_db200_radar_send` (
+  `id` bigint unsigned NOT NULL AUTO_INCREMENT COMMENT '当前 DB200 业务区的本地自增采样编号',
+  `sample_key` char(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL COMMENT '采样唯一标识',
+  `endpoint` varchar(2048) COLLATE utf8mb4_unicode_ci NOT NULL COMMENT '采集来源的 PLC 连接地址',
+  `received_at` datetime(3) NOT NULL COMMENT '本机采集时间',
+  `开始处理标志` tinyint(1) NOT NULL COMMENT 'DB200 Bool 150.0',
+  `高低板车标志` tinyint(1) NOT NULL COMMENT 'DB200 Bool 150.1',
+  `Bool2` tinyint(1) NOT NULL COMMENT 'DB200 Bool 150.2',
+  `Bool3` tinyint(1) NOT NULL COMMENT 'DB200 Bool 150.3',
+  `Bool4` tinyint(1) NOT NULL COMMENT 'DB200 Bool 150.4',
+  `Bool5` tinyint(1) NOT NULL COMMENT 'DB200 Bool 150.5',
+  `Bool6` tinyint(1) NOT NULL COMMENT 'DB200 Bool 150.6',
+  `Bool7` tinyint(1) NOT NULL COMMENT 'DB200 Bool 150.7',
+  `Bool8` tinyint(1) NOT NULL COMMENT 'DB200 Bool 151.0',
+  `Bool9` tinyint(1) NOT NULL COMMENT 'DB200 Bool 151.1',
+  `Bool10` tinyint(1) NOT NULL COMMENT 'DB200 Bool 151.2',
+  `Bool11` tinyint(1) NOT NULL COMMENT 'DB200 Bool 151.3',
+  `Bool12` tinyint(1) NOT NULL COMMENT 'DB200 Bool 151.4',
+  `Bool13` tinyint(1) NOT NULL COMMENT 'DB200 Bool 151.5',
+  `Bool14` tinyint(1) NOT NULL COMMENT 'DB200 Bool 151.6',
+  `Bool15` tinyint(1) NOT NULL COMMENT 'DB200 Bool 151.7',
+  `有无垫木` smallint NOT NULL COMMENT 'DB200 Int 152.0',
+  `有前挡板` smallint NOT NULL COMMENT 'DB200 Int 154.0',
+  `长度` int NOT NULL COMMENT 'DB200 DInt 156.0',
+  `宽度` int NOT NULL COMMENT 'DB200 DInt 160.0',
+  `高度` int NOT NULL COMMENT 'DB200 DInt 164.0',
+  `偏转角度` int NOT NULL COMMENT 'DB200 DInt 168.0',
+  `前车板长度` int NOT NULL COMMENT 'DB200 DInt 172.0',
+  `前车板宽度` int NOT NULL COMMENT 'DB200 DInt 176.0',
+  `前车板高度` int NOT NULL COMMENT 'DB200 DInt 180.0',
+  `后车板长度` int NOT NULL COMMENT 'DB200 DInt 184.0',
+  `后车板宽度` int NOT NULL COMMENT 'DB200 DInt 188.0',
+  `后车板高度` int NOT NULL COMMENT 'DB200 DInt 192.0',
+  `坐标X1` int NOT NULL COMMENT 'DB200 DInt 196.0',
+  `坐标Y1` int NOT NULL COMMENT 'DB200 DInt 200.0',
+  `坐标Z1` int NOT NULL COMMENT 'DB200 DInt 204.0',
+  `坐标X2` int NOT NULL COMMENT 'DB200 DInt 208.0',
+  `坐标Y2` int NOT NULL COMMENT 'DB200 DInt 212.0',
+  `坐标Z2` int NOT NULL COMMENT 'DB200 DInt 216.0',
+  `坐标X3` int NOT NULL COMMENT 'DB200 DInt 220.0',
+  `坐标Y3` int NOT NULL COMMENT 'DB200 DInt 224.0',
+  `坐标Z3` int NOT NULL COMMENT 'DB200 DInt 228.0',
+  `坐标X4` int NOT NULL COMMENT 'DB200 DInt 232.0',
+  `坐标Y4` int NOT NULL COMMENT 'DB200 DInt 236.0',
+  `坐标Z4` int NOT NULL COMMENT 'DB200 DInt 240.0',
+  `坐标X5` int NOT NULL COMMENT 'DB200 DInt 244.0',
+  `坐标Y5` int NOT NULL COMMENT 'DB200 DInt 248.0',
+  `坐标Z5` int NOT NULL COMMENT 'DB200 DInt 252.0',
+  `坐标X6` int NOT NULL COMMENT 'DB200 DInt 256.0',
+  `坐标Y6` int NOT NULL COMMENT 'DB200 DInt 260.0',
+  `坐标Z6` int NOT NULL COMMENT 'DB200 DInt 264.0',
+  `坐标X7` int NOT NULL COMMENT 'DB200 DInt 268.0',
+  `坐标Y7` int NOT NULL COMMENT 'DB200 DInt 272.0',
+  `坐标Z7` int NOT NULL COMMENT 'DB200 DInt 276.0',
+  `坐标X8` int NOT NULL COMMENT 'DB200 DInt 280.0',
+  `坐标Y8` int NOT NULL COMMENT 'DB200 DInt 284.0',
+  `坐标Z8` int NOT NULL COMMENT 'DB200 DInt 288.0',
+  `人工补偿AxE1` int NOT NULL COMMENT 'DB200 DInt 292.0',
+  `人工补偿AxE2` int NOT NULL COMMENT 'DB200 DInt 296.0',
+  `人工补偿Ay` int NOT NULL COMMENT 'DB200 DInt 300.0',
+  `Int0` smallint NOT NULL COMMENT 'DB200 Int 304.0',
+  `Int1` smallint NOT NULL COMMENT 'DB200 Int 306.0',
+  `Int2` smallint NOT NULL COMMENT 'DB200 Int 308.0',
+  `vehicle_cycle_id` int DEFAULT NULL COMMENT '本周期的vehicle_run.run_id',
+  `vehicle_serial` smallint DEFAULT NULL COMMENT '来自PLC DBW304的车号；待编号时为空',
+  `radar_data_at` datetime(3) DEFAULT NULL COMMENT '本车首次观测到151.0时的雷达采集时间',
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uq_sample_key` (`sample_key`),
+  UNIQUE KEY `vehicle_cycle_id` (`vehicle_cycle_id`),
+  KEY `idx_received_at` (`received_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='DB200 雷达数据send';
 
--- ----------------------------
--- Table structure for transfer_log
--- ----------------------------
-DROP TABLE IF EXISTS `transfer_log`;
-CREATE TABLE `transfer_log`  (
-  `transfer_id` int(0) NOT NULL AUTO_INCREMENT COMMENT '记录编号，自增',
-  `run_id` int(0) NULL DEFAULT NULL COMMENT '车次编号，逻辑对应 vehicle_run.run_id',
-  `vehicle_serial` SMALLINT NULL COMMENT '所属车次从PLC DBW304读取的流水号',
-  `pallet_id` int(0) NULL DEFAULT NULL COMMENT '托盘编号；车级数据为空',
-  `group_code` varchar(30) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL DEFAULT NULL COMMENT '数据组：RADAR/VISION_CORNER/VISION_FORK/VERTICALITY',
-  `payload_json` varchar(4000) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL DEFAULT NULL COMMENT '当时写进DB200 send区的值快照（待确认9：DB200是变量不是报文）',
-  `sent_at` datetime(0) NULL DEFAULT NULL COMMENT '发出时间，置开始处理标志的时刻',
-  `ack_received` tinyint(0) NULL DEFAULT NULL COMMENT '收到接收数据了吗1/0，对应rev区处理完毕标志；流程只认这个',
-  `parse_status` varchar(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL DEFAULT NULL COMMENT '解析结果：只记录不挡流程（待确认10：DB200无此字段）',
-  `step_code` varchar(30) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL DEFAULT NULL COMMENT '对应流程图步骤',
-  PRIMARY KEY (`transfer_id`) USING BTREE
-) ENGINE = InnoDB AUTO_INCREMENT = 1 CHARACTER SET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT = '下传记录表：每次下传一条' ROW_FORMAT = Dynamic;
+CREATE TABLE IF NOT EXISTS `plc_db200_radar_rev` (
+  `id` bigint unsigned NOT NULL AUTO_INCREMENT COMMENT '当前 DB200 业务区的本地自增采样编号',
+  `sample_key` char(36) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL COMMENT '采样唯一标识',
+  `endpoint` varchar(2048) COLLATE utf8mb4_unicode_ci NOT NULL COMMENT '采集来源的 PLC 连接地址',
+  `received_at` datetime(3) NOT NULL COMMENT '本机采集时间',
+  `处理完毕标志` tinyint(1) NOT NULL COMMENT 'DB200 Bool 310.0',
+  `Bool1` tinyint(1) NOT NULL COMMENT 'DB200 Bool 310.1',
+  `Bool2` tinyint(1) NOT NULL COMMENT 'DB200 Bool 310.2',
+  `Bool3` tinyint(1) NOT NULL COMMENT 'DB200 Bool 310.3',
+  `Bool4` tinyint(1) NOT NULL COMMENT 'DB200 Bool 310.4',
+  `Bool5` tinyint(1) NOT NULL COMMENT 'DB200 Bool 310.5',
+  `Bool6` tinyint(1) NOT NULL COMMENT 'DB200 Bool 310.6',
+  `Bool7` tinyint(1) NOT NULL COMMENT 'DB200 Bool 310.7',
+  `Bool8` tinyint(1) NOT NULL COMMENT 'DB200 Bool 311.0',
+  `Bool9` tinyint(1) NOT NULL COMMENT 'DB200 Bool 311.1',
+  `Bool10` tinyint(1) NOT NULL COMMENT 'DB200 Bool 311.2',
+  `Bool11` tinyint(1) NOT NULL COMMENT 'DB200 Bool 311.3',
+  `Bool12` tinyint(1) NOT NULL COMMENT 'DB200 Bool 311.4',
+  `Bool13` tinyint(1) NOT NULL COMMENT 'DB200 Bool 311.5',
+  `Bool14` tinyint(1) NOT NULL COMMENT 'DB200 Bool 311.6',
+  `Bool15` tinyint(1) NOT NULL COMMENT 'DB200 Bool 311.7',
+  `Int0` smallint NOT NULL COMMENT 'DB200 Int 312.0',
+  `Int1` smallint NOT NULL COMMENT 'DB200 Int 314.0',
+  `Int2` smallint NOT NULL COMMENT 'DB200 Int 316.0',
+  `Int3` smallint NOT NULL COMMENT 'DB200 Int 318.0',
+  `vehicle_cycle_id` int DEFAULT NULL COMMENT '本周期的vehicle_run.run_id',
+  `vehicle_serial` smallint DEFAULT NULL COMMENT '来自PLC DBW304的车号；待编号时为空',
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uq_sample_key` (`sample_key`),
+  KEY `idx_received_at` (`received_at`),
+  KEY `idx_db200_vehicle` (`vehicle_cycle_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='DB200 雷达数据rev';
 
--- ----------------------------
--- Table structure for vehicle_run
--- ----------------------------
-DROP TABLE IF EXISTS `vehicle_run`;
-CREATE TABLE `vehicle_run`  (
-  `run_id` int(0) NOT NULL AUTO_INCREMENT COMMENT '记录编号，自增1,2,3',
-  `vehicle_type` varchar(50) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL DEFAULT NULL COMMENT '车型：平板/高低板（待确认1：与DB200高低板标志的关系）',
-  `plate_no` varchar(50) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL DEFAULT NULL COMMENT '车牌号（待确认11：清单和DB200都没提，可删）',
-  `start_time` datetime(0) NULL DEFAULT NULL COMMENT '开始时间',
-  `end_time` datetime(0) NULL DEFAULT NULL COMMENT '结束时间',
-  `status` varchar(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL DEFAULT NULL COMMENT '状态：进行中/已完成/中止',
-  `vehicle_serial` SMALLINT NULL COMMENT 'PLC雷达流水号，1至30000循环',
-  `plc_endpoint` VARCHAR(2048) NULL COMMENT '由该PLC采集流程建立的车次',
-  PRIMARY KEY (`run_id`) USING BTREE
-) ENGINE = InnoDB AUTO_INCREMENT = 2 CHARACTER SET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT = '车次表：一辆车一条' ROW_FORMAT = Dynamic;
+CREATE OR REPLACE SQL SECURITY INVOKER VIEW `v_radar_result` AS
+WITH source_paths AS (SELECT t.*, LOWER(REPLACE(COALESCE(NULLIF(t.source_file_name,''),t.point_cloud_path),CHAR(92),'/')) AS file_path FROM radar_measure t),
+source_names AS (SELECT source_paths.*, SUBSTRING_INDEX(file_path,'/',-1) AS file_name FROM source_paths),
+source_rows AS (SELECT source_names.*, CASE WHEN file_name REGEXP '^(laserdata-socket[0-9]+-|radar_|雷达_)([0-9]{4}(-[0-9]{2}){5}([-_][0-9]{3,6})?|[0-9]{8}_[0-9]{6}(_[0-9]{3,6})?)[.](itl|pcd)$' THEN
+    REGEXP_REPLACE(REGEXP_SUBSTR(file_name,'([0-9]{4}(-[0-9]{2}){5}([-_][0-9]{3,6})?|[0-9]{8}_[0-9]{6}(_[0-9]{3,6})?)(?=[.][a-z0-9]+$)'),'[^0-9]','') END AS capture_digits FROM source_names)
+SELECT
+    r.run_id AS `车次编号`,
+    DATE(v.start_time) AS `日期`,
+    v.vehicle_serial AS `流水号`,
+    COALESCE(r.source_captured_at,CASE WHEN r.capture_digits REGEXP '^[1-9][0-9]{3}(0[1-9]|1[0-2])(0[1-9]|[12][0-9]|3[01])([01][0-9]|2[0-3])[0-5][0-9][0-5][0-9]([0-9]{3,6})?$' THEN CASE WHEN CAST(SUBSTRING(r.capture_digits,7,2) AS UNSIGNED)<=DAY(LAST_DAY(CONCAT(LEFT(r.capture_digits,4),'-',SUBSTRING(r.capture_digits,5,2),'-01'))) THEN CAST(STR_TO_DATE(CONCAT(LEFT(r.capture_digits,14),'.',RPAD(SUBSTRING(r.capture_digits,15,3),3,'0')),'%Y%m%d%H%i%s.%f') AS DATETIME(3)) END END) AS `采集时间`,
+    r.measure_id AS `测量编号`,
+    CASE r.high_low_board_flag WHEN 1 THEN '高低板' WHEN 0 THEN '平板' END AS `板型`,
+    r.has_front_baffle AS `有前挡板`,
+    CASE WHEN r.high_low_board_flag=0 THEN r.`length` END AS `平板长度`,
+    CASE WHEN r.high_low_board_flag=0 THEN r.`width` END AS `平板宽度`,
+    CASE WHEN r.high_low_board_flag=0 THEN r.`height` END AS `平板高度`,
+    CASE WHEN r.high_low_board_flag=1 THEN r.`front_board_length` END AS `前车板长度`,
+    CASE WHEN r.high_low_board_flag=1 THEN r.`front_board_width` END AS `前车板宽度`,
+    CASE WHEN r.high_low_board_flag=1 THEN r.`front_board_height` END AS `前车板高度`,
+    CASE WHEN r.high_low_board_flag=1 THEN r.`rear_board_length` END AS `后车板长度`,
+    CASE WHEN r.high_low_board_flag=1 THEN r.`rear_board_width` END AS `后车板宽度`,
+    CASE WHEN r.high_low_board_flag=1 THEN r.`rear_board_height` END AS `后车板高度`,
+    CASE WHEN 1>4 AND COALESCE(r.high_low_board_flag,0)<>1 THEN NULL WHEN JSON_CONTAINS_PATH(IF(JSON_VALID(r.algorithm_result_json),r.algorithm_result_json,NULL),'one','$.world_points') THEN JSON_VALUE(IF(JSON_VALID(r.algorithm_result_json),r.algorithm_result_json,NULL), '$.world_points.P1.x' RETURNING DOUBLE NULL ON ERROR) WHEN JSON_LENGTH(IF(JSON_VALID(r.corners_json),r.corners_json,NULL))=CASE r.high_low_board_flag WHEN 0 THEN 4 WHEN 1 THEN 8 END THEN JSON_VALUE(IF(JSON_VALID(r.corners_json),r.corners_json,NULL), '$[0][0]' RETURNING DOUBLE NULL ON ERROR) END AS `P1_X`,
+    CASE WHEN 1>4 AND COALESCE(r.high_low_board_flag,0)<>1 THEN NULL WHEN JSON_CONTAINS_PATH(IF(JSON_VALID(r.algorithm_result_json),r.algorithm_result_json,NULL),'one','$.world_points') THEN JSON_VALUE(IF(JSON_VALID(r.algorithm_result_json),r.algorithm_result_json,NULL), '$.world_points.P1.y' RETURNING DOUBLE NULL ON ERROR) WHEN JSON_LENGTH(IF(JSON_VALID(r.corners_json),r.corners_json,NULL))=CASE r.high_low_board_flag WHEN 0 THEN 4 WHEN 1 THEN 8 END THEN JSON_VALUE(IF(JSON_VALID(r.corners_json),r.corners_json,NULL), '$[0][1]' RETURNING DOUBLE NULL ON ERROR) END AS `P1_Y`,
+    CASE WHEN 1>4 AND COALESCE(r.high_low_board_flag,0)<>1 THEN NULL WHEN JSON_CONTAINS_PATH(IF(JSON_VALID(r.algorithm_result_json),r.algorithm_result_json,NULL),'one','$.world_points') THEN JSON_VALUE(IF(JSON_VALID(r.algorithm_result_json),r.algorithm_result_json,NULL), '$.world_points.P1.z' RETURNING DOUBLE NULL ON ERROR) WHEN JSON_LENGTH(IF(JSON_VALID(r.corners_json),r.corners_json,NULL))=CASE r.high_low_board_flag WHEN 0 THEN 4 WHEN 1 THEN 8 END THEN JSON_VALUE(IF(JSON_VALID(r.corners_json),r.corners_json,NULL), '$[0][2]' RETURNING DOUBLE NULL ON ERROR) END AS `P1_Z`,
+    CASE WHEN 2>4 AND COALESCE(r.high_low_board_flag,0)<>1 THEN NULL WHEN JSON_CONTAINS_PATH(IF(JSON_VALID(r.algorithm_result_json),r.algorithm_result_json,NULL),'one','$.world_points') THEN JSON_VALUE(IF(JSON_VALID(r.algorithm_result_json),r.algorithm_result_json,NULL), '$.world_points.P2.x' RETURNING DOUBLE NULL ON ERROR) WHEN JSON_LENGTH(IF(JSON_VALID(r.corners_json),r.corners_json,NULL))=CASE r.high_low_board_flag WHEN 0 THEN 4 WHEN 1 THEN 8 END THEN JSON_VALUE(IF(JSON_VALID(r.corners_json),r.corners_json,NULL), '$[1][0]' RETURNING DOUBLE NULL ON ERROR) END AS `P2_X`,
+    CASE WHEN 2>4 AND COALESCE(r.high_low_board_flag,0)<>1 THEN NULL WHEN JSON_CONTAINS_PATH(IF(JSON_VALID(r.algorithm_result_json),r.algorithm_result_json,NULL),'one','$.world_points') THEN JSON_VALUE(IF(JSON_VALID(r.algorithm_result_json),r.algorithm_result_json,NULL), '$.world_points.P2.y' RETURNING DOUBLE NULL ON ERROR) WHEN JSON_LENGTH(IF(JSON_VALID(r.corners_json),r.corners_json,NULL))=CASE r.high_low_board_flag WHEN 0 THEN 4 WHEN 1 THEN 8 END THEN JSON_VALUE(IF(JSON_VALID(r.corners_json),r.corners_json,NULL), '$[1][1]' RETURNING DOUBLE NULL ON ERROR) END AS `P2_Y`,
+    CASE WHEN 2>4 AND COALESCE(r.high_low_board_flag,0)<>1 THEN NULL WHEN JSON_CONTAINS_PATH(IF(JSON_VALID(r.algorithm_result_json),r.algorithm_result_json,NULL),'one','$.world_points') THEN JSON_VALUE(IF(JSON_VALID(r.algorithm_result_json),r.algorithm_result_json,NULL), '$.world_points.P2.z' RETURNING DOUBLE NULL ON ERROR) WHEN JSON_LENGTH(IF(JSON_VALID(r.corners_json),r.corners_json,NULL))=CASE r.high_low_board_flag WHEN 0 THEN 4 WHEN 1 THEN 8 END THEN JSON_VALUE(IF(JSON_VALID(r.corners_json),r.corners_json,NULL), '$[1][2]' RETURNING DOUBLE NULL ON ERROR) END AS `P2_Z`,
+    CASE WHEN 3>4 AND COALESCE(r.high_low_board_flag,0)<>1 THEN NULL WHEN JSON_CONTAINS_PATH(IF(JSON_VALID(r.algorithm_result_json),r.algorithm_result_json,NULL),'one','$.world_points') THEN JSON_VALUE(IF(JSON_VALID(r.algorithm_result_json),r.algorithm_result_json,NULL), '$.world_points.P3.x' RETURNING DOUBLE NULL ON ERROR) WHEN JSON_LENGTH(IF(JSON_VALID(r.corners_json),r.corners_json,NULL))=CASE r.high_low_board_flag WHEN 0 THEN 4 WHEN 1 THEN 8 END THEN JSON_VALUE(IF(JSON_VALID(r.corners_json),r.corners_json,NULL), '$[2][0]' RETURNING DOUBLE NULL ON ERROR) END AS `P3_X`,
+    CASE WHEN 3>4 AND COALESCE(r.high_low_board_flag,0)<>1 THEN NULL WHEN JSON_CONTAINS_PATH(IF(JSON_VALID(r.algorithm_result_json),r.algorithm_result_json,NULL),'one','$.world_points') THEN JSON_VALUE(IF(JSON_VALID(r.algorithm_result_json),r.algorithm_result_json,NULL), '$.world_points.P3.y' RETURNING DOUBLE NULL ON ERROR) WHEN JSON_LENGTH(IF(JSON_VALID(r.corners_json),r.corners_json,NULL))=CASE r.high_low_board_flag WHEN 0 THEN 4 WHEN 1 THEN 8 END THEN JSON_VALUE(IF(JSON_VALID(r.corners_json),r.corners_json,NULL), '$[2][1]' RETURNING DOUBLE NULL ON ERROR) END AS `P3_Y`,
+    CASE WHEN 3>4 AND COALESCE(r.high_low_board_flag,0)<>1 THEN NULL WHEN JSON_CONTAINS_PATH(IF(JSON_VALID(r.algorithm_result_json),r.algorithm_result_json,NULL),'one','$.world_points') THEN JSON_VALUE(IF(JSON_VALID(r.algorithm_result_json),r.algorithm_result_json,NULL), '$.world_points.P3.z' RETURNING DOUBLE NULL ON ERROR) WHEN JSON_LENGTH(IF(JSON_VALID(r.corners_json),r.corners_json,NULL))=CASE r.high_low_board_flag WHEN 0 THEN 4 WHEN 1 THEN 8 END THEN JSON_VALUE(IF(JSON_VALID(r.corners_json),r.corners_json,NULL), '$[2][2]' RETURNING DOUBLE NULL ON ERROR) END AS `P3_Z`,
+    CASE WHEN 4>4 AND COALESCE(r.high_low_board_flag,0)<>1 THEN NULL WHEN JSON_CONTAINS_PATH(IF(JSON_VALID(r.algorithm_result_json),r.algorithm_result_json,NULL),'one','$.world_points') THEN JSON_VALUE(IF(JSON_VALID(r.algorithm_result_json),r.algorithm_result_json,NULL), '$.world_points.P4.x' RETURNING DOUBLE NULL ON ERROR) WHEN JSON_LENGTH(IF(JSON_VALID(r.corners_json),r.corners_json,NULL))=CASE r.high_low_board_flag WHEN 0 THEN 4 WHEN 1 THEN 8 END THEN JSON_VALUE(IF(JSON_VALID(r.corners_json),r.corners_json,NULL), '$[3][0]' RETURNING DOUBLE NULL ON ERROR) END AS `P4_X`,
+    CASE WHEN 4>4 AND COALESCE(r.high_low_board_flag,0)<>1 THEN NULL WHEN JSON_CONTAINS_PATH(IF(JSON_VALID(r.algorithm_result_json),r.algorithm_result_json,NULL),'one','$.world_points') THEN JSON_VALUE(IF(JSON_VALID(r.algorithm_result_json),r.algorithm_result_json,NULL), '$.world_points.P4.y' RETURNING DOUBLE NULL ON ERROR) WHEN JSON_LENGTH(IF(JSON_VALID(r.corners_json),r.corners_json,NULL))=CASE r.high_low_board_flag WHEN 0 THEN 4 WHEN 1 THEN 8 END THEN JSON_VALUE(IF(JSON_VALID(r.corners_json),r.corners_json,NULL), '$[3][1]' RETURNING DOUBLE NULL ON ERROR) END AS `P4_Y`,
+    CASE WHEN 4>4 AND COALESCE(r.high_low_board_flag,0)<>1 THEN NULL WHEN JSON_CONTAINS_PATH(IF(JSON_VALID(r.algorithm_result_json),r.algorithm_result_json,NULL),'one','$.world_points') THEN JSON_VALUE(IF(JSON_VALID(r.algorithm_result_json),r.algorithm_result_json,NULL), '$.world_points.P4.z' RETURNING DOUBLE NULL ON ERROR) WHEN JSON_LENGTH(IF(JSON_VALID(r.corners_json),r.corners_json,NULL))=CASE r.high_low_board_flag WHEN 0 THEN 4 WHEN 1 THEN 8 END THEN JSON_VALUE(IF(JSON_VALID(r.corners_json),r.corners_json,NULL), '$[3][2]' RETURNING DOUBLE NULL ON ERROR) END AS `P4_Z`,
+    CASE WHEN 5>4 AND COALESCE(r.high_low_board_flag,0)<>1 THEN NULL WHEN JSON_CONTAINS_PATH(IF(JSON_VALID(r.algorithm_result_json),r.algorithm_result_json,NULL),'one','$.world_points') THEN JSON_VALUE(IF(JSON_VALID(r.algorithm_result_json),r.algorithm_result_json,NULL), '$.world_points.P5.x' RETURNING DOUBLE NULL ON ERROR) WHEN JSON_LENGTH(IF(JSON_VALID(r.corners_json),r.corners_json,NULL))=CASE r.high_low_board_flag WHEN 0 THEN 4 WHEN 1 THEN 8 END THEN JSON_VALUE(IF(JSON_VALID(r.corners_json),r.corners_json,NULL), '$[4][0]' RETURNING DOUBLE NULL ON ERROR) END AS `P5_X`,
+    CASE WHEN 5>4 AND COALESCE(r.high_low_board_flag,0)<>1 THEN NULL WHEN JSON_CONTAINS_PATH(IF(JSON_VALID(r.algorithm_result_json),r.algorithm_result_json,NULL),'one','$.world_points') THEN JSON_VALUE(IF(JSON_VALID(r.algorithm_result_json),r.algorithm_result_json,NULL), '$.world_points.P5.y' RETURNING DOUBLE NULL ON ERROR) WHEN JSON_LENGTH(IF(JSON_VALID(r.corners_json),r.corners_json,NULL))=CASE r.high_low_board_flag WHEN 0 THEN 4 WHEN 1 THEN 8 END THEN JSON_VALUE(IF(JSON_VALID(r.corners_json),r.corners_json,NULL), '$[4][1]' RETURNING DOUBLE NULL ON ERROR) END AS `P5_Y`,
+    CASE WHEN 5>4 AND COALESCE(r.high_low_board_flag,0)<>1 THEN NULL WHEN JSON_CONTAINS_PATH(IF(JSON_VALID(r.algorithm_result_json),r.algorithm_result_json,NULL),'one','$.world_points') THEN JSON_VALUE(IF(JSON_VALID(r.algorithm_result_json),r.algorithm_result_json,NULL), '$.world_points.P5.z' RETURNING DOUBLE NULL ON ERROR) WHEN JSON_LENGTH(IF(JSON_VALID(r.corners_json),r.corners_json,NULL))=CASE r.high_low_board_flag WHEN 0 THEN 4 WHEN 1 THEN 8 END THEN JSON_VALUE(IF(JSON_VALID(r.corners_json),r.corners_json,NULL), '$[4][2]' RETURNING DOUBLE NULL ON ERROR) END AS `P5_Z`,
+    CASE WHEN 6>4 AND COALESCE(r.high_low_board_flag,0)<>1 THEN NULL WHEN JSON_CONTAINS_PATH(IF(JSON_VALID(r.algorithm_result_json),r.algorithm_result_json,NULL),'one','$.world_points') THEN JSON_VALUE(IF(JSON_VALID(r.algorithm_result_json),r.algorithm_result_json,NULL), '$.world_points.P6.x' RETURNING DOUBLE NULL ON ERROR) WHEN JSON_LENGTH(IF(JSON_VALID(r.corners_json),r.corners_json,NULL))=CASE r.high_low_board_flag WHEN 0 THEN 4 WHEN 1 THEN 8 END THEN JSON_VALUE(IF(JSON_VALID(r.corners_json),r.corners_json,NULL), '$[5][0]' RETURNING DOUBLE NULL ON ERROR) END AS `P6_X`,
+    CASE WHEN 6>4 AND COALESCE(r.high_low_board_flag,0)<>1 THEN NULL WHEN JSON_CONTAINS_PATH(IF(JSON_VALID(r.algorithm_result_json),r.algorithm_result_json,NULL),'one','$.world_points') THEN JSON_VALUE(IF(JSON_VALID(r.algorithm_result_json),r.algorithm_result_json,NULL), '$.world_points.P6.y' RETURNING DOUBLE NULL ON ERROR) WHEN JSON_LENGTH(IF(JSON_VALID(r.corners_json),r.corners_json,NULL))=CASE r.high_low_board_flag WHEN 0 THEN 4 WHEN 1 THEN 8 END THEN JSON_VALUE(IF(JSON_VALID(r.corners_json),r.corners_json,NULL), '$[5][1]' RETURNING DOUBLE NULL ON ERROR) END AS `P6_Y`,
+    CASE WHEN 6>4 AND COALESCE(r.high_low_board_flag,0)<>1 THEN NULL WHEN JSON_CONTAINS_PATH(IF(JSON_VALID(r.algorithm_result_json),r.algorithm_result_json,NULL),'one','$.world_points') THEN JSON_VALUE(IF(JSON_VALID(r.algorithm_result_json),r.algorithm_result_json,NULL), '$.world_points.P6.z' RETURNING DOUBLE NULL ON ERROR) WHEN JSON_LENGTH(IF(JSON_VALID(r.corners_json),r.corners_json,NULL))=CASE r.high_low_board_flag WHEN 0 THEN 4 WHEN 1 THEN 8 END THEN JSON_VALUE(IF(JSON_VALID(r.corners_json),r.corners_json,NULL), '$[5][2]' RETURNING DOUBLE NULL ON ERROR) END AS `P6_Z`,
+    CASE WHEN 7>4 AND COALESCE(r.high_low_board_flag,0)<>1 THEN NULL WHEN JSON_CONTAINS_PATH(IF(JSON_VALID(r.algorithm_result_json),r.algorithm_result_json,NULL),'one','$.world_points') THEN JSON_VALUE(IF(JSON_VALID(r.algorithm_result_json),r.algorithm_result_json,NULL), '$.world_points.P7.x' RETURNING DOUBLE NULL ON ERROR) WHEN JSON_LENGTH(IF(JSON_VALID(r.corners_json),r.corners_json,NULL))=CASE r.high_low_board_flag WHEN 0 THEN 4 WHEN 1 THEN 8 END THEN JSON_VALUE(IF(JSON_VALID(r.corners_json),r.corners_json,NULL), '$[6][0]' RETURNING DOUBLE NULL ON ERROR) END AS `P7_X`,
+    CASE WHEN 7>4 AND COALESCE(r.high_low_board_flag,0)<>1 THEN NULL WHEN JSON_CONTAINS_PATH(IF(JSON_VALID(r.algorithm_result_json),r.algorithm_result_json,NULL),'one','$.world_points') THEN JSON_VALUE(IF(JSON_VALID(r.algorithm_result_json),r.algorithm_result_json,NULL), '$.world_points.P7.y' RETURNING DOUBLE NULL ON ERROR) WHEN JSON_LENGTH(IF(JSON_VALID(r.corners_json),r.corners_json,NULL))=CASE r.high_low_board_flag WHEN 0 THEN 4 WHEN 1 THEN 8 END THEN JSON_VALUE(IF(JSON_VALID(r.corners_json),r.corners_json,NULL), '$[6][1]' RETURNING DOUBLE NULL ON ERROR) END AS `P7_Y`,
+    CASE WHEN 7>4 AND COALESCE(r.high_low_board_flag,0)<>1 THEN NULL WHEN JSON_CONTAINS_PATH(IF(JSON_VALID(r.algorithm_result_json),r.algorithm_result_json,NULL),'one','$.world_points') THEN JSON_VALUE(IF(JSON_VALID(r.algorithm_result_json),r.algorithm_result_json,NULL), '$.world_points.P7.z' RETURNING DOUBLE NULL ON ERROR) WHEN JSON_LENGTH(IF(JSON_VALID(r.corners_json),r.corners_json,NULL))=CASE r.high_low_board_flag WHEN 0 THEN 4 WHEN 1 THEN 8 END THEN JSON_VALUE(IF(JSON_VALID(r.corners_json),r.corners_json,NULL), '$[6][2]' RETURNING DOUBLE NULL ON ERROR) END AS `P7_Z`,
+    CASE WHEN 8>4 AND COALESCE(r.high_low_board_flag,0)<>1 THEN NULL WHEN JSON_CONTAINS_PATH(IF(JSON_VALID(r.algorithm_result_json),r.algorithm_result_json,NULL),'one','$.world_points') THEN JSON_VALUE(IF(JSON_VALID(r.algorithm_result_json),r.algorithm_result_json,NULL), '$.world_points.P8.x' RETURNING DOUBLE NULL ON ERROR) WHEN JSON_LENGTH(IF(JSON_VALID(r.corners_json),r.corners_json,NULL))=CASE r.high_low_board_flag WHEN 0 THEN 4 WHEN 1 THEN 8 END THEN JSON_VALUE(IF(JSON_VALID(r.corners_json),r.corners_json,NULL), '$[7][0]' RETURNING DOUBLE NULL ON ERROR) END AS `P8_X`,
+    CASE WHEN 8>4 AND COALESCE(r.high_low_board_flag,0)<>1 THEN NULL WHEN JSON_CONTAINS_PATH(IF(JSON_VALID(r.algorithm_result_json),r.algorithm_result_json,NULL),'one','$.world_points') THEN JSON_VALUE(IF(JSON_VALID(r.algorithm_result_json),r.algorithm_result_json,NULL), '$.world_points.P8.y' RETURNING DOUBLE NULL ON ERROR) WHEN JSON_LENGTH(IF(JSON_VALID(r.corners_json),r.corners_json,NULL))=CASE r.high_low_board_flag WHEN 0 THEN 4 WHEN 1 THEN 8 END THEN JSON_VALUE(IF(JSON_VALID(r.corners_json),r.corners_json,NULL), '$[7][1]' RETURNING DOUBLE NULL ON ERROR) END AS `P8_Y`,
+    CASE WHEN 8>4 AND COALESCE(r.high_low_board_flag,0)<>1 THEN NULL WHEN JSON_CONTAINS_PATH(IF(JSON_VALID(r.algorithm_result_json),r.algorithm_result_json,NULL),'one','$.world_points') THEN JSON_VALUE(IF(JSON_VALID(r.algorithm_result_json),r.algorithm_result_json,NULL), '$.world_points.P8.z' RETURNING DOUBLE NULL ON ERROR) WHEN JSON_LENGTH(IF(JSON_VALID(r.corners_json),r.corners_json,NULL))=CASE r.high_low_board_flag WHEN 0 THEN 4 WHEN 1 THEN 8 END THEN JSON_VALUE(IF(JSON_VALID(r.corners_json),r.corners_json,NULL), '$[7][2]' RETURNING DOUBLE NULL ON ERROR) END AS `P8_Z`,
+    JSON_VALUE(IF(JSON_VALID(r.algorithm_result_json),r.algorithm_result_json,NULL), '$.coordinate_frame') AS `坐标系`,
+    r.point_cloud_path AS `点云文件`,
+    r.processing_status AS `处理状态`
+FROM source_rows r LEFT JOIN vehicle_run v ON v.run_id=r.run_id;
 
--- ----------------------------
--- Table structure for verticality_check
--- ----------------------------
-DROP TABLE IF EXISTS `verticality_check`;
-CREATE TABLE `verticality_check`  (
-  `check_id` int(0) NOT NULL AUTO_INCREMENT COMMENT '记录编号，自增',
-  `run_id` int(0) NULL DEFAULT NULL COMMENT '车次编号，逻辑对应 vehicle_run.run_id',
-  `vehicle_serial` SMALLINT NULL COMMENT '所属车次从PLC DBW304读取的流水号',
-  `pallet_id` int(0) NULL DEFAULT NULL COMMENT '托盘编号（待确认8：这组是车级还是托盘级）',
-  `center_deflect_0` int(0) NULL DEFAULT NULL COMMENT '中心点偏转0：上下两拖丝包前后偏差mm DInt@52，上层右超出下层为正',
-  `center_deflect_1` int(0) NULL DEFAULT NULL COMMENT '中心点偏转1：上下两拖丝包左右偏差mm DInt@56，上层比下层远离相机为正',
-  `captured_at` datetime(0) NULL DEFAULT NULL COMMENT '检测时间（待确认11：是不是步骤10的偏差）',
-  PRIMARY KEY (`check_id`) USING BTREE
-) ENGINE = InnoDB AUTO_INCREMENT = 1 CHARACTER SET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT = '垂直度表：对应DB200视觉垂直度组' ROW_FORMAT = Dynamic;
+CREATE OR REPLACE SQL SECURITY INVOKER VIEW `v_hik_result` AS
+WITH source_paths AS (SELECT t.*, LOWER(REPLACE(t.photo_path,CHAR(92),'/')) AS file_path FROM hik_photo t),
+source_names AS (SELECT source_paths.*, SUBSTRING_INDEX(file_path,'/',-1) AS file_name FROM source_paths),
+source_rows AS (SELECT source_names.*, CASE WHEN file_name REGEXP '^([^/]+_)?[0-9]{8}_[0-9]{6}(_[0-9]{3,6})?[.](png|jpe?g|tiff?|bmp)$' AND (CONCAT('/',file_path) LIKE '%/intensity/%' OR file_name REGEXP '^intensity_') AND file_name NOT REGEXP '^run[^/]*_corner' THEN
+    REGEXP_REPLACE(REGEXP_SUBSTR(file_name,'[0-9]{8}_[0-9]{6}(_[0-9]{3,6})?(?=[.][a-z0-9]+$)'),'[^0-9]','') END AS capture_digits FROM source_names)
+SELECT
+    h.run_id AS `车次编号`,
+    DATE(v.start_time) AS `日期`,
+    v.vehicle_serial AS `流水号`,
+    COALESCE(h.source_captured_at,CASE WHEN h.capture_digits REGEXP '^[1-9][0-9]{3}(0[1-9]|1[0-2])(0[1-9]|[12][0-9]|3[01])([01][0-9]|2[0-3])[0-5][0-9][0-5][0-9]([0-9]{3,6})?$' THEN CASE WHEN CAST(SUBSTRING(h.capture_digits,7,2) AS UNSIGNED)<=DAY(LAST_DAY(CONCAT(LEFT(h.capture_digits,4),'-',SUBSTRING(h.capture_digits,5,2),'-01'))) THEN CAST(STR_TO_DATE(CONCAT(LEFT(h.capture_digits,14),'.',RPAD(SUBSTRING(h.capture_digits,15,3),3,'0')),'%Y%m%d%H%i%s.%f') AS DATETIME(3)) END END) AS `采集时间`,
+    h.photo_id AS `照片编号`,
+    h.shot_no AS `拍摄序号`,
+    h.corner_no AS `角点号`,
+    s.`拍照位坐标X` AS `拍照位X`,
+    s.`拍照位坐标Y` AS `拍照位Y`,
+    s.`拍照位坐标Z` AS `拍照位Z`,
+    s.`拍照位坐标R` AS `拍照位R`,
+    s.`拍照结果坐标X` AS `现场X`,
+    s.`拍照结果坐标Y` AS `现场Y`,
+    s.`拍照结果坐标Z` AS `现场Z`,
+    h.result_x AS `我方X`,
+    h.result_y AS `我方Y`,
+    h.result_z AS `我方Z`,
+    h.world_coordinate_frame AS `我方坐标系`,
+    h.photo_path AS `照片路径`,
+    s.sample_key AS `信号编号`,
+    CASE WHEN s.sample_key IS NULL THEN '待核对' ELSE COALESCE(h.match_status,'历史关联') END AS `匹配状态`
+FROM source_rows h LEFT JOIN vehicle_run v ON v.run_id=h.run_id LEFT JOIN plc_db200_corner_send s ON s.sample_key=h.sample_key AND s.vehicle_cycle_id=h.run_id;
 
-SET FOREIGN_KEY_CHECKS = 1;
+CREATE OR REPLACE SQL SECURITY INVOKER VIEW `v_mech_pick_result` AS
+WITH source_paths AS (SELECT t.*, LOWER(REPLACE(t.pick_photo_path,CHAR(92),'/')) AS file_path FROM pallet_task t),
+source_names AS (SELECT source_paths.*, SUBSTRING_INDEX(file_path,'/',-1) AS file_name FROM source_paths),
+source_rows AS (SELECT source_names.*, CASE WHEN file_name REGEXP '^rgb_image_[0-9]{8}_[0-9]{6}(_[0-9]{3,6})?[.](png|jpe?g|tiff?|bmp)$' THEN
+    REGEXP_REPLACE(REGEXP_SUBSTR(file_name,'[0-9]{8}_[0-9]{6}(_[0-9]{3,6})?(?=[.][a-z0-9]+$)'),'[^0-9]','') END AS capture_digits FROM source_names)
+SELECT
+    p.run_id AS `车次编号`,
+    DATE(v.start_time) AS `日期`,
+    v.vehicle_serial AS `流水号`,
+    COALESCE(p.pick_source_captured_at,CASE WHEN p.capture_digits REGEXP '^[1-9][0-9]{3}(0[1-9]|1[0-2])(0[1-9]|[12][0-9]|3[01])([01][0-9]|2[0-3])[0-5][0-9][0-5][0-9]([0-9]{3,6})?$' THEN CASE WHEN CAST(SUBSTRING(p.capture_digits,7,2) AS UNSIGNED)<=DAY(LAST_DAY(CONCAT(LEFT(p.capture_digits,4),'-',SUBSTRING(p.capture_digits,5,2),'-01'))) THEN CAST(STR_TO_DATE(CONCAT(LEFT(p.capture_digits,14),'.',RPAD(SUBSTRING(p.capture_digits,15,3),3,'0')),'%Y%m%d%H%i%s.%f') AS DATETIME(3)) END END) AS `采集时间`,
+    p.pallet_id AS `托盘编号`,
+    p.round_no AS `托盘序号`,
+    (p.round_no+1) DIV 2 AS `排号`,
+    CASE MOD(p.round_no,2) WHEN 1 THEN '右' WHEN 0 THEN '左' END AS `侧别`,
+    s.`拍照位坐标X` AS `拍照位X`,
+    s.`拍照位坐标Y` AS `拍照位Y`,
+    s.`拍照位坐标Z` AS `拍照位Z`,
+    s.`拍照位坐标R` AS `拍照位R`,
+    s.`拍照结果坐标X` AS `现场X`,
+    s.`拍照结果坐标Y` AS `现场Y`,
+    s.`拍照结果坐标Z` AS `现场Z`,
+    p.pick_result_x AS `我方X`,
+    p.pick_result_y AS `我方Y`,
+    p.pick_result_z AS `我方Z`,
+    JSON_VALUE(IF(JSON_VALID(p.pick_algorithm_result_json),p.pick_algorithm_result_json,NULL),'$.world_result.coordinate_frame') AS `我方坐标系`,
+    p.pick_photo_path AS `照片路径`,
+    s.sample_key AS `信号编号`,
+    CASE WHEN s.sample_key IS NULL THEN '待核对' ELSE COALESCE(p.pick_match_status,'历史关联') END AS `匹配状态`
+FROM source_rows p LEFT JOIN vehicle_run v ON v.run_id=p.run_id LEFT JOIN (SELECT pallet_id,run_id,photo_path,MIN(plc_sample_key) AS signal_key FROM mech_db200_compare WHERE plc_sample_key IS NOT NULL GROUP BY pallet_id,run_id,photo_path HAVING COUNT(DISTINCT plc_sample_key)=1) link ON link.pallet_id=p.pallet_id AND link.run_id=p.run_id AND link.photo_path=p.pick_photo_path LEFT JOIN plc_db200_fork_send s ON s.sample_key=link.signal_key AND s.vehicle_cycle_id=p.run_id AND s.pallet_seq=p.round_no WHERE p.pick_photo_path IS NOT NULL;
+
+INSERT INTO result_view_dictionary (view_name,field_name,field_position,description,definition_hash) VALUES
+('v_hik_result','',0,'海康每个实拍角点的 PLC 拍照位、现场与我方三维结果','cc24580bdae1231fd3572969f711a8042c6f04ef9ddecb6934068c694adba8b1'),
+('v_hik_result','车次编号',1,'本次装车的内部 run_id，流水号重复时仍唯一',NULL),
+('v_hik_result','日期',2,'车次登记日期，跨午夜仍使用同一车次日期',NULL),
+('v_hik_result','流水号',3,'所属车次的 PLC DBW304 流水号，待编号时为空',NULL),
+('v_hik_result','采集时间',4,'现场设备采集时间，优先取登记值；历史记录只按可信原始文件名解析，无法确认时为空',NULL),
+('v_hik_result','照片编号',5,'海康照片内部编号',NULL),
+('v_hik_result','拍摄序号',6,'本车海康实拍次序，平板 1 至 4、高低板 1 至 6；旧数据未知时为空',NULL),
+('v_hik_result','角点号',7,'实际物理点号 P1 至 P8，计划不拍的点没有照片行',NULL),
+('v_hik_result','拍照位X',8,'对应 PLC 原始行的拍照位 X，mm',NULL),
+('v_hik_result','拍照位Y',9,'对应 PLC 原始行的拍照位 Y，mm',NULL),
+('v_hik_result','拍照位Z',10,'对应 PLC 原始行的拍照位 Z，mm',NULL),
+('v_hik_result','拍照位R',11,'对应 PLC 原始行的拍照位 R，现场原始旋转轴值',NULL),
+('v_hik_result','现场X',12,'对应原始 PLC 拍照结果的 X，mm',NULL),
+('v_hik_result','现场Y',13,'对应原始 PLC 拍照结果的 Y，mm',NULL),
+('v_hik_result','现场Z',14,'对应原始 PLC 拍照结果的 Z，mm',NULL),
+('v_hik_result','我方X',15,'本机三维计算结果的 X，mm；缺少有效结果时为空',NULL),
+('v_hik_result','我方Y',16,'本机三维计算结果的 Y，mm；缺少有效结果时为空',NULL),
+('v_hik_result','我方Z',17,'本机三维计算结果的 Z，mm；缺少有效结果时为空',NULL),
+('v_hik_result','我方坐标系',18,'本机识别使用的空间坐标系，海康 world、梅卡 plc_base',NULL),
+('v_hik_result','照片路径',19,'本次采集的海康强度图或梅卡彩色图',NULL),
+('v_hik_result','信号编号',20,'按设备 send 表定位的 PLC 采样编号',NULL),
+('v_hik_result','匹配状态',21,'文件与 PLC 事件的配对依据；历史关联不等于独立确认',NULL),
+('v_mech_pick_result','',0,'梅卡每个托盘的叉取拍摄的 PLC 拍照位、现场与我方三维结果','214125830f7ae176f92cc0de6915643e556ec35a1be35f16d5842f2b7defa7f7'),
+('v_mech_pick_result','车次编号',1,'本次装车的内部 run_id，流水号重复时仍唯一',NULL),
+('v_mech_pick_result','日期',2,'车次登记日期，跨午夜仍使用同一车次日期',NULL),
+('v_mech_pick_result','流水号',3,'所属车次的 PLC DBW304 流水号，待编号时为空',NULL),
+('v_mech_pick_result','采集时间',4,'现场设备采集时间，优先取登记值；历史记录只按可信原始文件名解析，无法确认时为空',NULL),
+('v_mech_pick_result','托盘编号',5,'托盘作业内部编号',NULL),
+('v_mech_pick_result','托盘序号',6,'本车托盘顺序，从 1 起',NULL),
+('v_mech_pick_result','排号',7,'从 1 起，每排先右后左',NULL),
+('v_mech_pick_result','侧别',8,'作业排的左右侧',NULL),
+('v_mech_pick_result','拍照位X',9,'对应 PLC 原始行的拍照位 X，mm',NULL),
+('v_mech_pick_result','拍照位Y',10,'对应 PLC 原始行的拍照位 Y，mm',NULL),
+('v_mech_pick_result','拍照位Z',11,'对应 PLC 原始行的拍照位 Z，mm',NULL),
+('v_mech_pick_result','拍照位R',12,'对应 PLC 原始行的拍照位 R，现场原始旋转轴值',NULL),
+('v_mech_pick_result','现场X',13,'对应原始 PLC 拍照结果的 X，mm',NULL),
+('v_mech_pick_result','现场Y',14,'对应原始 PLC 拍照结果的 Y，mm',NULL),
+('v_mech_pick_result','现场Z',15,'对应原始 PLC 拍照结果的 Z，mm',NULL),
+('v_mech_pick_result','我方X',16,'本机三维计算结果的 X，mm；缺少有效结果时为空',NULL),
+('v_mech_pick_result','我方Y',17,'本机三维计算结果的 Y，mm；缺少有效结果时为空',NULL),
+('v_mech_pick_result','我方Z',18,'本机三维计算结果的 Z，mm；缺少有效结果时为空',NULL),
+('v_mech_pick_result','我方坐标系',19,'本机识别使用的空间坐标系，海康 world、梅卡 plc_base',NULL),
+('v_mech_pick_result','照片路径',20,'本次采集的海康强度图或梅卡彩色图',NULL),
+('v_mech_pick_result','信号编号',21,'按设备 send 表定位的 PLC 采样编号',NULL),
+('v_mech_pick_result','匹配状态',22,'文件与 PLC 事件的配对依据；历史关联不等于独立确认',NULL),
+('v_radar_result','',0,'本机雷达板型、挡板、分板尺寸和带物理点号的角点，每次测量一行','fa766ec72270c62da09b51843387067e37d34770c2010e919b9f1078e08ba891'),
+('v_radar_result','车次编号',1,'本次装车的内部 run_id，流水号重复时仍唯一',NULL),
+('v_radar_result','日期',2,'车次登记日期，跨午夜仍使用同一车次日期',NULL),
+('v_radar_result','流水号',3,'所属车次的 PLC DBW304 流水号，待编号时为空',NULL),
+('v_radar_result','采集时间',4,'现场设备采集时间，优先取登记值；历史记录只按可信原始文件名解析，无法确认时为空',NULL),
+('v_radar_result','测量编号',5,'本机雷达算法测量记录编号',NULL),
+('v_radar_result','板型',6,'本机识别的板型；未识别时为空',NULL),
+('v_radar_result','有前挡板',7,'本机前挡板识别；1 有，0 无，NULL 未确定',NULL),
+('v_radar_result','平板长度',8,'本机测得的平板长度，mm；高度为板面高度，本板型不适用时为空',NULL),
+('v_radar_result','平板宽度',9,'本机测得的平板宽度，mm；高度为板面高度，本板型不适用时为空',NULL),
+('v_radar_result','平板高度',10,'本机测得的平板高度，mm；高度为板面高度，本板型不适用时为空',NULL),
+('v_radar_result','前车板长度',11,'本机测得的前车板长度，mm；高度为板面高度，本板型不适用时为空',NULL),
+('v_radar_result','前车板宽度',12,'本机测得的前车板宽度，mm；高度为板面高度，本板型不适用时为空',NULL),
+('v_radar_result','前车板高度',13,'本机测得的前车板高度，mm；高度为板面高度，本板型不适用时为空',NULL),
+('v_radar_result','后车板长度',14,'本机测得的后车板长度，mm；高度为板面高度，本板型不适用时为空',NULL),
+('v_radar_result','后车板宽度',15,'本机测得的后车板宽度，mm；高度为板面高度，本板型不适用时为空',NULL),
+('v_radar_result','后车板高度',16,'本机测得的后车板高度，mm；高度为板面高度，本板型不适用时为空',NULL),
+('v_radar_result','P1_X',17,'本机雷达物理角点 P1 的 X，mm；无测量时为空',NULL),
+('v_radar_result','P1_Y',18,'本机雷达物理角点 P1 的 Y，mm；无测量时为空',NULL),
+('v_radar_result','P1_Z',19,'本机雷达物理角点 P1 的 Z，mm；无测量时为空',NULL),
+('v_radar_result','P2_X',20,'本机雷达物理角点 P2 的 X，mm；无测量时为空',NULL),
+('v_radar_result','P2_Y',21,'本机雷达物理角点 P2 的 Y，mm；无测量时为空',NULL),
+('v_radar_result','P2_Z',22,'本机雷达物理角点 P2 的 Z，mm；无测量时为空',NULL),
+('v_radar_result','P3_X',23,'本机雷达物理角点 P3 的 X，mm；无测量时为空',NULL),
+('v_radar_result','P3_Y',24,'本机雷达物理角点 P3 的 Y，mm；无测量时为空',NULL),
+('v_radar_result','P3_Z',25,'本机雷达物理角点 P3 的 Z，mm；无测量时为空',NULL),
+('v_radar_result','P4_X',26,'本机雷达物理角点 P4 的 X，mm；无测量时为空',NULL),
+('v_radar_result','P4_Y',27,'本机雷达物理角点 P4 的 Y，mm；无测量时为空',NULL),
+('v_radar_result','P4_Z',28,'本机雷达物理角点 P4 的 Z，mm；无测量时为空',NULL),
+('v_radar_result','P5_X',29,'本机雷达物理角点 P5 的 X，mm；无测量时为空',NULL),
+('v_radar_result','P5_Y',30,'本机雷达物理角点 P5 的 Y，mm；无测量时为空',NULL),
+('v_radar_result','P5_Z',31,'本机雷达物理角点 P5 的 Z，mm；无测量时为空',NULL),
+('v_radar_result','P6_X',32,'本机雷达物理角点 P6 的 X，mm；无测量时为空',NULL),
+('v_radar_result','P6_Y',33,'本机雷达物理角点 P6 的 Y，mm；无测量时为空',NULL),
+('v_radar_result','P6_Z',34,'本机雷达物理角点 P6 的 Z，mm；无测量时为空',NULL),
+('v_radar_result','P7_X',35,'本机雷达物理角点 P7 的 X，mm；无测量时为空',NULL),
+('v_radar_result','P7_Y',36,'本机雷达物理角点 P7 的 Y，mm；无测量时为空',NULL),
+('v_radar_result','P7_Z',37,'本机雷达物理角点 P7 的 Z，mm；无测量时为空',NULL),
+('v_radar_result','P8_X',38,'本机雷达物理角点 P8 的 X，mm；无测量时为空',NULL),
+('v_radar_result','P8_Y',39,'本机雷达物理角点 P8 的 Y，mm；无测量时为空',NULL),
+('v_radar_result','P8_Z',40,'本机雷达物理角点 P8 的 Z，mm；无测量时为空',NULL),
+('v_radar_result','坐标系',41,'本机算法原始坐标系 world 或 radar_world',NULL),
+('v_radar_result','点云文件',42,'本次雷达测量使用的点云文件路径',NULL),
+('v_radar_result','处理状态',43,'本次本机测量的排队、运行、完成、部分完成或失败状态',NULL)
+ON DUPLICATE KEY UPDATE field_position=VALUES(field_position), description=VALUES(description), definition_hash=VALUES(definition_hash);

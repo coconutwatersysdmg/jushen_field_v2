@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import os
 import re
+import hashlib
 import shutil
 import socket
 import subprocess
@@ -225,7 +226,7 @@ def watch(*, host: str, user: str, password: str, source: str, dest: Path,
 RGB_STAMP = re.compile(r'^rgb_image_(\d{8}_\d{6}_\d{3})\.(?:jpg|jpeg|png|bmp)$', re.I)
 
 
-def _all_files(root: Path) -> list[Path]:
+def _all_files(root: Path, *, strict: bool = False) -> list[Path]:
     """一次 scandir 递归列全，避免对每个文件单独发 SMB 请求。"""
     found: list[Path] = []
 
@@ -234,6 +235,8 @@ def _all_files(root: Path) -> list[Path]:
             with os.scandir(folder) as it:
                 entries = list(it)
         except OSError as exc:
+            if strict:
+                raise
             log(f"列目录失败：{exc}")
             return
         dirs: list[str] = []
@@ -242,11 +245,15 @@ def _all_files(root: Path) -> list[Path]:
             if name.startswith(('$', '.', '~$')):
                 continue
             try:
+                if entry.is_symlink() or getattr(os.path, "isjunction", lambda p: False)(entry.path):
+                    continue
                 if entry.is_dir():
                     dirs.append(entry.path)
                 else:
                     found.append(Path(entry.path))
             except OSError:
+                if strict:
+                    raise
                 continue
         for folder in dirs:
             walk(folder)
@@ -255,8 +262,135 @@ def _all_files(root: Path) -> list[Path]:
     return found
 
 
+def _archive_services():
+    import sys
+    project = str(Path(__file__).resolve().parents[1])
+    if project not in sys.path:
+        sys.path.insert(0, project)
+    from services import vehicle_archive
+    return vehicle_archive
+
+
+def _cursor_path(root, dest):
+    identity = hashlib.sha256(os.path.abspath(root).casefold().encode("utf-8")).hexdigest()
+    return Path(dest) / ".source-cursor" / (identity + ".json")
+
+
+def _receipt_path(cursor, section, key):
+    return cursor.with_suffix("") / section / key[:2] / (key + ".json")
+
+
+def _owner_path(cursor, relative):
+    key = hashlib.sha256(str(Path(relative)).casefold().encode("utf-8")).hexdigest()
+    return _receipt_path(cursor, "owner", key)
+
+
+def _finish_selection(cursor, state, store):
+    # The small cursor and pending action are committed together. Recover a
+    # killed process without rewriting the full history for every pallet.
+    action = state.get("pending")
+    if action:
+        code, receipt = action["code"], action["receipt"]
+        store._save(_receipt_path(cursor, "request", code), receipt)
+        if receipt.get("quarantine"):
+            store._save(_receipt_path(cursor, "unmatched", code), receipt)
+        elif not receipt.get("reason"):
+            for rel in receipt["files"]:
+                store._save(_owner_path(cursor, rel), {"kind": "automatic", "request": code})
+        state.pop("pending")
+        store._save(cursor, state)
+
+
+def _primary_images(files, device):
+    for path in files:
+        if device == "mech":
+            m = RGB_STAMP.fullmatch(path.name)
+            if m:
+                yield m[1], path
+        elif path.parent.name.casefold() == "intensity" and path.suffix.lower() in (".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff"):
+            m = re.search(r"\d{8}_\d{6}(?:_\d{3})?", path.name)
+            if m:
+                yield m[0], path
+
+
+def mark_prime_pending(root, dest):
+    """Suspend new auto-matches while a new field session accounts for downtime."""
+    path = _cursor_path(root, dest)
+    store = _archive_services()
+    with store._lock(path.with_suffix(".lock")):
+        state = store._load(path) if path.exists() else {"seen_through": ""}
+        _finish_selection(path, state, store)
+        state["primed"] = False
+        store._save(path, state)
+
+
+def prime_source(root, dest, device):
+    """Record what's already on the share before enabling new automatic matches."""
+    root = Path(root)
+    path = _cursor_path(root, dest)
+    store = _archive_services()
+    if path.is_file() and store._load(path).get("primed", True):
+        return
+    if not root.is_dir():
+        raise FileNotFoundError(root)
+    high = max((s for s, _ in _primary_images(_all_files(root, strict=True), device)), default="")
+    with store._lock(path.with_suffix(".lock")):
+        state = store._load(path) if path.is_file() else {"seen_through": ""}
+        _finish_selection(path, state, store)
+        state.update(primed=True, seen_through=max(high, state["seen_through"]))
+        store._save(path, state)
+
+
+def reserve_manual_image(root, dest, source_image):
+    """A manually selected placement photo may never be automatically claimed as a pick."""
+    path = _cursor_path(root, dest)
+    store = _archive_services()
+    with store._lock(path.with_suffix(".lock")):
+        state = store._load(path) if path.exists() else {}
+        _finish_selection(path, state, store)
+        rel = str(Path(source_image).relative_to(root))
+        owner = _owner_path(path, rel)
+        if owner.exists() and store._load(owner)["kind"] != "manual":
+            raise ValueError("该工控机照片已经被自动叉取事件领取")
+        store._save(owner, {"kind": "manual"})
+
+
+def _select_request(root, dest, request_id, items, count, *, accept_since=None):
+    """Persist this exact selection before copying, so retries cannot acquire a later group."""
+    path = _cursor_path(root, dest)
+    store = _archive_services()
+    code = hashlib.sha256(str(request_id).encode("utf-8")).hexdigest()
+    with store._lock(path.with_suffix(".lock")):
+        state = store._load(path) if path.exists() else {"seen_through": "", "primed": False}
+        _finish_selection(path, state, store)
+        items = sorted(items, key=lambda pair: pair[0])
+        previous = _receipt_path(path, "request", code)
+        if previous.is_file():
+            receipt = store._load(previous)
+        else:
+            baseline_ready = state.get("primed", False)
+            fresh = [(s, p) for s, p in items if s > state["seen_through"] and
+                     (not accept_since or s >= accept_since) and not _owner_path(path, p.relative_to(root)).is_file()]
+            if not fresh or (baseline_ready and len(fresh) < count):
+                if not baseline_ready:
+                    store._save(path, state)
+                return None
+            receipt = {"files": [str(p.relative_to(root)) for s, p in fresh]}
+            if not baseline_ready or len(fresh) != count:
+                receipt["reason"] = "源目录尚无启动基线" if not baseline_ready else f"期望 {count} 组，观察到 {len(fresh)} 组"
+                receipt["quarantine"] = baseline_ready
+            state["seen_through"] = fresh[-1][0]
+            state["pending"] = {"code": code, "receipt": receipt}
+            store._save(path, state)
+            _finish_selection(path, state, store)
+        if "reason" in receipt:
+            log("AMBIGUOUS_CAPTURE:" + receipt["reason"])
+            return []
+        return [Path(root) / p for p in receipt["files"]]
+
+
 def pull_latest_group(*, host: str, user: str, password: str, source: str,
-                      dest: Path, stable_s: float = 1.0) -> None:
+                      dest: Path, stable_s: float = 1.0, request_id=None, since=None) -> None:
     """信号触发的单次拉取：只取最新一组完整梅卡照片，拷完打印 GROUP_READY。
 
     一组 = 同一个时间戳的 rgb / depth / flange_pose / property 四个文件。
@@ -273,20 +407,27 @@ def pull_latest_group(*, host: str, user: str, password: str, source: str,
         log(f"源目录打不开：{source}")
         raise SystemExit(1)
 
-    files = _all_files(root)
-    local = _all_files(dest) if dest.is_dir() else []
+    files = _all_files(root, strict=bool(request_id))
+    local = _all_files(dest) if dest.is_dir() and not request_id else []
     latest_local = max((m.group(1) for p in local for m in (RGB_STAMP.fullmatch(p.name),) if m),
                        default='')
     rgbs = sorted(((m.group(1), p) for p in files
                    for m in (RGB_STAMP.fullmatch(p.name),) if m), key=lambda item: item[0])
-    if not rgbs or rgbs[-1][0] < latest_local:
+    if request_id:
+        selected = _select_request(root, dest, request_id, rgbs, 1, accept_since=since)
+        if not selected:
+            if selected is None:
+                log("NO_NEW_GROUP：等待本次触发的新照片")
+            return
+        rgbs = [(s, p) for s, p in rgbs if p in selected]
+    if not rgbs or (not request_id and rgbs[-1][0] < latest_local):
         log("NO_NEW_GROUP：工控机上没有本地尚未拉取的新照片组")
         return
     stamp, rgb = rgbs[-1]
     if len(rgbs) > 1 and rgbs[-2][0] == stamp:
         log(f"NO_NEW_GROUP：{stamp} 对应多个 RGB 文件，无法确定本次照片")
         return
-    color_dir = rgb.parent
+    color_dir = next((p for p in rgb.parents if p.name.endswith('-color')), rgb.parent)
     serial = color_dir.name[:-6] if color_dir.name.endswith('-color') else ''
     bundle_root = color_dir.parent
     log(f"选定最新照片组：{stamp}（{color_dir.name}）")
@@ -303,7 +444,7 @@ def pull_latest_group(*, host: str, user: str, password: str, source: str,
             f"（depth={len(depth)} pose={len(pose)} property={len(prop)}）")
         return
     group = [rgb, depth[0], pose[0], prop[0]]
-    if all((dest / p.relative_to(root)).is_file() for p in group):
+    if not request_id and all((dest / p.relative_to(root)).is_file() for p in group):
         log(f"NO_NEW_GROUP：最新照片组 {stamp} 已在本地")
         return
     calibration = [p for p in files if 'EyeInHand' in p.parent.name
@@ -327,7 +468,7 @@ def pull_latest_group(*, host: str, user: str, password: str, source: str,
     for source_file in group + calibration:
         rel = str(source_file.relative_to(root))
         target_file = dest / rel
-        if target_file.exists():
+        if target_file.exists() and (not request_id or signature(target_file) == signature(source_file)):
             continue
         target_file.parent.mkdir(parents=True, exist_ok=True)
         tmp = target_file.parent / f'.fetch-{os.getpid()}-{target_file.name}.part'
@@ -344,8 +485,8 @@ def pull_latest_group(*, host: str, user: str, password: str, source: str,
             continue
         copied.append(rel)
         log(f"已拉取：{rel}")
-    if not all(str(p.relative_to(root)) in copied or (dest / p.relative_to(root)).exists()
-               for p in group):
+    if not all((dest / p.relative_to(root)).is_file() and
+               (not request_id or signature(dest / p.relative_to(root)) == signatures[p]) for p in group):
         log("NO_NEW_GROUP：四件套未能全部落地")
         return
     log('GROUP_READY:' + stamp + '|' + '|'.join(str(p.relative_to(root)) for p in group))
@@ -374,7 +515,7 @@ def _copy_one(source_file: Path, root: Path, dest: Path, sig=None) -> bool:
     """原子拷一个文件；本地已存在直接返回 True，失败返回 False。"""
     rel = str(source_file.relative_to(root))
     target = dest / rel
-    if target.exists():
+    if target.exists() and (sig is None or signature(target) == sig):
         return True
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.parent / f'.fetch-{os.getpid()}-{target.name}.part'
@@ -392,9 +533,22 @@ def _copy_one(source_file: Path, root: Path, dest: Path, sig=None) -> bool:
     return True
 
 
+def _metric_depth(group):
+    # HIK exports some "Depth" files as colour/8-bit previews. These cannot
+    # drive a 3D result; acquire the organised PLY before signalling ready.
+    for value in group["depth"]:
+        path = Path(value)
+        if path.suffix.casefold() == ".png":
+            with path.open("rb") as stream:
+                header = stream.read(26)
+            if len(header) == 26 and header[:8] == b"\x89PNG\r\n\x1a\n" and header[24:26] == bytes([16, 0]):
+                return True
+    return False
+
+
 def pull_latest_groups_hik(*, host: str, user: str, password: str, source: str,
                            dest: Path, count: int, stable_s: float = 1.0,
-                           gap_s: float = 10.0) -> None:
+                           gap_s: float = 10.0, request_id=None, since=None) -> None:
     """整车信号齐后单次拉取：取工控机上最新 count 组海康角点照片。
 
     一组 = 秒级 stamp 相近（间隔<=gap_s）的 intensity / Depth / PLY / XYZ。
@@ -413,9 +567,9 @@ def pull_latest_groups_hik(*, host: str, user: str, password: str, source: str,
         raise SystemExit(1)
 
     hik = _hik_group_modules()
-    files = _all_files(root)
+    files = _all_files(root, strict=bool(request_id))
     groups = hik.group_captures(files, gap_s=gap_s)
-    local = _all_files(dest) if dest.is_dir() else []
+    local = _all_files(dest) if dest.is_dir() and not request_id else []
     have = {str(p.relative_to(dest)) for p in local}
 
     fresh = []
@@ -426,14 +580,33 @@ def pull_latest_groups_hik(*, host: str, user: str, password: str, source: str,
         if rel in have:
             continue
         fresh.append(group)
-    if len(fresh) < count:
+    if request_id:
+        primary = dict((p, stamp) for stamp, p in _primary_images(files, "hik"))
+        items = [(stamp, p) for p, stamp in primary.items()]
+        selected_files = _select_request(root, dest, request_id, items, count, accept_since=since)
+        if not selected_files:
+            if selected_files is None:
+                log(f"NOT_ENOUGH_GROUPS：等待本次 {count} 个角点")
+            return
+        chosen = set(selected_files)
+        selected = [g for g in groups if any(Path(p) in chosen for p in g["intensity"])]
+        if len(selected) != count or any(len(g["intensity"]) != 1 for g in selected):
+            log("AMBIGUOUS_CAPTURE:角点组边界不唯一")
+            return
+    elif len(fresh) < count:
         log(f'NOT_ENOUGH_GROUPS：需要 {count} 组，工控机上只有 {len(fresh)} 组未拉过的新组')
         return
-    selected = fresh[-count:]
+    else:
+        selected = fresh[-count:]
     log(f"选定最新 {len(selected)} 组：{[g['stamp'] for g in selected]}")
 
     quick = [Path(p) for group in selected
              for kind in ('intensity', 'depth', 'xyz') for p in group[kind]]
+    if request_id:
+        for group in selected:
+            xyz_map = any(Path(p).suffix.casefold() in (".json", ".txt") for p in group["xyz"])
+            if group["ply"] and not xyz_map and not _metric_depth(group):
+                quick.extend(Path(p) for p in group["ply"])
     signatures: dict[Path, tuple[int, int]] = {}
     for attempt in range(5):
         signatures = {p: signature(p) for p in quick}
@@ -446,9 +619,7 @@ def pull_latest_groups_hik(*, host: str, user: str, password: str, source: str,
     else:
         log("NOT_ENOUGH_GROUPS：照片组持续变化，未拷贝")
         return
-    for p in quick:
-        _copy_one(p, root, dest, signatures.get(p))
-    if not all((dest / p.relative_to(root)).exists() for p in quick):
+    if not all(_copy_one(p, root, dest, signatures.get(p)) for p in quick):
         log("NOT_ENOUGH_GROUPS：快速三件套未能全部落地")
         return
 
@@ -460,9 +631,9 @@ def pull_latest_groups_hik(*, host: str, user: str, password: str, source: str,
         manifest.append(group['stamp'] + '|' + ','.join(paths))
     log('HIK_GROUPS_READY:' + str(len(selected)) + '|' + ';'.join(manifest))
 
-    plies = [Path(p) for group in selected for p in group['ply']]
+    plies = [Path(p) for group in selected for p in group['ply'] if Path(p) not in quick]
     if not plies:
-        log("PLY_DONE：工控机本批没有 PLY 文件")
+        log("PLY_DONE：本批无需后台补拷 PLY")
         return
     log(f"后台拉取 {len(plies)} 个 PLY（现场单个约 243MB），不挡登记与计算...")
     for p in plies:

@@ -60,135 +60,76 @@ class HikPlcPhotoBindingTests(unittest.TestCase):
         self.windows.append(window)
         return window
 
-    def _corner_rows(self, keys):
+    def _batch(self, folder, n, run=7):
+        from services.hik_corner_groups import parse_group_receipt
+        self.db.tables['plc_db200_radar_send'] = [dict(vehicle_cycle_id=run, 高低板车标志=int(n == 6))]
         base = datetime(2026, 12, 9, 11, 15, 6)
-        return [{
-            'sample_key': key,
-            'received_at': base + timedelta(seconds=index * 20),
-            '拍照位坐标X': 1000.0 + index, '拍照位坐标Y': 2000.0 + index,
-            '拍照位坐标Z': 3000.0 + index, '拍照位坐标R': 90.0 + index,
-            '拍照结果坐标X': 4000.0 + index, '拍照结果坐标Y': 5000.0 + index,
-            '拍照结果坐标Z': 6000.0 + index, '拍照结果坐标R': index,
-        } for index, key in enumerate(keys, 1)]
+        keys = []
+        groups = []
+        paths = []
+        for i in range(n):
+            key = f'{run}-{i}'
+            keys.append(key)
+            when = base + timedelta(seconds=i * 20)
+            self.db.corner_rows.append(dict(sample_key=key, vehicle_cycle_id=run, received_at=when,
+                拍照位坐标X=100+i, 拍照位坐标Y=67, 拍照位坐标Z=12, 拍照位坐标R=6,
+                拍照结果坐标X=500+i, 拍照结果坐标Y=22, 拍照结果坐标Z=43, 拍照结果坐标R=1))
+            stamp = when.strftime('%Y%m%d_%H%M%S')
+            path = Path('20261209','intensity',f'im_{stamp}_321.png')
+            (folder/path).parent.mkdir(parents=True,exist_ok=True)
+            (folder/path).write_bytes(b'fake image')
+            paths.append(folder/path)
+            groups.append(f'{stamp}|{path}')
+        return keys, str(n) + '|' + ';'.join(groups), paths
 
-    def _group_body(self, folder, n):
-        """模拟脚本 HIK_GROUPS_READY 输出：stamp|相对路径,...;..."""
-        root = Path(folder)
-        (root / '20261209' / 'intensity').mkdir(parents=True, exist_ok=True)
-        chunks = []
-        for i in range(1, n + 1):
-            name = f'P{i}.png'
-            (root / '20261209' / 'intensity' / name).write_bytes(b'fakepng')
-            chunks.append(
-                f'20261209_1115{(i - 1) * 20:02d}|'
-                f'20261209/intensity/{name},20261209/Depth/P{i}.png,'
-                f'20261209/PLY/P{i}.ply,20261209/XYZ/P{i}.png')
-        return ';'.join(chunks)
+    def test_shape_and_order_use_plc_run_even_after_screen_changes(self):
+        for n, points in ((4, [3,4,2,1]), (6, [7,8,4,3,1,2])):
+            with self.subTest(n=n), TemporaryDirectory() as temp:
+                self.db.tables.clear()
+                self.db.corner_rows.clear()
+                window = self.window(run_id=999)
+                window.engine.running = False
+                folder = Path(temp)
+                keys, body, paths = self._batch(folder, n)
+                with patch.object(ui_module, 'MONITOR_IMAGE_DIRS', (folder,folder)), patch.object(
+                        window,'_start_hik_group_fetch') as fetch, patch(
+                        'services.vehicle_archive.archive_camera_capture',
+                        side_effect=lambda db, **k:{str(Path(p).resolve()):Path(p) for p in k['files']}):
+                    for key in keys:
+                        window._on_db200_signal('视觉角点send',key,'2026-12-09 11:20:00')
+                    window._on_hik_quiet()
+                    fetch.assert_called_once_with(n)
+                    window._on_hik_group_ready(body)
+                rows = self.db.tables['hik_photo']
+                self.assertEqual([r['corner_no'] for r in rows],points)
+                for shot,(row,cmp) in enumerate(zip(rows,self.db.tables['hik_db200_compare']),1):
+                    self.assertEqual((row['shot_no'], row['sample_key'], row['run_id']), (shot,keys[shot-1],7))
+                    self.assertEqual(row['capture_x'],99+shot)
+                    self.assertEqual(cmp['site_x'],499+shot)
+                    self.assertEqual(cmp['corner_no'],points[shot-1])
+                    self.assertEqual(row['source_captured_at'].microsecond,321000)
+                    self.assertEqual(Path(row['photo_path']),paths[shot-1])
 
-    def _assert_binding(self, window, keys, n):
-        rows = self.db.tables['hik_photo']
-        self.assertEqual(len(rows), n)
-        for i, key in enumerate(keys, 1):
-            row = rows[i - 1]
-            # 第 i 个信号 ↔ 第 i 个角点 ↔ 第 i 组照片
-            self.assertEqual(row['corner_no'], i)
-            self.assertEqual(row['sample_key'], key)
-            self.assertEqual(row['run_id'], window.engine.current_run_id)
-            for axis in 'xyzr':
-                self.assertAlmostEqual(row[f'capture_{axis}'], 1000.0 + i if axis == 'x'
-                                      else 2000.0 + i if axis == 'y'
-                                      else 3000.0 + i if axis == 'z' else 90.0 + i)
-                self.assertAlmostEqual(row[f'site_result_{axis}'], 4000.0 + i if axis == 'x'
-                                      else 5000.0 + i if axis == 'y'
-                                      else 6000.0 + i if axis == 'z' else i)
-            self.assertTrue(row['photo_path'].endswith(f'P{i}.png'))
-            meta = json.loads(row['capture_meta_json'])
-            self.assertTrue(meta['intensity_path'].endswith(f'P{i}.png'))
-            self.assertTrue(meta['pointcloud_path'].endswith(f'P{i}.ply'))
-            # 一个角点信号一条对比行，现场坐标直接来自该信号的拍照结果
-            compares = self.db.tables['hik_db200_compare']
-            self.assertEqual(len(compares), n)
-            cmp_row = compares[i - 1]
-            self.assertEqual(cmp_row['sample_key'], key)
-            self.assertEqual(cmp_row['corner_no'], i)
-            self.assertEqual(cmp_row['photo_id'], row['photo_id'])
-            self.assertEqual(cmp_row['run_id'], window.engine.current_run_id)
-            self.assertAlmostEqual(cmp_row['site_x'], 4000.0 + i)
-            self.assertIsNone(cmp_row.get('our_x'))
-
-    def test_four_signals_map_to_four_photo_groups_in_order(self):
-        """平板：4 个 PLC 信号按到达顺序 = 4 组照片按时间顺序。"""
-        window = self.window(corner_count='4')
-        keys = [f'hik-{i}' for i in range(1, 5)]
-        self.db.corner_rows = self._corner_rows(keys)
-        with TemporaryDirectory() as folder:
-            body = self._group_body(folder, 4)
-            with patch.object(ui_module, 'MONITOR_IMAGE_DIRS', (Path(folder), Path(folder))):
-                for key in keys:
-                    window._on_db200_signal('视觉角点send', key,
-                                            f'2026-12-09 11:15:{(keys.index(key) + 1) * 20:02d}')
-                self.assertEqual(len(window._hik_signals), 4)
-                window._on_hik_group_ready(body)
-        self._assert_binding(window, keys, 4)
-        self.assertEqual(window._hik_signals, [])
-        self.assertFalse(window._hik_batch_busy)
-
-    def test_eight_signals_map_to_eight_photo_groups_in_order(self):
-        """高低板：8 个 PLC 信号按到达顺序 = 8 组照片按时间顺序。"""
-        window = self.window(corner_count='8')
-        keys = [f'hik-{i}' for i in range(1, 9)]
-        self.db.corner_rows = self._corner_rows(keys)
-        with TemporaryDirectory() as folder:
-            body = self._group_body(folder, 8)
-            with patch.object(ui_module, 'MONITOR_IMAGE_DIRS', (Path(folder), Path(folder))):
-                for key in keys:
-                    window._on_db200_signal('视觉角点send', key, '2026-12-09 11:15:06')
-                self.assertEqual(len(window._hik_signals), 8)
-                window._on_hik_group_ready(body)
-        self._assert_binding(window, keys, 8)
-
-    def test_no_run_id_keeps_pairs_without_refetching_old_photos(self):
-        """车次没建立时暂存已拉到的组；车次一建立直接登记，绝不重拉旧图。"""
+    def test_next_vehicle_during_pull_marks_frozen_batch_ambiguous(self):
         window = self.window()
-        window.engine.running = False
-        window.engine.current_run_id = None
-        keys = [f'hik-{i}' for i in range(1, 5)]
-        self.db.corner_rows = self._corner_rows(keys)
-        with TemporaryDirectory() as folder:
-            body = self._group_body(folder, 4)
-            with patch.object(ui_module, 'MONITOR_IMAGE_DIRS', (Path(folder), Path(folder))), \
-                 patch.object(window, '_start_hik_group_fetch') as refetch:
-                for key in keys:
-                    window._on_db200_signal('视觉角点send', key, '2026-12-09 11:15:06')
-                window._on_hik_group_ready(body)
-                self.assertEqual(self.db.tables.get('hik_photo', []), [])
-                self.assertIsNotNone(window._hik_pending_pairs)
-                self.assertEqual(window._hik_signals, [])
-                # 关键：没车次时不能重新拉，否则按 stamp 去重会取到上一车旧图
-                refetch.assert_not_called()
-
-                window.engine.running = True
-                window.engine.current_run_id = 8
-                window._flush_hik_pending()
-                refetch.assert_not_called()
-        self._assert_binding(window, keys, 4)
-        self.assertTrue(all(row['run_id'] == 8 for row in self.db.tables['hik_photo']))
-
-    def test_mismatched_group_count_drops_batch_without_wrong_binding(self):
-        """信号数与照片组数不符时整批丢弃，绝不按错位硬配。"""
-        window = self.window()
-        keys = [f'hik-{i}' for i in range(1, 5)]
-        self.db.corner_rows = self._corner_rows(keys)
-        with TemporaryDirectory() as folder:
-            body = self._group_body(folder, 3)   # 只拉到 3 组
-            with patch.object(ui_module, 'MONITOR_IMAGE_DIRS', (Path(folder), Path(folder))):
-                for key in keys:
-                    window._on_db200_signal('视觉角点send', key, '2026-12-09 11:15:06')
-                window._on_hik_group_ready(body)
+        with TemporaryDirectory() as temp, patch.object(window,'_start_hik_group_fetch'):
+            keys, body, _ = self._batch(Path(temp), 4)
+            window._queue_hik_signal(keys[-1], '')
+            window._on_hik_quiet()
+            self.db.corner_rows.append(dict(vehicle_cycle_id=8,sample_key='next'))
+            window._queue_hik_signal('next','')
+            window._on_hik_group_ready(body)
         self.assertEqual(self.db.tables.get('hik_photo', []), [])
-        self.assertEqual(window._hik_signals, [])
-        self.assertFalse(window._hik_batch_busy)
+        self.assertEqual([row['sample_key'] for row in window._hik_signals], ['next'])
 
+    def test_missing_shot_does_not_shift_later_points(self):
+        window = self.window()
+        with TemporaryDirectory() as temp, patch.object(window,'_start_hik_group_fetch') as fetch:
+            keys, _, _ = self._batch(Path(temp), 6)
+            self.db.corner_rows.pop(1)
+            window._queue_hik_signal(keys[-1],'')
+            window._on_hik_quiet()
+            fetch.assert_not_called()
 
 if __name__ == '__main__':
     unittest.main()

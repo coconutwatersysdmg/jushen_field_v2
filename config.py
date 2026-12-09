@@ -11,11 +11,13 @@ import os
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent
-DATA_ROOT = PROJECT_ROOT.parent / "jushen_field_data"
-CAMERA_HIK_DIR = DATA_ROOT / "hik"
-CAMERA_MECH_DIR = DATA_ROOT / "mech"
-RADAR_ITL_DIR = DATA_ROOT / "itl"
-RADAR_PCD_DIR = DATA_ROOT / "pcd"
+DATA_ROOT = Path(os.getenv("JUSHEN_DATA_ROOT") or (Path.home() / "Desktop" / "jushen_field_data")).expanduser().resolve()
+LEGACY_DATA_ROOT = PROJECT_ROOT.parent / "jushen_field_data"
+RECEIVE_ROOT = DATA_ROOT / "_接收"
+CAMERA_HIK_DIR = RECEIVE_ROOT / "hik"
+CAMERA_MECH_DIR = RECEIVE_ROOT / "mech"
+RADAR_ITL_DIR = RECEIVE_ROOT / "itl"
+RADAR_PCD_DIR = RECEIVE_ROOT / "pcd"
 for _folder in (CAMERA_HIK_DIR, CAMERA_MECH_DIR, RADAR_ITL_DIR, RADAR_PCD_DIR):
     _folder.mkdir(parents=True, exist_ok=True)
 

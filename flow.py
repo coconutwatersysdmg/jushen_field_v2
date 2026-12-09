@@ -7,7 +7,7 @@
     ├── ④ 海康逐个角点拍照 → ⑤ 由图像算角点
     └── 托盘循环（round_no）
           ├── ⑥ 拍插孔 → ⑦ 算插取坐标 → ⑧ 插取/放货
-          └── ⑨ 放货后拍照 → ⑩ 实际位置与偏差
+          └── ⑨ 放置后人工观测 → ⑩ 登记实测记录
 现场采集独立运行；流程结果在本地留档，模拟模式可演练 ACK。
 """
 from __future__ import annotations
@@ -22,18 +22,19 @@ from PySide6.QtCore import QObject, Signal
 from config import (ACK_WAIT_SLICE_S, OFFLINE_COMPARE)
 from db200 import FieldDB200, SimulatedDB200
 from storage import Database, now_text
+from services.hik_corner_groups import FLAT_SHOTS, STEPPED_SHOTS
 
 STEPS: list[tuple[str, str]] = [
     ("S1", "① 开始一辆车装车，选择车型"),
     ("S2", "② 雷达扫描车底板（每车一次）"),
     ("S3", "③ 粗角点与现场海康引导坐标（每车一次）"),
     ("S4", "④ PLC 到位，海康相机拍照（每车一次）"),
-    ("S5", "⑤ 海康图像算四角点（每车一次）"),
+    ("S5", "⑤ 海康实拍角点解算（每车一次）"),
     ("S6", "⑥ 梅卡相机拍托盘插孔（每托盘）"),
     ("S7", "⑦ 梅卡图像算插孔坐标（每托盘）"),
     ("S8", "⑧ 按插孔坐标插取，PLC 放货（每托盘）"),
-    ("S9", "⑨ 梅卡放货后拍照（每托盘）"),
-    ("S10", "⑩ 算货物实际位置与偏差（每托盘）"),
+    ("S9", "⑨ 人工观测放置情况（每托盘）"),
+    ("S10", "⑩ 保存人工监测记录（每托盘）"),
 ]
 
 
@@ -116,7 +117,7 @@ class FlowEngine(QObject):
             self.step_detail[key] = detail
         self.stepChanged.emit(key, status, self.step_detail.get(key, ""))
 
-    def _wait_site_guidance(self, measure_id: int, corner_count: int):
+    def _wait_site_guidance(self, measure_id: int, corner_count: int, shots=()):
         """Wait for an explicitly associated site packet; never derive guidance."""
         self._step('S3','等待','待现场提供海康引导坐标')
         while self._gate():
@@ -124,8 +125,11 @@ class FlowEngine(QObject):
             reference=(rows[0].get('reference_result_json') if rows else None) or {}
             if isinstance(reference,str):reference=json.loads(reference)
             guide=reference.get('hik_guide_plc_coordinates')
-            if isinstance(guide,list) and len(guide)==corner_count:
-                return guide
+            if isinstance(guide, list):
+                if len(guide) == corner_count:
+                    return [guide[point - 1] for point in shots] if shots else guide
+                if shots and len(guide) == len(shots):
+                    return guide
             self._wait_for_input()
         return None
 
@@ -259,13 +263,14 @@ class FlowEngine(QObject):
         self._step('S2', '完成', f'测量记录={measure_id}')
         self.resultReady.emit('S2')
 
-        guide = self._wait_site_guidance(measure_id, count)
+        shots = STEPPED_SHOTS if count == 8 else FLAT_SHOTS
+        guide = self._wait_site_guidance(measure_id, count, shots)
         if guide is None:
             raise InterruptedError('流程已停止')
-        self._step('S3', '完成', f'收到现场 {count} 组海康引导坐标')
+        self._step('S3', '完成', f'已收到本车 {len(shots)} 拍的现场引导坐标')
         self.resultReady.emit('S3')
 
-        for ci in range(1, count + 1):
+        for ci in shots:
             self.current_corner = ci
             self.progress.emit(vi, 0, ci, count)
             self._step('S4', '等待', f'等待 P{ci} 实拍图像与实际 PLC 拍照位')
@@ -280,8 +285,8 @@ class FlowEngine(QObject):
                 '角点世界坐标': [photo['result_' + a] for a in 'xyz'],
             }, run_id)
             self.resultReady.emit('S5')
-        self._step('S4', '完成', f'{count} 个角点照片已记录')
-        self._step('S5', '完成', f'{count} 个角点世界坐标已记录')
+        self._step('S4', '完成', f'{len(shots)} 个实拍角点已记录')
+        self._step('S5', '完成', f'{len(shots)} 个实拍角点世界坐标已记录')
 
         for pi in range(1, pallet_count + 1):
             self.current_pallet = pi
@@ -306,25 +311,12 @@ class FlowEngine(QObject):
             self._required_record('pallet_task', 'pallet_id=%s', (pallet_id,), lambda r: bool(r.get('pick_done')))
             self._step('S8', '完成', '收到现场完成反馈')
             self.resultReady.emit('S8')
-            self._step('S9', '等待', '等待实际放货后图像及 PLC 拍照位')
-            placed = self._required_record('pallet_task', 'pallet_id=%s', (pallet_id,),
-                lambda r: bool(r.get('place_photo_path')) and self._world_ready(r, 'place_capture_')
-                and r.get('place_capture_r') is not None)
-            self._send_result('VISION_FORK', f'S9-放货拍照{pi}', {
-                '托盘': pi, '放货后叉臂拍照位PLC坐标': [placed['place_capture_' + a] for a in 'xyzr'],
-            }, run_id, pallet_id)
-            self._step('S9', '完成', '实际放货后照片已记录')
-            self.resultReady.emit('S9')
-            self._step('S10', '等待', '等待货物动态监测算法结果，未接入时保持等待')
+            self._step('S9', '等待', f'等待人工登记第 {pi} 托放置观测')
             self._required_record('pallet_task', 'pallet_id=%s', (pallet_id,),
-                lambda r: bool(r.get('deviation_json')) and bool(r.get('finished_at')))
-            check = self._required_record('verticality_check', 'run_id=%s AND pallet_id=%s', (run_id, pallet_id),
-                lambda r: r.get('center_deflect_0') is not None and r.get('center_deflect_1') is not None)
-            self._send_result('VERTICALITY', f'S10-垂直度{pi}', {
-                '托盘': pi, '中心点偏转0(mm)': check['center_deflect_0'],
-                '中心点偏转1(mm)': check['center_deflect_1'],
-            }, run_id, pallet_id)
-            self._step('S10', '完成', '实际监测结果已记录')
+                lambda r: bool(r.get('manual_observed_at') and r.get('manual_recorded_at')))
+            self._step('S9', '完成', '已登记实际观测时间')
+            self.resultReady.emit('S9')
+            self._step('S10', '完成', '人工监测结果已保存')
             self.resultReady.emit('S10')
 
     def _run(self, vehicle_type: str, corner_count: int,

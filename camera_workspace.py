@@ -274,7 +274,9 @@ class CameraWorkspace(QObject):
             self.processor.submit(job)
         bound={str(Path(row['photo_path']).resolve()) for row in hik_rows if row.get('photo_path')}
         unbound=self._received_hik-bound
-        self.hik_status.setText('图像已更新，等待本次拍照记录' if conflicts else '已收到图像，等待对应角点编号' if unbound else f"{'高低板 · 8' if self._kind=='high_low' else '单板 · 4'} 个角点")
+        self.hik_status.setText('图像已更新，等待本次拍照记录' if conflicts else '已收到图像，等待对应角点编号' if unbound else
+            ('高低板 · 实拍 P7 → P8 → P4 → P3 → P1 → P2，P5/P6 计划不拍'
+             if self._kind == 'high_low' else '平板 · 实拍 P3 → P4 → P2 → P1'))
         self.mech.sync(pallet_rows,scope if mech_run_id is None else mech_run_id,default_count=pallet_count)
         if self._kind=='single' and int(self._selected_point[1:])>4:self._selected_point='P1'
         if self.device=='hik':self.select_point(self._selected_point)

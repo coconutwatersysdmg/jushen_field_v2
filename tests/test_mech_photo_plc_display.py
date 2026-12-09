@@ -1,5 +1,6 @@
 """Offline checks for identity across camera fetch, image selection and late inference."""
 from collections import deque
+from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -13,7 +14,7 @@ from ui import MainWindow
 class MechPhotoPlcTests(unittest.TestCase):
     def controller(self):
         target = SimpleNamespace(
-            db=Mock(), field_receiver=True, _mech_ready_group=None, _mech_active_key=None,
+            db=Mock(), field_receiver=True, _camera_receipts=None, _mech_ready_group=None, _mech_active_key=None,
             _mech_queue=deque(), _mech_fetch_ambiguous=False, _mech_fetch_process=None,
             _mech_pending={}, _mech_wait_logged=False, _mech_display_cache=None,
             _log=Mock(), _on_camera_ready=Mock(),
@@ -21,7 +22,7 @@ class MechPhotoPlcTests(unittest.TestCase):
             _start_mech_group_fetch=Mock(), camera_workspace=SimpleNamespace(mech=SimpleNamespace(preview_active=False))
         )
         for method in ('_pump_mech_signal', '_try_register_mech_group', '_try_bind_mech_pending',
-                       '_on_mech_fetch_failed'):
+                       '_on_mech_fetch_failed', '_capture_ambiguous'):
             setattr(target, method, getattr(MainWindow, method).__get__(target))
         return target
 
@@ -34,7 +35,7 @@ class MechPhotoPlcTests(unittest.TestCase):
         self.assertIsNone(target._mech_active_key)
         self.assertIsNone(target._mech_ready_group)
         MainWindow._queue_mech_signal(target, 'third', 'time')
-        MainWindow._on_mech_group_ready(target, 'first', 'old', 'rgb_image_old.jpg')
+        MainWindow._on_mech_group_ready(target, 'first', 'old', 'rgb_image_20261209_111506_123.jpg')
         MainWindow._on_mech_fetch_failed(target, 'first')
         self.assertEqual(target._mech_active_key, 'third')
         self.assertIsNone(target._mech_ready_group)
@@ -47,10 +48,10 @@ class MechPhotoPlcTests(unittest.TestCase):
         target._mech_active_key = 'first'
         target._mech_queue.append(('next', 'time'))
         with TemporaryDirectory() as folder:
-            path = Path(folder, 'rgb_image_first.jpg')
+            path = Path(folder, 'rgb_image_20261209_111506_123.jpg')
             path.touch()
-            target._mech_ready_group = ('stamp', path.name)
-            with patch('ui.MONITOR_IMAGE_DIRS', ('', folder)), \
+            target._mech_ready_group = ('20261209_111506_123', path.name)
+            with patch('services.vehicle_archive.archive_camera_capture',return_value={str(path):path}), patch('ui.MONITOR_IMAGE_DIRS', ('', folder)), \
                     patch('services.mech_db200_compare.fetch_signal',
                           return_value={'vehicle_cycle_id': 12, 'pallet_seq': 2, 'vehicle_serial': None}), \
                     patch('services.mech_db200_compare.bind_result',
@@ -59,7 +60,7 @@ class MechPhotoPlcTests(unittest.TestCase):
             bind.assert_called_once_with(target.db, sample_key='first', pallet_id=12, photo_path=str(path))
             self.assertEqual(target._mech_active_key, 'next')
             self.assertEqual(target._mech_pending, {})
-            target.mech_store.register.assert_called_once_with(str(path), 'pick', run_id=12, row_no=1, side='left')
+            target.mech_store.register.assert_called_once_with(str(path), 'pick', run_id=12, row_no=1, side='left',captured_at=datetime(2026,12,9,11,15,6,123000),match_status='按顺序匹配')
             target._on_camera_ready.assert_called_once()
 
             # This result finishes while the next signal is active.
@@ -107,14 +108,14 @@ class MechPhotoPlcTests(unittest.TestCase):
         target.db.fetch.return_value = [{'pallet_id': 8}]
         target._mech_active_key = 'new'
         with TemporaryDirectory() as folder:
-            path = Path(folder, 'rgb_image_old.jpg')
+            path = Path(folder, 'rgb_image_20261209_111506_123.jpg')
             path.touch()
-            target._mech_ready_group = ('oldstamp', path.name)
-            with patch('ui.MONITOR_IMAGE_DIRS', ('', folder)), patch('ui.QTimer.singleShot') as timer, \
-                    patch('services.mech_db200_compare.lookup_photo_signal', return_value={'sample_key': 'old'}):
+            target._mech_ready_group = ('20261209_111506_123', path.name)
+            with patch('services.vehicle_archive.archive_camera_capture',return_value={str(path):path}), patch('ui.MONITOR_IMAGE_DIRS', ('', folder)), patch('ui.QTimer.singleShot') as timer, \
+                    patch('services.mech_db200_compare.fetch_signal',return_value=dict(vehicle_cycle_id=11,pallet_seq=1)), patch('services.mech_db200_compare.lookup_photo_signal', return_value={'sample_key': 'old'}):
                 target._try_register_mech_group()
             self.assertIsNone(target._mech_ready_group)
-            self.assertEqual(target._mech_active_key, 'new')
+            self.assertIsNone(target._mech_active_key)
             self.assertEqual(target._mech_pending, {})
-            timer.assert_called_once()
+            timer.assert_not_called()
             target.mech_store.register.assert_not_called()

@@ -9,7 +9,8 @@
     [double]$StableSeconds = 0,
     [switch]$SyncExisting,
     [switch]$LatestOnlyOnStart,
-    [switch]$LatestOne
+    [switch]$LatestOne,
+    [switch]$LocateOnly
 )
 
 $ErrorActionPreference = "Stop"
@@ -114,6 +115,11 @@ while ($MaxScans -le 0 -or $Scan -lt $MaxScans) {
                 if ((Get-CaptureDate $File) -lt $MinFileDate) {
                     $BeforeCutoff++
                     continue
+                }
+                if ($LocateOnly -and $LatestOne) {
+                    # The archive worker freezes this source before copying anything.
+                    Write-Output "PLC_SOURCE_READY:$($File.FullName)"
+                    break
                 }
                 if ($StartupHistory.ContainsKey($File.Name)) {
                     if ($StartupHistory[$File.Name] -eq "$($File.Length):$($File.LastWriteTimeUtc.Ticks)") {

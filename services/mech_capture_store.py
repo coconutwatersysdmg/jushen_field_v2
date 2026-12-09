@@ -20,7 +20,61 @@ def _pose(values):
 class MechCaptureStore:
     def __init__(self,db):self.db=db
 
-    def register(self,path,phase,*,run_id,row_no,side,capture_pose=None,site_pick_pose=None,captured_at=None,capture_meta=None):
+    def record_observation(self, run_id, number, observed_at, operator, note, photo_path=None):
+        """Record a manual observation without changing PLC completion or verticality."""
+        from datetime import datetime
+        from services.mech_field_samples import resolve_field_sample
+        from config import CAMERA_MECH_DIR, CAMERA_MECH_SHARE
+        _positive_id(run_id,'车次')
+        _positive_id(number,'托盘号')
+        if not isinstance(observed_at, datetime) or not note.strip():
+            raise ValueError('请填写实际观测时间和实测记录')
+        if len(operator.strip()) > 100:
+            raise ValueError('记录人姓名最多 100 个字符')
+        if not self.db.fetch('vehicle_run', where='run_id=%s', params=(run_id,), limit=1):
+            raise ValueError('选定车次不存在')
+        rows = self.db.fetch('pallet_task', where='run_id=%s AND round_no=%s', params=(run_id,number), limit=2)
+        if len(rows) > 1:
+            raise ValueError('此排位有多条托盘记录，需先核对')
+        old = rows[0] if rows else {}
+        if old.get('manual_recorded_at'):
+            raise ValueError('此托盘已有人工监测记录')
+        fields = dict(manual_observed_at=observed_at, manual_recorded_at=now_text(),
+                      manual_operator=operator.strip() or None, manual_note=note.strip())
+        if photo_path:
+            from services.vehicle_archive import SOURCE_DEFAULTS, archive_camera_capture
+            photo = Path(photo_path).resolve()
+            if not photo.is_file():
+                raise ValueError('选定的放置照片不存在')
+            claimed = self.db.fetch('pallet_task', where='pick_photo_path=%s OR place_photo_path=%s',
+                                    params=(str(photo), str(photo)), limit=2)
+            if any(item.get('pick_photo_path') == str(photo) or
+                   item.get('pallet_id') != old.get('pallet_id') for item in claimed):
+                raise ValueError('这张照片已经属于叉取或其他托盘')
+            sample = resolve_field_sample(photo) or {}
+            files = [photo] + [Path(sample[key]) for key in
+                ('depth_path','flange_path','property_path','intri_path','extri_path') if sample.get(key)]
+            color = next((p for p in photo.parents if p.name.endswith('-color')), None)
+            stage = color.parent if color else photo.parent
+            source = stage
+            if photo.is_relative_to(Path(CAMERA_MECH_DIR).resolve()):
+                stage, source = Path(CAMERA_MECH_DIR), CAMERA_MECH_SHARE or None
+            elif photo.is_relative_to(Path(CAMERA_MECH_SHARE or SOURCE_DEFAULTS['mech'])):
+                stage = source = Path(CAMERA_MECH_SHARE or SOURCE_DEFAULTS['mech'])
+            paths = archive_camera_capture(self.db, run_id=run_id, device='mech',
+                event_key=f'manual-place-{run_id}-{number}', stamp=sample.get('timestamp') or photo.stem,
+                files=files, stage_root=stage, source_root=source, pallet_seq=number, phase='place')
+            photo = Path(paths[str(photo)])
+            if old.get('place_photo_path') and Path(old['place_photo_path']).resolve() != photo:
+                raise ValueError('本托盘已有另一张放置照片')
+            fields.update(place_photo_path=str(photo), place_image_signature=image_signature(photo),
+                          place_captured_at=sample.get('captured_at'))
+        if old:
+            self.db.update('pallet_task','pallet_id',old['pallet_id'],fields)
+            return old['pallet_id']
+        return self.db.insert('pallet_task', dict(fields,run_id=run_id,round_no=number,started_at=now_text()))
+
+    def register(self,path,phase,*,run_id,row_no,side,capture_pose=None,site_pick_pose=None,captured_at=None,capture_meta=None,match_status=None):
         _positive_id(run_id,'流程编号');_positive_id(row_no,'排数')
         if phase not in ('pick','place'):raise ValueError('拍照阶段必须为 pick/place')
         if side not in ('left','right'):raise ValueError('位置必须明确为 left/right')
@@ -39,6 +93,8 @@ class MechCaptureStore:
             if Path(previous[phase+'_photo_path']).resolve()!=path or previous.get(phase+'_image_signature')!=signature:
                 raise ValueError('该排位的此阶段已关联其他照片，请核对采集记录')
         fields={phase+'_photo_path':str(path),phase+'_image_signature':signature}
+        if phase == 'pick' and match_status:
+            fields.update(pick_source_captured_at=captured_at, pick_match_status=match_status)
         from services.mech_field_samples import resolve_field_sample
         bundle=capture_meta if capture_meta is not None else resolve_field_sample(path)
         if bundle is not None:
@@ -47,6 +103,8 @@ class MechCaptureStore:
             if capture_pose is None:
                 pose=bundle.get('capture_xyzr_mm_deg')
                 if pose and all(v is not None for v in pose):capture_pose=pose
+        if phase == 'pick' and (captured_at or (bundle or {}).get('captured_at')):
+            fields['pick_source_captured_at'] = captured_at or bundle['captured_at']
         if captured_at is not None:fields[phase+'_captured_at']=captured_at
         elif not previous.get(phase+'_captured_at'):fields[phase+'_captured_at']=(bundle or {}).get('captured_at') or now_text()
         if capture_pose is not None:

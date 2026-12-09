@@ -25,7 +25,7 @@ HOST = "10.11.207.114"
 USER = "Administrator"
 PASSWORD = os.getenv("HIK_SMB_PASSWORD", "")
 SOURCE = r"\\10.11.207.114\D$\1QSJ\release20251021\Image"
-DEST = r"E:\Homework\AA定位\AA出差准备\jushen_field_data\hik"
+DEST = str(Path(os.getenv("JUSHEN_DATA_ROOT") or (Path.home() / "Desktop" / "jushen_field_data")) / "_接收" / "hik")
 INTERVAL = 1.0
 STABLE_S = 1.0
 HOURS = 24.0            # 海康按日期\子目录存，默认拉近一天；0=拷全部历史
@@ -34,6 +34,8 @@ HOURS = 24.0            # 海康按日期\子目录存，默认拉近一天；0=
 def main() -> None:
     p = argparse.ArgumentParser(description="海康工控机照片实时同步")
     p.add_argument("--source", default=SOURCE)
+    p.add_argument("--request-id", help="现场 PLC 已归档的采集事件编号，重试复用同一编号")
+    p.add_argument("--since", help="已确认相机与现场时钟同步时可指定最早采集时间")
     p.add_argument("--dest", default=DEST)
     p.add_argument("--user", default=USER)
     p.add_argument("--password", default=PASSWORD)
@@ -46,12 +48,16 @@ def main() -> None:
                    help="信号触发：只拉最新 N 组角点照片，拉完退出（现场模式）")
     p.add_argument("--gap", type=float, default=10.0, help="角点组切分间隔秒数（默认 10）")
     args = p.parse_args()
+    since = None
+    if args.since:
+        from datetime import datetime
+        since = datetime.fromisoformat(args.since).strftime("%Y%m%d_%H%M%S")
     try:
         if args.latest_groups is not None:
             pull_latest_groups_hik(host=HOST, user=args.user, password=args.password,
                                    source=args.source, dest=Path(args.dest),
                                    count=args.latest_groups, stable_s=args.stable,
-                                   gap_s=args.gap)
+                                   gap_s=args.gap, request_id=args.request_id, since=since)
             return
         watch(host=HOST, user=args.user, password=args.password, source=args.source,
               dest=Path(args.dest), interval=args.interval, stable_s=args.stable,

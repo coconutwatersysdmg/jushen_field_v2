@@ -22,12 +22,13 @@ from config import (CAMERA_HIK_SHARE, CAMERA_MECH_SHARE,
                     CAMERA_SHARE_PASSWORD, CAMERA_SHARE_USER, CAMERA_SYNC_INTERVAL_S,
                     RADAR_AUTO_ALGORITHM, RADAR_ITL_DIR, RADAR_PCD_DIR,
                     RADAR_SYNC_ENABLED, MONITOR_IMAGE_DIRS, MONITOR_PCD_DIRS,
-                    DATA_ROOT)
+                    DATA_ROOT, LEGACY_DATA_ROOT)
 from storage import Database, dumps, now_text
 from lidar.file_intake import StablePcdIntake
 from lidar.records import LidarRecordStore, source_identity
 from services.lidar_priority_queue import PriorityExecutor
 from services.lidar_runtime import DemoPreempted
+from services.radar_archive import RadarArchive
 
 LIDAR_CONFIG = Path(__file__).resolve().parent / "lidar_config" / "lidar_pipeline.json"
 LIDAR_SCRIPT = Path(__file__).resolve().parent / "scripts" / "lidar_sync.ps1"
@@ -76,7 +77,8 @@ class LidarMonitor(QObject):
 
     # PLC 雷达信号到达：sample_key, received_at(文本)。接收线程只发信号，不碰界面。
     radarPlcSignal = Signal(str, str)
-    radarFetched = Signal(str, str)    # 触发取图的事件标识、已成功拷贝的本地 ITL/PCD
+    radarFetched = Signal(str, str)    # PLC 事件、工控机本轮选中的源文件
+    radarPrepared = Signal(str, object)  # 车目录中的 PCD、已固定的原始 PLC 事件
 
     def __init__(self, db: Database, parent=None):
         super().__init__(parent)
@@ -106,6 +108,10 @@ class LidarMonitor(QObject):
         self._radar_fetch_ambiguous = False
         self.radarPlcSignal.connect(self._queue_radar_signal)
         self.radarFetched.connect(self._on_radar_fetched)
+        self.radarPrepared.connect(self._on_radar_prepared)
+        self._radar_archive = RadarArchive(db, DATA_ROOT, LEGACY_DATA_ROOT,
+                                           self.radarPrepared.emit, self.monitorLog.emit)
+        self._archive_worker = None
         self.timer = QTimer(self)
         self.timer.setInterval(700)
         self.timer.timeout.connect(self.poll)
@@ -114,33 +120,42 @@ class LidarMonitor(QObject):
 
     # ------------------------------------------------------------------ 生命周期
     def start(self) -> None:
+        if self.radar_signal_mode:
+            from services.vehicle_archive import ArchiveWorker
+            self._archive_worker = ArchiveWorker(self.db, log=self.monitorLog.emit)
+            self._archive_worker.start()
+            self._radar_archive.start()
         # 启动时只考虑最新既有点云；其余历史文件留给手动选择。
         self._intake.prime(self._existing(MONITOR_PCD_DIRS, {".pcd"}))
         self._seen_images = (
             self._existing([MONITOR_IMAGE_DIRS[0]], IMAGE_SUFFIXES, camera_kind="hik")
             | self._existing([MONITOR_IMAGE_DIRS[1]], IMAGE_SUFFIXES, camera_kind="mech")
         )
-        # 与原程序一致：ITL→PCD 后台转换常驻，不受算法自动运行开关影响。
+        # File-only mode retains the standalone converter. Field jobs convert in their own archive.
         try:
             from lidar.itl_conversion_service import ItlConversionWatcher
-            self._itl_watcher = ItlConversionWatcher.from_config(log=self._log)
-            # 目录统一放到项目外的模拟数据目录，别往仓库里堆文件。
-            self._itl_watcher.source_dir = RADAR_ITL_DIR
-            self._itl_watcher.output_dir = RADAR_PCD_DIR
-            self._itl_watcher.state_path = DATA_ROOT / "itl_conversion_state.json"
-            self._itl_watcher.start()
-            self.monitorLog.emit("[雷达] ITL→PCD 自动转换已启动（同原程序）")
+            if not self.radar_signal_mode:
+                self._itl_watcher = ItlConversionWatcher.from_config(log=self._log,
+                    source_dir=RADAR_ITL_DIR, output_dir=RADAR_PCD_DIR,
+                    state_path=DATA_ROOT / "itl_conversion_state.json")
+                self._itl_watcher.start()
+                self.monitorLog.emit("[雷达] 本地 ITL→PCD 自动转换已启动")
         except Exception as exc:
             self.monitorLog.emit(f"[雷达] ITL→PCD 自动转换启动失败：{exc}")
         # 共享目录拉取改为 PLC 信号触发：收到雷达上升沿才拉一次最新 ITL，
         # 不再常驻轮询（原 _start_sync_script 停用）。
         self._start_camera_sync()
         self.timer.start()
-        self.monitorLog.emit("[文件夹监控] 雷达 ITL 改为 PLC 信号触发拉取；相机共享实时拉取 + 本地监听运行中")
-        self.monitorLog.emit(f"[雷达] ITL 保存：{RADAR_ITL_DIR}；PCD 保存：{RADAR_PCD_DIR}")
+        self.monitorLog.emit("[文件夹监控] 雷达及相机等待 PLC 分组信号" if self.radar_signal_mode
+                             else "[文件夹监控] 相机同步与本地监听已启动")
+        self.monitorLog.emit(f"[雷达] 现场归档目录：{DATA_ROOT}（按车保存）" if self.radar_signal_mode
+                             else f"[雷达] ITL 保存：{RADAR_ITL_DIR}；PCD 保存：{RADAR_PCD_DIR}")
 
     def stop(self) -> None:
         self._stopping.set()
+        self._radar_archive.stop()
+        if self._archive_worker:
+            self._archive_worker.stop()
         self.timer.stop()
         if self._itl_watcher is not None:
             self._itl_watcher.stop()
@@ -210,7 +225,7 @@ class LidarMonitor(QObject):
             run_id = plc[2]
         else:
             run_id=(self.workflow_id_provider() if automatic and callable(self.workflow_id_provider) else None)
-        job=(self.records.begin(file,source_mode=source_mode,run_id=run_id) if automatic else
+        job=(self.records.begin(file,source_mode=source_mode,run_id=run_id,resume=bool(plc)) if automatic else
              dict(source_identity(file),source_mode='manual',measure_id=None,run_id=None,
                   _cancel_event=threading.Event()))
         with self._jobs_lock:
@@ -248,17 +263,23 @@ class LidarMonitor(QObject):
             runtime=get_lidar_runtime()
             if automatic:
                 self.records.running(job)
-                result=runtime.process_file(file,progress=progress,result_tag=f'automatic_{file.stem}')
+                options = {}
+                result_tag = f'automatic_{file.stem}'
+                if job.get('_plc_event'):
+                    options['result_root'] = file.parent.parent / 'results'
+                    result_tag = f"m{job['measure_id']}"
+                result=runtime.process_file(file,progress=progress,result_tag=result_tag, **options)
             else:result=runtime.process_demo_file(file,progress=progress)
             result.update(lidar_measure_id=job['measure_id'],workflow_run_id=job['run_id'],
                           input_source=job['source_mode'],scan_time=job['scan_time'],measured_at=now_text(),
                           processing_status='completed' if result.get('success') else 'partial' if result.get('boards') else 'failed')
             if automatic:
-                self.records.complete(job,result);consumed=True
+                self.records.complete(job,result)
+                consumed = not job.get('_plc_event')
                 result['persisted']=True
             else:result['persisted']=False
             if job.get('_plc_event'):
-                self._bind_radar_result(job['_plc_event'], result)
+                consumed = self._bind_radar_result(job['_plc_event'], result)
             if not self._stopping.is_set():
                 self.monitorLog.emit(f"[雷达] {'已保存记录 '+str(job['measure_id']) if automatic else '手动演示完成（未保存）'}：{file.name}，{len(result.get('corner_points_xyz_mm') or [])} 角点")
                 signal.emit(str(file.resolve()),result)
@@ -272,10 +293,6 @@ class LidarMonitor(QObject):
             if automatic:
                 try:self.records.fail(job,message)
                 except Exception as store_error:message+=f'；失败记录保存异常：{store_error}'
-            if job.get('_plc_event'):
-                self._bind_radar_result(job['_plc_event'], dict(lidar_measure_id=job['measure_id'],
-                                             workflow_run_id=job.get('run_id'),
-                                             scan_time=job.get('scan_time')))
             if not self._stopping.is_set():
                 self.monitorLog.emit(f"[雷达] 处理失败：{file.name}：{message}")
                 signal.emit(str(file.resolve()),dict(success=False,error=message,message=message,
@@ -405,7 +422,7 @@ class LidarMonitor(QObject):
                 "powershell.exe", "-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass",
                 "-File", str(LIDAR_SCRIPT), "-SourcePath", str(cfg["source_share"]),
                 "-DestinationPath", str(RADAR_ITL_DIR),
-                "-MaxScans", "1", "-LatestOne",
+                "-MaxScans", "1", "-LatestOne", "-LocateOnly",
             ]
             process = subprocess.Popen(
                 command, cwd=str(LIDAR_SCRIPT.parent.parent),
@@ -421,8 +438,8 @@ class LidarMonitor(QObject):
                         if self._stopping.is_set():
                             break
                         text = line.rstrip()
-                        if text.startswith('PLC_FILE_READY:'):
-                            pulled = text.removeprefix('PLC_FILE_READY:')
+                        if text.startswith('PLC_SOURCE_READY:'):
+                            pulled = text.removeprefix('PLC_SOURCE_READY:')
                         self.monitorLog.emit('[雷达共享] ' + text)
                 except Exception as exc:
                     self.monitorLog.emit(f'[雷达共享] 日志读取异常：{exc}')
@@ -450,15 +467,12 @@ class LidarMonitor(QObject):
             if not pulled:
                 self.monitorLog.emit(f'[雷达] 触发记录 {sample_key} 尚无新 ITL/PCD')
                 return
-            source = Path(pulled).resolve()
-            if source.parent != RADAR_ITL_DIR.resolve() or source.suffix.lower() not in ('.itl', '.pcd'):
-                raise ValueError(f'拉取返回未知的本地文件 {source}')
             rows = self.db.fetch('plc_db200_radar_send', where='sample_key=%s', params=(sample_key,), limit=1)
             if not rows or not rows[0].get('vehicle_cycle_id'):
                 raise ValueError('雷达记录缺少已确认的现场车辆')
-            pcd = source if source.suffix.lower() == '.pcd' else RADAR_PCD_DIR / (source.stem + '.pcd')
-            self._radar_files[pcd.resolve()] = (sample_key, rows[0]['received_at'], rows[0]['vehicle_cycle_id'])
-            self.monitorLog.emit(f'[雷达] 流水号 {rows[0]["vehicle_serial"]} 已拉取 {source.name}')
+            share = json.loads(LIDAR_CONFIG.read_text(encoding='utf-8'))['source_share']
+            self._radar_archive.register(sample_key, rows[0], pulled, share)
+            self.monitorLog.emit(f'[雷达] 流水号 {rows[0]["vehicle_serial"]} 已锁定源文件 {Path(pulled).name}')
         except Exception as exc:
             self.monitorLog.emit(f'[雷达] 文件与车辆关联失败：{exc}')
         finally:
@@ -467,10 +481,24 @@ class LidarMonitor(QObject):
             self._radar_fetch_ambiguous = False
             self._pump_radar_signals()
 
-    def _bind_radar_result(self, event, result: dict) -> None:
+    def _on_radar_prepared(self, path, event):
+        if not self._stopping.is_set():
+            # A crash between saving a measurement and binding it only requires
+            # the missing link, even when the point intake marked this file done.
+            rows = self.db.fetch('radar_measure',
+                where="run_id=%s AND point_cloud_path=%s AND processing_status IN ('completed','partial')",
+                params=(event[2], str(path)), order='measure_id DESC', limit=1)
+            if rows:
+                row = rows[0]
+                if self._bind_radar_result(event, dict(workflow_run_id=event[2],
+                        lidar_measure_id=row['measure_id'], scan_time=row.get('scan_time'))):
+                    return
+            self._radar_files[Path(path).resolve()] = event
+
+    def _bind_radar_result(self, event, result: dict) -> bool:
         key, received, run_id = event
         if run_id != result.get('workflow_run_id') or not result.get('lidar_measure_id'):
-            return
+            return False
         from services.radar_db200_link import bind
         stats = bind(
             self.db, sample_key=key, received_at=received,
@@ -490,6 +518,7 @@ class LidarMonitor(QObject):
                 self.monitorLog.emit(f"[雷达] 角点对比未写入：{cmp_stats['error']}")
         except Exception as exc:
             self.monitorLog.emit(f'[雷达] 角点对比异常：{type(exc).__name__}: {exc}')
+        return bool(stats.get('inserted') or (stats.get('skipped') and not stats.get('error')))
 
     # ------------------------------------------------------------------ 落库
     def _log(self, message: str) -> None:

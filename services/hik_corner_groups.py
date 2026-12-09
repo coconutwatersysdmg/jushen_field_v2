@@ -27,6 +27,47 @@ KINDS = ("intensity", "depth", "ply", "xyz")
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff"}
 DEFAULT_GAP_S = 10.0
 
+# Physical point numbers on the existing board diagram, in camera travel order.
+FLAT_SHOTS = (3, 4, 2, 1)
+STEPPED_SHOTS = (7, 8, 4, 3, 1, 2)
+
+
+def parse_group_receipt(body: str, stage_root: Path) -> list[dict]:
+    """Decode the count-prefixed receipt emitted by camera_sync_core."""
+    count, sep, batch = body.strip().partition('|')
+    if not sep or count not in ('4', '6'):
+        raise ValueError('海康批次回执缺少有效组数')
+    root = stage_root.resolve()
+    groups = []
+    for entry in batch.split(';'):
+        stamp, sep, paths = entry.partition('|')
+        if not sep:
+            raise ValueError('角点组缺少文件路径')
+        parse_stamp(stamp)
+        members = {kind: [] for kind in KINDS}
+        for relative in paths.split(','):
+            file = (root / relative).resolve()
+            file.relative_to(root)
+            kind = kind_of(file)
+            if kind:
+                members[kind].append(str(file))
+        if len(members['intensity']) != 1:
+            raise ValueError('角点组必须有唯一强度图')
+        groups.append(dict(stamp=stamp, stamps=[stamp], **members))
+    stamps = [group['stamp'] for group in groups]
+    if len(groups) != int(count) or stamps != sorted(set(stamps)):
+        raise ValueError('组数、拍摄顺序或时间戳不唯一')
+    return groups
+
+
+def capture_time(group: dict):
+    """Prefer the actual intensity capture timestamp, retaining source precision."""
+    match = re.search(r'(\d{8}_\d{6})(?:_(\d{3,6})(?!\d))?', Path(group['intensity'][0]).stem)
+    if match:
+        when = parse_stamp(match.group(1))
+        return when.replace(microsecond=int((match.group(2) or '0').ljust(6, '0')))
+    return None
+
 
 def parse_stamp(stamp: str) -> datetime:
     return datetime.strptime(stamp, "%Y%m%d_%H%M%S")

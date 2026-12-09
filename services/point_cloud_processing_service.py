@@ -76,9 +76,9 @@ class PointCloudProcessingService:
         text = re.sub(r"[^0-9A-Za-z._-]+", "_", str(value or "").strip())
         return text.strip("._-") or "point_cloud"
 
-    def _create_result_dir(self, result_tag: str = "") -> Path:
+    def _create_result_dir(self, result_tag: str = "", result_root: Optional[Path] = None) -> Path:
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-        folder = self.result_root / f"{self._safe_tag(result_tag)}_{stamp}"
+        folder = (result_root or self.result_root) / f"{self._safe_tag(result_tag)}_{stamp}"
         folder.mkdir(parents=True, exist_ok=True)
         return folder
 
@@ -302,7 +302,7 @@ class PointCloudProcessingService:
             "first_workface_loading_plan": first_workface_plan,
         }
 
-    def process_file(self, pcd_path: str | Path, result_tag: str = "") -> Dict[str, Any]:
+    def process_file(self, pcd_path: str | Path, result_tag: str = "", *, result_root: Optional[Path] = None) -> Dict[str, Any]:
         path = Path(str(pcd_path or "")).expanduser()
         if not path.is_absolute():
             path = (PROJECT_ROOT / path).resolve()
@@ -311,7 +311,7 @@ class PointCloudProcessingService:
         if path.suffix.lower() != ".pcd":
             raise RuntimeError(f"雷达点云输入必须为 .pcd：{path}")
 
-        output_dir = self._create_result_dir(result_tag or path.stem)
+        output_dir = self._create_result_dir(result_tag or path.stem, result_root)
         pipeline = self._ensure_pipeline()
         from services.lidar_runtime import DemoPreempted
         try:

@@ -129,7 +129,7 @@ def bind_result(db, *, photo_id: int, our_xyz=None) -> dict:
             return _error("该照片尚未绑定 DB200 角点信号，不写对比")
         return bind(db, sample_key=key, run_id=photo.get("run_id"),
                     corner_no=photo.get("corner_no"), photo_id=photo.get("photo_id"),
-                    photo_path=photo.get("photo_path"), match_time=photo.get("captured_at"),
+                    photo_path=photo.get("photo_path"),
                     our_xyz=our_xyz,
                     site_xyz=[photo.get(f"site_result_{axis}") for axis in "xyz"])
     except Exception as exc:

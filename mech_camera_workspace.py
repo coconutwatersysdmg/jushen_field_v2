@@ -46,6 +46,7 @@ class PalletStagePage(QWidget):
         actions=QHBoxLayout()
         self.notice=QLabel('从车头向车尾 · 先右后左');self.notice.setObjectName('mutedLabel');self.notice.setWordWrap(True)
         actions.addWidget(self.notice,1)
+        self.actions = actions
         self.preview_button=QPushButton('预览现场样本');self.preview_button.clicked.connect(self.previewRequested)
         self.simulation_button=QPushButton('模拟10排流程');self.simulation_button.setObjectName('primary')
         self.simulation_button.clicked.connect(self.simulationRequested)
@@ -126,6 +127,9 @@ class MechCameraWorkspace(QObject):
         self.pages={}
         for phase,title in (('pick','托盘插孔识别'),('place','货物动态监测')):
             page=PalletStagePage(image_view_factory);page.selected.connect(self.select_round)
+            if phase == 'place':
+                self.observation_button = QPushButton('登记人工监测')
+                page.actions.insertWidget(1, self.observation_button)
             page.previewRequested.connect(self.previewRequested);page.previewEnded.connect(self.end_preview)
             page.simulationRequested.connect(self.simulationRequested);page.pause_button.clicked.connect(self.toggle_simulation_pause)
             self.pages[phase]=page

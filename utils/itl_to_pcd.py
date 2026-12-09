@@ -59,7 +59,7 @@ def load_calibration(config_path: Path = CONFIG_PATH) -> ItlCalibration:
 
 
 @contextlib.contextmanager
-def _open_finished_source(path: Path):
+def open_finished_source(path: Path):
     """On Windows, refuse sources still open for writing, even if size is stable."""
     if os.name != "nt":
         with path.open("rb") as stream:
@@ -125,7 +125,7 @@ def convert_itl_to_pcd(source: Path, destination: Path, *, calibration: ItlCalib
     destination.parent.mkdir(parents=True, exist_ok=True)
     temporary = None
     try:
-        with _open_finished_source(source) as incoming:
+        with open_finished_source(source) as incoming:
             before = os.fstat(incoming.fileno())
             if not before.st_size or before.st_size % FRAME_BYTES:
                 raise ValueError(f"ITL file is empty or incomplete: size={before.st_size}; record size={FRAME_BYTES}")

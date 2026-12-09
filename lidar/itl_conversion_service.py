@@ -43,11 +43,11 @@ class ItlConversionWatcher:
                 self.log(f"[ITL_CONVERT] 转换记录读取失败，将重新检查文件：{exc}")
 
     @classmethod
-    def from_config(cls, *, log=None):
+    def from_config(cls, *, log=None, **locations):
         config = configparser.ConfigParser()
         with CONFIG_PATH.open(encoding="utf-8-sig") as stream:
             config.read_file(stream)
-        return cls(poll_seconds=config.getfloat("Watcher", "POLL_SECONDS"),
+        return cls(**locations, poll_seconds=config.getfloat("Watcher", "POLL_SECONDS"),
                    stable_seconds=config.getfloat("Watcher", "STABLE_SECONDS"),
                    retry_seconds=config.getfloat("Watcher", "RETRY_SECONDS"), log=log)
 

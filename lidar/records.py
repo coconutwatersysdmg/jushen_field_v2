@@ -6,19 +6,35 @@ import json
 import re
 
 
+def capture_time_from_name(path):
+    """Use the recorder's timestamp, including milliseconds when present."""
+    stem = Path(path).stem
+    for pattern, fmt in (
+        (r'(?<!\d)\d{4}(?:-\d{2}){5}(?:[-_]\d{3,6})?(?!\d)', '%Y-%m-%d-%H-%M-%S'),
+        (r'(?<!\d)\d{8}_\d{6}(?:_\d{3,6})?(?!\d)', '%Y%m%d_%H%M%S'),
+    ):
+        match = re.search(pattern, stem)
+        if match:
+            value = match.group()
+            base_len = 19 if fmt.startswith('%Y-') else 15
+            if len(value) > base_len:
+                fmt += value[base_len] + '%f'
+            try:
+                return datetime.strptime(value, fmt)
+            except ValueError:
+                continue
+    return None
+
+
 def source_identity(path):
     path=Path(path).resolve()
     if not path.is_file() or path.suffix.lower()!='.pcd':raise ValueError('请选择存在的 PCD 文件')
-    stat=path.stat();stamp=None
-    for pattern,fmt in ((r'\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2}','%Y-%m-%d-%H-%M-%S'),
-                        (r'\d{8}_\d{6}','%Y%m%d_%H%M%S')):
-        match=re.search(pattern,path.stem)
-        if match:
-            try:stamp=datetime.strptime(match.group(),fmt);break
-            except ValueError:pass
-    stamp=stamp or datetime.fromtimestamp(stat.st_mtime)
+    stat=path.stat()
+    captured_at = capture_time_from_name(path)
+    stamp=captured_at or datetime.fromtimestamp(stat.st_mtime)
     token=f'{path}|{stat.st_size}|{stat.st_mtime_ns}'.encode('utf-8')
     return dict(pcd_path=str(path),source_file_name=path.name,scan_time=stamp.isoformat(),
+                source_captured_at=captured_at.isoformat() if captured_at else None,
                 file_signature=hashlib.sha256(token).hexdigest())
 
 
@@ -50,14 +66,18 @@ def build_result_fields(result):
 class LidarRecordStore:
     def __init__(self, db):self.db=db
 
-    def begin(self, path, *, source_mode, run_id=None):
+    def begin(self, path, *, source_mode, run_id=None, resume=False):
         if source_mode!='automatic':raise ValueError('手动演示不登记数据库记录')
         info=source_identity(path)
         # Snapshot the supplied workflow now. Never query latest at completion.
         values=dict(run_id=run_id,point_cloud_path=info['pcd_path'],scan_time=info['scan_time'],
+                    source_captured_at=info['source_captured_at'],
                     source_mode=source_mode,source_file_name=info['source_file_name'],
                     file_signature=info['file_signature'],processing_status='queued')
-        measure_id=self.db.insert('radar_measure',values)
+        existing = (self.db.fetch('radar_measure', where='run_id=%s AND point_cloud_path=%s AND file_signature=%s',
+                                  params=(run_id, info['pcd_path'], info['file_signature']),
+                                  order='measure_id DESC', limit=1) if resume and run_id else [])
+        measure_id = existing[0]['measure_id'] if existing else self.db.insert('radar_measure',values)
         return dict(info,measure_id=measure_id,run_id=run_id,source_mode=source_mode)
 
     def running(self, job):

@@ -107,23 +107,27 @@ class RadarSignalFlowTests(unittest.TestCase):
         self._no_fetch()
         with TemporaryDirectory() as folder:
             itl_dir = Path(folder, 'itl')
-            pcd_dir = Path(folder, 'pcd')
             itl_dir.mkdir()
+            import json
+            config_file = Path(folder) / 'radar.json'
+            config_file.write_text(json.dumps({'source_share':str(itl_dir)}), encoding='utf-8')
             scans = {'scan-a': (17, 101), 'scan-b': (18, 102)}
             def fetch(table, *, where, params, limit):
                 self.assertEqual(table, 'plc_db200_radar_send')
                 run, serial = scans[params[0]]
                 return [{'vehicle_cycle_id': run, 'vehicle_serial': serial, 'received_at': params[0] + '-time'}]
-            with patch.object(module, 'RADAR_ITL_DIR', itl_dir), patch.object(module, 'RADAR_PCD_DIR', pcd_dir), \
+            with patch.object(module, 'LIDAR_CONFIG', config_file), \
                     patch.object(self.db, 'fetch', side_effect=fetch):
+                self.monitor._radar_archive.journal = Path(folder) / 'journal'
                 for key in scans:
                     self.monitor._radar_active_key = key
                     path = itl_dir / (key + '.itl')
                     path.touch()
                     self.monitor._on_radar_fetched(key, str(path))
-            self.assertEqual(self.monitor._radar_files, {
-                pcd_dir / 'scan-a.pcd': ('scan-a', 'scan-a-time', 17),
-                pcd_dir / 'scan-b.pcd': ('scan-b', 'scan-b-time', 18)})
+            receipts = [json.loads(p.read_text(encoding='utf-8'))
+                        for p in self.monitor._radar_archive.journal.glob('*.json')]
+            self.assertEqual({j['event']:(j['run_id'], Path(j['source'])) for j in receipts},
+                             {'scan-a':(17,itl_dir/'scan-a.itl'), 'scan-b':(18,itl_dir/'scan-b.itl')})
 
     def test_bind_uses_submitted_scan_after_next_vehicle_arrives(self):
         pump = self._no_fetch()

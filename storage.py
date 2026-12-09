@@ -23,6 +23,9 @@ from config import (MYSQL_DATABASE, MYSQL_HOST, MYSQL_PASSWORD,
 from services.db200_layout import AREAS, RADAR_PHOTO_FLAG, RADAR_SERIAL_WORD, TABLE_BY_AREA, VEHICLE_END_FLAG
 from services.vehicle_serial import RUN_TABLES, SERIAL_FOR_RUN
 from services import db200_vehicle_storage
+from services.capture_archive_db import ARCHIVE_DDL, save_archive
+from services.mechanical_views import DICTIONARY, DICTIONARY_DDL, VIEWS, install_views
+from services.schema_comments import install_comments
 
 
 def now_text() -> str:
@@ -299,6 +302,25 @@ CREATE_SQL = {
     """,
 }
 
+RESULT_EXTENSION_COLUMNS = {
+    "radar_measure": {
+        "source_captured_at": "DATETIME(3) NULL COMMENT '工控机源点云的实际扫描时间，无法可靠读取时为空'",
+    },
+    "hik_photo": {
+        "shot_no": "TINYINT UNSIGNED NULL COMMENT '海康本车实际拍摄次序，平板 1 至 4，高低板 1 至 6'",
+        "source_captured_at": "DATETIME(3) NULL COMMENT '工控机海康原图的拍摄时间，无法可靠读取时为空'",
+        "match_status": "VARCHAR(32) NULL COMMENT '海康文件组与 PLC 角点事件的匹配依据或待核对状态'",
+    },
+    "pallet_task": {
+        "pick_source_captured_at": "DATETIME(3) NULL COMMENT '工控机梅卡原始彩色图的拍摄时间，无法可靠读取时为空'",
+        "pick_match_status": "VARCHAR(32) NULL COMMENT '叉取照片组与 PLC 信号的匹配依据或待核对状态'",
+        "manual_observed_at": "DATETIME(3) NULL COMMENT '操作员选择或填写的放置后实际观测时间'",
+        "manual_recorded_at": "DATETIME(3) NULL COMMENT '操作员提交放置后监测记录的本机时间'",
+        "manual_operator": "VARCHAR(100) NULL COMMENT '放置后监测记录的登记人'",
+        "manual_note": "TEXT NULL COMMENT '人工填写的放置后实测数据或观察说明'",
+    },
+}
+
 EXTENSION_COLUMNS = {
     "vehicle_run": {
         "vehicle_serial": "SMALLINT NULL COMMENT 'PLC雷达流水号，1至30000循环'",
@@ -374,6 +396,9 @@ EXTENSION_COLUMNS = {
     },
 }
 
+for _table, _columns in RESULT_EXTENSION_COLUMNS.items():
+    EXTENSION_COLUMNS[_table].update(_columns)
+
 for _table in RUN_TABLES:
     EXTENSION_COLUMNS.setdefault(_table, {})["vehicle_serial"] = (
         "SMALLINT NULL COMMENT '所属车次从PLC DBW304读取的流水号'"
@@ -381,6 +406,14 @@ for _table in RUN_TABLES:
 
 for _table, _columns in EXTENSION_COLUMNS.items():
     TABLES[_table].update(_columns)
+
+DATETIME_COLUMNS["radar_measure"].add("source_captured_at")
+DATETIME_COLUMNS["hik_photo"].add("source_captured_at")
+DATETIME_COLUMNS["pallet_task"].update(("pick_source_captured_at", "manual_observed_at", "manual_recorded_at"))
+CREATE_SQL.update(ARCHIVE_DDL)
+CREATE_SQL[DICTIONARY] = DICTIONARY_DDL
+for _view, (_, _projection, _) in VIEWS.items():
+    TABLES[_view] = {label for label, _, _ in _projection}
 
 # DOUBLE can store every finite S7 REAL exactly, including on text-protocol reads.
 _PLC_SQL_TYPES = {"Bool": "BOOLEAN", "Int": "SMALLINT", "DInt": "INT", "Real": "DOUBLE"}
@@ -561,12 +594,15 @@ def _parse_dt(value: Any) -> Any:
 
 
 class Database:
-    def __init__(self, database: str | None = None):
+    def __init__(self, database: str | None = None, *, result_schema_only: bool = False):
         self.database = database or MYSQL_DATABASE
         self._lock = threading.RLock()
         self._states: dict[str, Any] = {}
         self._conn = self._new_conn()
-        self._ensure_schema()
+        if result_schema_only:
+            self._ensure_result_schema()
+        else:
+            self._ensure_schema()
 
     def _new_conn(self):
         return pymysql.connect(
@@ -629,6 +665,33 @@ class Database:
             if legacy_column:
                 self._run_sql(f"ALTER TABLE `{corner_table}` MODIFY COLUMN `拍照位` "
                               "SMALLINT NOT NULL COMMENT 'DB200 Int 102.0'")
+            self._ensure_result_schema()
+
+    def _ensure_result_schema(self):
+        """Upgrade result reporting on an existing v2 database, without replaying PLC migrations or source DML."""
+        with self._lock:
+            for table in (*ARCHIVE_DDL, DICTIONARY):
+                self._run_sql(CREATE_SQL[table])
+            for table, columns in RESULT_EXTENSION_COLUMNS.items():
+                existing = {row['COLUMN_NAME'] for row in self._run_sql(
+                    'SELECT COLUMN_NAME FROM information_schema.COLUMNS '
+                    'WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s', (table,), fetch=True)}
+                additions = [f'ADD COLUMN `{col}` {definition}' for col,definition in columns.items()
+                             if col not in existing]
+                if additions:
+                    self._run_sql(f'ALTER TABLE `{table}` '+', '.join(additions))
+            if not self._run_sql("SHOW INDEX FROM capture_archive WHERE Key_name='uq_capture_event'",fetch=True):
+                self._run_sql("ALTER TABLE capture_archive ADD UNIQUE KEY uq_capture_event(channel,event_key)")
+            install_comments(self, CREATE_SQL, EXTENSION_COLUMNS)
+            install_views(self)
+
+    def sync_capture_archive(self, *, run_id, channel, source_key, captured_at, event_key,
+                             corner_no, pallet_seq, phase, archive_status, files):
+        """幂等登记一个硬件采集组与已复制的源文件。跨车或跨任务归属冲突时整批回滚。"""
+        return self._db200_transaction(lambda cur: save_archive(
+            cur, run_id=run_id, channel=channel, source_key=source_key, captured_at=captured_at,
+            event_key=event_key, corner_no=corner_no, pallet_seq=pallet_seq, phase=phase,
+            archive_status=archive_status, files=files))
 
     def _run_sql(self, sql: str, params: tuple | list | None = None, fetch: bool = False):
         with self._lock:
@@ -637,7 +700,7 @@ class Database:
                     self._conn.ping(reconnect=True)
                     cur = self._conn.cursor()
                     try:
-                        cur.execute(sql, params or ())
+                        cur.execute(sql, params)
                         return cur.fetchall() if fetch else cur.lastrowid
                     finally:
                         cur.close()
