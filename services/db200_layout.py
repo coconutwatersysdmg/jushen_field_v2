@@ -40,20 +40,20 @@ def _rev(start_byte: int) -> tuple[Field, ...]:
     return _flags(start_byte, "处理完毕标志") + _reserved_ints(start_byte + 2, 4)
 
 
-_POSE_NAMES = tuple(f"{prefix}{axis}" for prefix in ("拍照位坐标", "拍照结果坐标") for axis in "XYZR")
-_RADAR_DINT_NAMES = (
+POSE_FIELDS = tuple(f"{prefix}{axis}" for prefix in ("拍照位坐标", "拍照结果坐标") for axis in "XYZR")
+RADAR_GEOMETRY_FIELDS = (
     "长度", "宽度", "高度", "偏转角度",
     "前车板长度", "前车板宽度", "前车板高度",
     "后车板长度", "后车板宽度", "后车板高度",
     *(f"坐标{axis}{i}" for i in range(1, 9) for axis in "XYZ"),
-    "人工补偿AxE1", "人工补偿AxE2", "人工补偿Ay",
 )
+_RADAR_DINT_NAMES = (*RADAR_GEOMETRY_FIELDS, "人工补偿AxE1", "人工补偿AxE2", "人工补偿Ay")
 
 # 顺序对应 TIA 输出的四页 DB 布局，各结构内名称独立。
 AREAS: dict[str, tuple[Field, ...]] = {
     "视觉引导叉取send": (
         *_flags(0, "开始处理标志"),
-        *_words(_POSE_NAMES, "Real", 2),
+        *_words(POSE_FIELDS, "Real", 2),
         *_reserved_ints(34, 3),
     ),
     "视觉引导叉取rev": _rev(40),
@@ -66,7 +66,7 @@ AREAS: dict[str, tuple[Field, ...]] = {
     "视觉角点send": (
         *_flags(100, "开始处理标志"),
         Field("拍照位", "Int", "102.0"),
-        *_words(_POSE_NAMES, "Real", 104),
+        *_words(POSE_FIELDS, "Real", 104),
         *_reserved_ints(136, 2),
     ),
     "视觉角点rev": _rev(140),
