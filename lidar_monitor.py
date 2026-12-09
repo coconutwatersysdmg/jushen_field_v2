@@ -77,6 +77,7 @@ class LidarMonitor(QObject):
         # 现场信号模式：只有信号触发拉到文件后才允许自动算法提交，
         # 避免把本地残留/别处来的 PCD 错绑到当前信号。
         self.radar_signal_mode = False
+        self.mech_signal_mode = False
         self._radar_expect_pcd = False
         self.radarPlcSignal.connect(self._queue_radar_signal)
         self.radarFetched.connect(self._on_radar_fetched)
@@ -271,10 +272,13 @@ class LidarMonitor(QObject):
         实时转发到界面日志（现场能看见扫到/拷到哪个文件）。脚本默认路径是
         现场实测过的；config 里配了 JUSHEN_HIK_SHARE / JUSHEN_MECH_SHARE 则覆盖。
         """
-        tasks = [
-            ("hik", CAMERA_HIK_SHARE, MONITOR_IMAGE_DIRS[0]),
-            ("mech", CAMERA_MECH_SHARE, MONITOR_IMAGE_DIRS[1]),
-        ]
+        tasks = [("hik", CAMERA_HIK_SHARE, MONITOR_IMAGE_DIRS[0])]
+        # 现场梅卡照片改由叉取信号触发单次拉取，常驻轮询会提前把文件搬过来，
+        # 破坏"信号亲自带文件"的一一对应关系，所以现场模式不再启动它。
+        if not self.mech_signal_mode:
+            tasks.append(("mech", CAMERA_MECH_SHARE, MONITOR_IMAGE_DIRS[1]))
+        else:
+            self.monitorLog.emit('[梅卡] 常驻照片轮询已关闭，等待 PLC 叉取信号触发拉取')
         env = os.environ.copy()
         env["PYTHONIOENCODING"] = "utf-8"          # 子进程中文日志不乱码
         if CAMERA_SHARE_PASSWORD:

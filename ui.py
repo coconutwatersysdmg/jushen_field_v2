@@ -3,6 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
+import threading
+from collections import deque
 from math import isfinite
 from pathlib import Path
 
@@ -18,8 +23,9 @@ from PySide6.QtWidgets import (
 
 from twin.theme import twin_clear_color
 from twin.twin_bridge import TwinBridge
-from config import (DEFAULT_CORNER_COUNT,
-                    DEFAULT_PALLET_COUNT, DEFAULT_VEHICLE_COUNT, MODE_LABEL)
+from config import (CAMERA_MECH_SHARE, CAMERA_SHARE_PASSWORD, CAMERA_SHARE_USER,
+                    DEFAULT_CORNER_COUNT, DEFAULT_PALLET_COUNT, DEFAULT_VEHICLE_COUNT,
+                    MODE_LABEL, MONITOR_IMAGE_DIRS)
 from db200 import FieldDB200, create_gateway
 from flow import STEPS, FlowEngine
 from lidar_monitor import LidarMonitor
@@ -130,6 +136,11 @@ def _point_cell(text: str) -> QTableWidgetItem:
 
 
 class MainWindow(QMainWindow):
+    # 接收线程只发信号，梅卡拉文件/配对都在界面线程做。
+    mechPlcSignal = Signal(str, str)
+    mechGroupReady = Signal(str, str)
+    mechFetchFailed = Signal()
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setFont(interface_font())
@@ -147,16 +158,24 @@ class MainWindow(QMainWindow):
         self.monitor = LidarMonitor(self.db, self)
         # 现场接 DB200 时才启用信号门控；模拟模式仍按文件落地自动算。
         self.monitor.radar_signal_mode = bool(self.field_receiver)
+        self.monitor.mech_signal_mode = bool(self.field_receiver)
         self.latest_pcd = ""
         self.latest_camera = ""
         self._latest_auto_result = {}; self._latest_auto_path = ""
         self._latest_manual_result = {}; self._latest_manual_path = ""
         self._display_lidar_result = {}
-        self._last_compare_ts = 0.0
-        self._compare_warning = ""
+        # 梅卡独立信号通道：和雷达、海康各走各的队列与执行池，互不等待。
+        self._mech_queue: deque[tuple[str, str]] = deque()
+        self._mech_active_key: str | None = None
+        self._mech_active_received: str = ""
+        self._mech_fetch_process = None
+        self._mech_ready_group: tuple[str, str] | None = None
+        self._mech_pending: dict[int, str] = {}     # pallet_id -> sample_key
+        self._mech_slot_run: int | None = None
+        self._mech_slot = 0                          # 1右 1左 2右 2左 …
+        self._mech_wait_logged = False
         self._last_radar_link_ts = 0.0
         self._radar_link_warning = ""
-        self._last_db200_payload = ""
         self.monitor.workflow_id_provider = lambda: (self.engine.current_run_id if self.engine.running else None)
         self._selected_step: str | None = None
         self._build_ui()
@@ -342,8 +361,9 @@ class MainWindow(QMainWindow):
         self.tb_transfer = self._make_table(["时间", "数据组", "步骤", "事件", "详情", "ACK", "解析结果"])
         transfer_l.addWidget(self.tb_transfer, 1)
         compare_bar = QHBoxLayout()
-        compare_bar.addWidget(QLabel("梅卡本机结果 vs DB200 现场（信号前最后一张照片）"))
-        self.btn_compare = QPushButton("重新比对")
+        compare_bar.addWidget(QLabel("梅卡本机结果 vs DB200 现场（信号触发拉取，算完即绑定）"))
+        self.btn_compare = QPushButton("梅卡重拉最新")
+        self.btn_compare.setToolTip("按最近一条未绑定的叉取信号重新拉取最新照片并计算绑定（补历史用）")
         self.btn_compare.setObjectName('primary')
         compare_bar.addWidget(self.btn_compare)
         self.btn_radar_link = QPushButton("雷达重拉最新")
@@ -509,8 +529,11 @@ class MainWindow(QMainWindow):
             self.radar_preview.source_changed.connect(self._on_lidar_source_changed)
             self.radar_preview.result_ready.connect(self._on_workspace_manual_result)
         self.monitor.cameraImageReady.connect(self._on_camera_ready)
-        self.btn_compare.clicked.connect(lambda: self._run_compare(force=True))
+        self.btn_compare.clicked.connect(self._on_mech_relink)
         self.btn_radar_link.clicked.connect(self._on_radar_relink)
+        self.mechPlcSignal.connect(self._queue_mech_signal)
+        self.mechGroupReady.connect(self._on_mech_group_ready)
+        self.mechFetchFailed.connect(self._on_mech_fetch_failed)
         self.monitor.monitorLog.connect(self._log)
         self.log_toggle.toggled.connect(self._on_log_toggled)
         self._mode_changed()
@@ -568,10 +591,11 @@ class MainWindow(QMainWindow):
         self.refresh()
 
     def _on_db200_signal(self, area, sample_key, received_at) -> None:
-        """接收线程回调：雷达 send 上升沿写库成功后，转到界面线程触发拉取。"""
-        if area != "雷达数据send" or not hasattr(self, 'monitor'):
-            return
-        self.monitor.on_plc_radar_signal(sample_key, received_at)
+        """接收线程回调：只发 Qt 信号，界面线程再分别触发三条独立通道。"""
+        if area == "雷达数据send" and hasattr(self, 'monitor'):
+            self.monitor.on_plc_radar_signal(sample_key, received_at)
+        elif area == "视觉引导叉取send":
+            self.mechPlcSignal.emit(str(sample_key), str(received_at))
 
     def _on_radar_ready(self, path: str, result: dict) -> None:
         # A previous automatic job may finish after a newer file has queued.
@@ -887,48 +911,192 @@ class MainWindow(QMainWindow):
             if payload['job']['device']=='mech':self.mech_store.save_prediction(payload)
             else:self.camera_store.save_prediction(payload)
         except Exception as exc:self._log(f'[相机] 像素结果保存失败：{exc}')
-        if payload.get('job',{}).get('device')=='mech':
-            self._run_mech_link()
+        self._try_bind_mech_pending()
 
-    def _run_mech_link(self, *, force: bool = False, settle_s: float | None = None) -> None:
-        """梅卡配对：以 DB200 信号为准取信号前最后一张照片。
-
-        照片算完或 DB 写入都会走到这里；服务内部按 received_at 排序逐个配，
-        刚到的信号会等 SETTLE_S 秒再配，避免文件还没拷过来就配错托盘。
-        """
-        import time as _time
-        now = _time.monotonic()
-        if not force and now - self._last_compare_ts < 3.0:
+    # ------------------------------------------------------- 梅卡信号通道
+    def _queue_mech_signal(self, sample_key, received_at) -> None:
+        """叉取信号入队（界面线程）；只管梅卡，不挡雷达和海康。"""
+        key = str(sample_key)
+        if self._mech_active_key == key or any(k == key for k, _ in self._mech_queue):
             return
-        self._last_compare_ts = now
+        self._mech_queue.append((key, str(received_at)))
+        self._log(f'[梅卡] PLC 信号 {key[:8]} 已登记，等待拉取照片（队列 {len(self._mech_queue)}）')
+        self._pump_mech_signal()
+
+    def _pump_mech_signal(self) -> None:
+        if not self.field_receiver or self._mech_active_key is not None or not self._mech_queue:
+            return
+        key, received = self._mech_queue.popleft()
+        self._mech_active_key = key
+        self._mech_active_received = received
+        self._mech_wait_logged = False
+        self._start_mech_group_fetch()
+
+    def _start_mech_group_fetch(self) -> None:
+        """信号触发一次最新照片组拉取；常驻同步在现场模式下已停掉。"""
+        script = Path(__file__).resolve().parent / 'scripts' / 'camera_sync_mech.py'
+        if not script.is_file():
+            self._log(f'[梅卡] 同步脚本缺失：{script}')
+            self._mech_active_key = None
+            self._pump_mech_signal()
+            return
+        env = os.environ.copy()
+        env['PYTHONIOENCODING'] = 'utf-8'
+        if CAMERA_SHARE_PASSWORD:
+            env.setdefault('MECH_SMB_PASSWORD', CAMERA_SHARE_PASSWORD)
+        command = [sys.executable, '-u', str(script), '--latest-group',
+                   '--dest', str(MONITOR_IMAGE_DIRS[1])]
+        if CAMERA_MECH_SHARE:
+            command += ['--source', CAMERA_MECH_SHARE]
+        if CAMERA_SHARE_USER:
+            command += ['--user', CAMERA_SHARE_USER]
         try:
-            from services.mech_db200_compare import link_all
-            stats = link_all(self.db, run_id=self.engine.current_run_id,
-                             settle_s=0 if force else settle_s)
-            self._report_link(stats, '梅卡', self._compare_warning, '_compare_warning')
+            process = subprocess.Popen(
+                command, cwd=str(script.parent.parent), env=env,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, encoding='utf-8', errors='replace', bufsize=1,
+                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         except Exception as exc:
-            self._log(f'[DB200比对] 异常：{type(exc).__name__}: {exc}')
-
-    def _report_link(self, stats: dict, source: str, prev_warning: str, warn_attr: str) -> None:
-        err = stats.get('error')
-        if err:
-            if err != prev_warning:
-                setattr(self, warn_attr, err)
-                self._log(f'[{source}] {err}')
+            self._log(f'[梅卡] 拉取进程启动失败：{exc}')
+            self._mech_active_key = None
+            self._pump_mech_signal()
             return
-        setattr(self, warn_attr, "")
-        for warning in stats.get('warnings') or []:
-            self._log(f'[{source}] {warning}')
-        added = stats.get('inserted', 0)
-        if added:
-            self._log(f'[{source}] 新配 {added} 条，待文件到齐 {stats.get("pending", 0)} 条')
+        self._mech_fetch_process = process
 
-    def _run_compare(self, *, force: bool = False) -> None:
-        """手动"重新比对"：仅梅卡路按信号驱动重跑补历史。
+        def read_log():
+            ready = False
+            try:
+                for line in process.stdout:
+                    text = line.rstrip()
+                    self.monitor.monitorLog.emit('[梅卡共享] ' + text)
+                    if 'GROUP_READY:' in text:
+                        body = text.split('GROUP_READY:', 1)[1]
+                        stamp, _, paths = body.partition('|')
+                        self.mechGroupReady.emit(stamp.strip(), paths.strip())
+                        ready = True
+                    elif 'NO_NEW_GROUP' in text:
+                        self.mechFetchFailed.emit()
+                        ready = True
+            except Exception as exc:
+                self.monitor.monitorLog.emit(f'[梅卡共享] 日志读取异常：{exc}')
+            finally:
+                try:
+                    process.stdout.close()
+                except Exception:
+                    pass
+                if not ready:
+                    self.mechFetchFailed.emit()
 
-        雷达已改为 PLC 信号触发拉取+算完绑定，无需也不应手动重跑。
-        """
-        self._run_mech_link(force=True)
+        threading.Thread(target=read_log, name='mech-group-fetch', daemon=True).start()
+
+    def _on_mech_fetch_failed(self) -> None:
+        """没拉到新照片组：过几秒重试同一信号，不占住后面的车。"""
+        QTimer.singleShot(3000, self._retry_mech_fetch)
+
+    def _retry_mech_fetch(self) -> None:
+        if self._mech_active_key is None or self._mech_ready_group is not None:
+            return
+        self._log(f'[梅卡] 信号 {self._mech_active_key[:8]} 尚未拉到新照片组，重试')
+        self._start_mech_group_fetch()
+
+    def _on_mech_group_ready(self, stamp: str, paths: str) -> None:
+        self._mech_ready_group = (stamp, paths)
+        self._try_register_mech_group()
+
+    def _try_register_mech_group(self) -> None:
+        """把拉到的照片组登记成一个托盘的插孔记录，再让相机工作区自动算。"""
+        if not self._mech_ready_group or self._mech_active_key is None:
+            return
+        run_id = self.engine.current_run_id if self.engine.running else None
+        if run_id is None:
+            rows = self.db.fetch('vehicle_run', order='run_id DESC', limit=1)
+            run_id = rows[0].get('run_id') if rows else None
+        if run_id is None:
+            if not self._mech_wait_logged:
+                self._log('[梅卡] 照片组已到位，等车次建立后再登记托盘')
+                self._mech_wait_logged = True
+            return
+        stamp, paths = self._mech_ready_group
+        rgb = next((p for p in paths.split('|') if p and Path(p).name.lower().startswith('rgb_image_')), None)
+        if not rgb:
+            self._log(f'[梅卡] {stamp} 拉取结果里没有 rgb 照片，跳过本组')
+            self._mech_ready_group = None
+            self._mech_active_key = None
+            self._pump_mech_signal()
+            return
+        photo = Path(MONITOR_IMAGE_DIRS[1]) / rgb
+        if not photo.is_file():
+            QTimer.singleShot(1000, self._try_register_mech_group)
+            return
+        if run_id != self._mech_slot_run:
+            self._mech_slot_run = run_id
+            self._mech_slot = 0
+        self._mech_slot += 1
+        number = self._mech_slot
+        row_no = (number + 1) // 2
+        side = 'right' if number % 2 else 'left'
+        key = self._mech_active_key
+        self._mech_ready_group = None
+        try:
+            pallet_id = self.receive_mech_capture(str(photo), 'pick', run_id=run_id,
+                                                  row_no=row_no, side=side)
+        except Exception as exc:
+            self._log(f'[梅卡] 登记托盘失败：{exc}')
+            self._mech_active_key = None
+            self._pump_mech_signal()
+            return
+        self._mech_pending[int(pallet_id)] = key
+        self._log(f'[梅卡] 信号 {key[:8]} → 托盘 {pallet_id}（第{row_no}排{side}），等待算法结果')
+        self._refresh_camera_gallery()
+
+    def _try_bind_mech_pending(self) -> None:
+        """算完当场绑定：信号 sample_key ↔ 本机托盘，坐标全从两侧记录现取。"""
+        if not self._mech_pending:
+            return
+        try:
+            from services.mech_db200_compare import bind_result
+        except Exception as exc:
+            self._log(f'[DB200比对] 绑定服务加载失败：{exc}')
+            return
+        for pallet_id, key in list(self._mech_pending.items()):
+            try:
+                stats = bind_result(self.db, sample_key=key, pallet_id=pallet_id)
+            except Exception as exc:
+                stats = dict(error=f'{type(exc).__name__}: {exc}')
+            if stats.get('inserted') or stats.get('skipped'):
+                self._mech_pending.pop(pallet_id, None)
+                self._mech_wait_logged = False
+                if self._mech_active_key == key:
+                    self._mech_active_key = None
+                    self._pump_mech_signal()
+                if stats.get('inserted'):
+                    self._log(f'[DB200比对] 信号 {key[:8]} ↔ 托盘 {pallet_id} 已写入对比表')
+            elif stats.get('error') and not self._mech_wait_logged:
+                self._mech_wait_logged = True
+                self._log(f'[DB200比对] {stats["error"]}')
+
+    def _on_mech_relink(self) -> None:
+        """补历史：取最近一条尚未写入对比表的叉取信号，走正常链路。"""
+        if not self.field_receiver:
+            self._log('[梅卡] 重新拉取仅在现场 DB200 模式下可用')
+            return
+        try:
+            from services.mech_db200_compare import _fmt
+            rows = self.db._run_sql(
+                "SELECT `sample_key`,`received_at` FROM `plc_db200_fork_send` "
+                "ORDER BY `received_at` DESC LIMIT 30", fetch=True)
+            bound = {str(r.get('match_time')) for r in self.db.fetch('mech_db200_compare', limit=2000)}
+            for row in rows:
+                key = str(row.get('sample_key') or '')
+                if not key or _fmt(row.get('received_at')) in bound:
+                    continue
+                if self._mech_active_key == key or any(k == key for k, _ in self._mech_queue):
+                    continue
+                self._queue_mech_signal(key, row.get('received_at'))
+                return
+            self._log('[梅卡] 最近 30 条叉取信号都已绑定')
+        except Exception as exc:
+            self._log(f'[梅卡] 重新拉取失败：{type(exc).__name__}: {exc}')
 
     def _on_radar_relink(self) -> None:
         """补历史：取最近一条尚未绑定的雷达信号，走正常拉取→计算→绑定链路。"""
@@ -1274,12 +1442,10 @@ class MainWindow(QMainWindow):
             r["label"], r["start_flag"], r["done_flag"],
             r["payload"] if self.field_receiver else f"{r['step']} · {r['payload']}"
         ] for r in rows])
-        # DB200 信号驱动的对应关系：每轮按节流尝试，服务内部按 SETTLE_S
-        # 延后配对——刚到的信号先 pending，等照片/ITL 拷过来后再补齐。
-        latest = max((r.get("payload") or "" for r in rows), default="")
-        if self.field_receiver and latest and latest != self._last_db200_payload:
-            self._last_db200_payload = latest
-        self._run_mech_link()
+        # 梅卡信号链：等车次建立、照片到齐、算法出结果时各自推进，不轮询配对。
+        if self.field_receiver:
+            self._try_register_mech_group()
+            self._try_bind_mech_pending()
         if self.field_receiver:
             status, detail = self.field_receiver.status()
             self.plc_status.setText(status)

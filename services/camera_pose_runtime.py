@@ -100,14 +100,18 @@ class CameraImageProcessor(QObject):
 
     def __init__(self,parent=None,runtime=None):
         super().__init__(parent);self.runtime=runtime or CameraPoseRuntime()
-        self._pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix='camera-pose')
+        # 海康、梅卡各走一条独立执行通道：一个设备慢或排队时不挡另一个。
+        # 雷达有自己的 lidar 执行池，三线互不等待。
+        self._pools={kind:ThreadPoolExecutor(max_workers=1,thread_name_prefix=f'camera-{kind}')
+                     for kind in ('hik','mech')}
         self._pending={};self._lock=RLock();self._closed=False
         self.model_signature=self.runtime.model_signature()
 
     def submit(self,job):
         with self._lock:
             if self._closed:return
-            future=self._pool.submit(self.runtime.process,dict(job));self._pending[future]=job
+            pool=self._pools.get(job.get('device')) or self._pools['hik']
+            future=pool.submit(self.runtime.process,dict(job));self._pending[future]=job
             future.add_done_callback(self._finished)
 
     def geometry_signature(self,record):return self.runtime.geometry.signature(record)
@@ -141,4 +145,4 @@ class CameraImageProcessor(QObject):
 
     def shutdown(self):
         with self._lock:self._closed=True
-        self._pool.shutdown(wait=False,cancel_futures=True)
+        for pool in self._pools.values():pool.shutdown(wait=False,cancel_futures=True)

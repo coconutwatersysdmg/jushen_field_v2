@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -219,3 +220,136 @@ def watch(*, host: str, user: str, password: str, source: str, dest: Path,
         log(f"第 {rounds} 轮完成，新拷 {copied} 个，用时 {time.time()-t0:.1f}s")
         if once is None:
             time.sleep(interval)
+
+
+RGB_STAMP = re.compile(r'^rgb_image_(\d{8}_\d{6}_\d{3})\.(?:jpg|jpeg|png|bmp)$', re.I)
+
+
+def _all_files(root: Path) -> list[Path]:
+    """一次 scandir 递归列全，避免对每个文件单独发 SMB 请求。"""
+    found: list[Path] = []
+
+    def walk(folder: str) -> None:
+        try:
+            with os.scandir(folder) as it:
+                entries = list(it)
+        except OSError as exc:
+            log(f"列目录失败：{exc}")
+            return
+        dirs: list[str] = []
+        for entry in entries:
+            name = entry.name
+            if name.startswith(('$', '.', '~$')):
+                continue
+            try:
+                if entry.is_dir():
+                    dirs.append(entry.path)
+                else:
+                    found.append(Path(entry.path))
+            except OSError:
+                continue
+        for folder in dirs:
+            walk(folder)
+
+    walk(str(root))
+    return found
+
+
+def pull_latest_group(*, host: str, user: str, password: str, source: str,
+                      dest: Path, stable_s: float = 1.0) -> None:
+    """信号触发的单次拉取：只取最新一组完整梅卡照片，拷完打印 GROUP_READY。
+
+    一组 = 同一个时间戳的 rgb / depth / flange_pose / property 四个文件。
+    已经在本地的时间戳不重复拉；没有新的完整组时打印 NO_NEW_GROUP。
+    EyeInHand 标定文件是固定的，本地缺才补拷，不参与"最新"判定。
+    """
+    root = Path(source)
+    dest = Path(dest)
+    dest.mkdir(parents=True, exist_ok=True)
+    if not auth(host, user, password, source):
+        log("认证没通过，已停止拉取。")
+        raise SystemExit(1)
+    if not root.is_dir():
+        log(f"源目录打不开：{source}")
+        raise SystemExit(1)
+
+    files = _all_files(root)
+    local = _all_files(dest) if dest.is_dir() else []
+    have = {m.group(1) for p in local for m in (RGB_STAMP.fullmatch(p.name),) if m}
+    rgbs = sorted(((m.group(1), p) for p in files
+                   for m in (RGB_STAMP.fullmatch(p.name),) if m), key=lambda item: item[0])
+    target = next(((stamp, path) for stamp, path in reversed(rgbs) if stamp not in have), None)
+    if target is None:
+        log("NO_NEW_GROUP：工控机上没有本地尚未拉取的新照片组")
+        return
+    stamp, rgb = target
+    color_dir = rgb.parent
+    serial = color_dir.name[:-6] if color_dir.name.endswith('-color') else ''
+    bundle_root = color_dir.parent
+    log(f"选定最新照片组：{stamp}（{color_dir.name}）")
+
+    def siblings(name: str, suffixes: tuple[str, ...]) -> list[Path]:
+        return [p for p in files if p.stem == name and p.suffix.lower() in suffixes
+                and (p == rgb or _under(p, bundle_root))]
+
+    depth = siblings(f'depth_image_{stamp}', ('.png', '.tiff', '.tif'))
+    pose = siblings(f'flange_pose_{stamp}', ('.json',))
+    prop = siblings(f'property_{stamp}', ('.json',))
+    if not depth or not pose or not prop:
+        log(f"NO_NEW_GROUP：{stamp} 四件套不齐"
+            f"（depth={len(depth)} pose={len(pose)} property={len(prop)}）")
+        return
+    group = [rgb, depth[0], pose[0], prop[0]]
+    calibration = [p for p in files if 'EyeInHand' in p.parent.name
+                   and p.suffix.lower() in ('.json', '.txt')]
+    if serial:
+        calibration = [p for p in calibration if serial in p.parent.name]
+
+    for attempt in range(5):
+        signatures = {p: signature(p) for p in group}
+        if stable_s <= 0:
+            break
+        time.sleep(stable_s)
+        if all(signature(p) == sig for p, sig in signatures.items()):
+            break
+        log("照片组还在写入，重新等待...")
+    else:
+        log("NO_NEW_GROUP：照片组持续变化，未拷贝")
+        return
+
+    copied: list[str] = []
+    for source_file in group + calibration:
+        rel = str(source_file.relative_to(root))
+        target_file = dest / rel
+        if target_file.exists():
+            continue
+        target_file.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target_file.parent / f'.fetch-{os.getpid()}-{target_file.name}.part'
+        try:
+            shutil.copy2(source_file, tmp)
+            if signature(source_file) != signatures.get(source_file, signature(source_file)):
+                tmp.unlink(missing_ok=True)
+                log(f"拷贝过程中文件变化，跳过：{rel}")
+                continue
+            os.replace(tmp, target_file)
+        except OSError as exc:
+            tmp.unlink(missing_ok=True)
+            log(f"拷贝失败：{rel}（{exc}）")
+            continue
+        copied.append(rel)
+        log(f"已拉取：{rel}")
+    if not all(str(p.relative_to(root)) in copied or (dest / p.relative_to(root)).exists()
+               for p in group):
+        log("NO_NEW_GROUP：四件套未能全部落地")
+        return
+    log('GROUP_READY:' + stamp + '|' + '|'.join(str(p.relative_to(root)) for p in group))
+    log(f"单次拉取完成，新拷 {len(copied)} 个文件")
+
+
+def _under(path: Path, folder: Path) -> bool:
+    try:
+        path.relative_to(folder)
+        return True
+    except ValueError:
+        return False
+
