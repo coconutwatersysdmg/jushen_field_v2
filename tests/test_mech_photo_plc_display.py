@@ -16,7 +16,7 @@ class MechPhotoPlcTests(unittest.TestCase):
             db=Mock(), field_receiver=True, _mech_ready_group=None, _mech_active_key=None,
             _mech_queue=deque(), _mech_fetch_ambiguous=False, _mech_fetch_process=None,
             _mech_pending={}, _mech_wait_logged=False, _mech_display_cache=None,
-            _mech_slot_run=None, _mech_slot=0, _log=Mock(), _on_camera_ready=Mock(),
+            _log=Mock(), _on_camera_ready=Mock(),
             mech_store=Mock(), engine=SimpleNamespace(running=True, current_run_id=7),
             _start_mech_group_fetch=Mock(), camera_workspace=SimpleNamespace(mech=SimpleNamespace(preview_active=False))
         )
@@ -51,12 +51,15 @@ class MechPhotoPlcTests(unittest.TestCase):
             path.touch()
             target._mech_ready_group = ('stamp', path.name)
             with patch('ui.MONITOR_IMAGE_DIRS', ('', folder)), \
+                    patch('services.mech_db200_compare.fetch_signal',
+                          return_value={'vehicle_cycle_id': 12, 'pallet_seq': 2, 'vehicle_serial': None}), \
                     patch('services.mech_db200_compare.bind_result',
                           return_value={'inserted': 1, 'complete': False}) as bind:
                 target._try_register_mech_group()
             bind.assert_called_once_with(target.db, sample_key='first', pallet_id=12, photo_path=str(path))
             self.assertEqual(target._mech_active_key, 'next')
             self.assertEqual(target._mech_pending, {})
+            target.mech_store.register.assert_called_once_with(str(path), 'pick', run_id=12, row_no=1, side='left')
             target._on_camera_ready.assert_called_once()
 
             # This result finishes while the next signal is active.
@@ -85,6 +88,19 @@ class MechPhotoPlcTests(unittest.TestCase):
             self.assertIsNone(MainWindow._stored_pick_xyz(preview, photo))
             photo.write_bytes(b'updated photo')
             self.assertIsNone(MainWindow._stored_pick_xyz(record, photo))
+
+    def test_pending_photo_displays_arriving_plc_number_on_same_slot(self):
+        target = self.controller()
+        photo = Path('rgb_image_early.jpg').resolve()
+        record = {'pallet_id': 100, 'pick_photo_path': str(photo)}
+        early = {'id': 11, 'pallet_seq': 1, 'vehicle_cycle_id': 12, 'vehicle_serial': None}
+        with patch('ui.monotonic', side_effect=[0, 2, 2]), \
+                patch('services.mech_db200_compare.lookup_photo_signal',
+                      side_effect=[early, dict(early, vehicle_serial=317)]):
+            _, first = MainWindow._plc_signal_for_pick_photo(target, record, photo)
+            _, after = MainWindow._plc_signal_for_pick_photo(target, record, photo)
+        self.assertIn('待下辆车流水号 · 第 1 托', first)
+        self.assertIn('流水号 317 · 第 1 托', after)
 
     def test_previously_registered_photo_cannot_be_reused_for_new_signal(self):
         target = self.controller()

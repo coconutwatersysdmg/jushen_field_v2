@@ -218,7 +218,7 @@ class CameraWorkspace(QObject):
         self.processor.submit(job)
         self.hik_status.setText('已收到图像，正在预识别像素角点（不等拍照位）...')
 
-    def sync(self,hik_rows,pallet_rows,*,run_id=None,board_result=None,default_count=8,pallet_count=3):
+    def sync(self,hik_rows,pallet_rows,*,run_id=None,mech_run_id=None,board_result=None,default_count=8,pallet_count=3):
         # Scope all cards to one explicit workflow; never mix different trucks.
         scope=run_id
         if scope is None:
@@ -275,7 +275,7 @@ class CameraWorkspace(QObject):
         bound={str(Path(row['photo_path']).resolve()) for row in hik_rows if row.get('photo_path')}
         unbound=self._received_hik-bound
         self.hik_status.setText('图像已更新，等待本次拍照记录' if conflicts else '已收到图像，等待对应角点编号' if unbound else f"{'高低板 · 8' if self._kind=='high_low' else '单板 · 4'} 个角点")
-        self.mech.sync(pallet_rows,scope,default_count=pallet_count)
+        self.mech.sync(pallet_rows,scope if mech_run_id is None else mech_run_id,default_count=pallet_count)
         if self._kind=='single' and int(self._selected_point[1:])>4:self._selected_point='P1'
         if self.device=='hik':self.select_point(self._selected_point)
 

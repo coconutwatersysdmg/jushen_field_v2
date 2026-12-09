@@ -9,6 +9,7 @@ from math import isfinite
 from typing import Any
 
 from pymysql.err import IntegrityError
+from services.vehicle_serial import SERIAL_FOR_RUN
 
 
 DB200_TABLE = "plc_db200_fork_send"
@@ -123,13 +124,20 @@ def _bind_once(db, path: str, values: dict) -> dict:
     missing = {k: v for k, v in values.items() if v is not None and link.get(k) is None}
     if missing:
         assignments = ", ".join(f"`{k}`=COALESCE(`{k}`, %s)" for k in missing)
+        params = list(missing.values())
+        if "run_id" in missing:
+            assignments += ", vehicle_serial=" + SERIAL_FOR_RUN
+            params.append(missing["run_id"])
+        owners = {k: values[k] for k in ("run_id", "pallet_id") if values[k] is not None}
+        owner_guard = "".join(f" AND (`{k}` IS NULL OR `{k}`=%s)" for k in owners)
         db._run_sql(
             f"UPDATE `{COMPARE_TABLE}` SET {assignments} WHERE compare_id=%s "
             "AND (plc_sample_key IS NULL OR plc_sample_key=%s) "
-            "AND (plc_photo_hash IS NULL OR plc_photo_hash=%s)",
-            (*missing.values(), link["compare_id"], key, values["plc_photo_hash"]))
+            "AND (plc_photo_hash IS NULL OR plc_photo_hash=%s)" + owner_guard,
+            (*params, link["compare_id"], key, values["plc_photo_hash"], *owners.values()))
         refreshed = db.fetch(COMPARE_TABLE, where="compare_id=%s", params=(link["compare_id"],), limit=1)
-        if not refreshed or refreshed[0].get("plc_sample_key") != key:
+        if (not refreshed or refreshed[0].get("plc_sample_key") != key
+                or any(refreshed[0].get(k) != v for k, v in owners.items())):
             return _error("照片关联已变更，请重新读取")
         link = refreshed[0]
     complete = all(_num(link.get("our_" + axis)) is not None for axis in "xyz")
@@ -171,6 +179,9 @@ def bind_result(db, *, sample_key: str, pallet_id: int, photo_path: str | None =
     if not rows:
         return _error("找不到该托盘的采集记录")
     row = rows[0]
+    if signal.get("vehicle_cycle_id") is not None and (
+            signal["vehicle_cycle_id"] != row.get("run_id") or signal.get("pallet_seq") != row.get("round_no")):
+        return _error("叉取记录与照片的车次或托盘序号不一致")
     current = row.get("pick_photo_path")
     photo = current if photo_path is None else photo_path
     same_photo = bool(_photo_path(photo)) and _photo_path(photo) == _photo_path(current)

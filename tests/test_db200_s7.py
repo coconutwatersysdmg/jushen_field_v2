@@ -7,7 +7,8 @@ from unittest.mock import MagicMock, patch
 from snap7.server import Server
 from snap7.type import SrvArea
 
-from services.db200_layout import AREAS
+from services.db200_layout import (AREAS, RADAR_PHOTO_FLAG, RADAR_SEND,
+                                   RADAR_SERIAL_WORD, VEHICLE_END_FLAG)
 from services.db200_s7 import decode_block, s7_session
 
 
@@ -32,6 +33,20 @@ def fixture():
 
 
 class Db200S7Tests(unittest.TestCase):
+    def test_vehicle_control_bits_and_signed_word_304_are_independent(self):
+        for bits, serial in ((0, 0), (1, 1), (2, 30000), (3, -1), (0xfc, 32767)):
+            with self.subTest(bits=bits, serial=serial):
+                data = fixture()
+                data[151] = bits
+                struct.pack_into(">hhh", data, 304, serial, -1234, 1234)
+                values, errors = decode_block(data)
+                self.assertFalse(errors)
+                radar = values[RADAR_SEND]
+                self.assertIs(radar[RADAR_PHOTO_FLAG], bool(bits & 1))
+                self.assertIs(radar[VEHICLE_END_FLAG], bool(bits & 2))
+                self.assertEqual(radar[RADAR_SERIAL_WORD], serial)
+                self.assertEqual((radar["Int1"], radar["Int2"]), (-1234, 1234))
+
     def test_layout_and_corrupt_area(self):
         data = fixture()
         values, errors = decode_block(data)

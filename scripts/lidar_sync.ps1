@@ -160,6 +160,7 @@ while ($MaxScans -le 0 -or $Scan -lt $MaxScans) {
                 $TemporaryFile = $null
                 (Get-Item -LiteralPath $LocalFile -Force).LastWriteTimeUtc = $File.LastWriteTimeUtc
                 $Copied++
+                if ($LatestOne) { Write-Output "PLC_FILE_READY:$LocalFile" }
                 if ($ItlOnly) { Write-SyncLog "COPIED: $($File.Name) -> $LocalFile" }
                 Write-SyncLog "Copied: $($File.Name) -> $LocalFile"
             } catch {

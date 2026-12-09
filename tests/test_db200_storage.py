@@ -299,7 +299,12 @@ class SampleMySQLTests(unittest.TestCase):
                     "SELECT COLUMN_NAME, DATA_TYPE, COLUMN_COMMENT FROM information_schema.COLUMNS "
                     "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s", (table,), fetch=True)
                 by_name = {col["COLUMN_NAME"]: col for col in schema_columns}
-                self.assertEqual(len(by_name), len(fields) + 4)
+                metadata = {"id", "sample_key", "endpoint", "received_at", "vehicle_serial", "vehicle_cycle_id"}
+                if area.startswith("视觉引导叉取"):
+                    metadata.add("pallet_seq")
+                if area == RADAR:
+                    metadata.add("radar_data_at")
+                self.assertEqual(set(by_name), {f.name for f in fields} | metadata)
                 for field in fields:
                     column = by_name[field.name]
                     self.assertEqual(column["DATA_TYPE"], mysql_types[field.plc_type])

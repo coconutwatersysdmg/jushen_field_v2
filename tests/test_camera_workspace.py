@@ -59,7 +59,11 @@ class CameraTests(unittest.TestCase):
             try:
                 view.receive_image(rows[0]['photo_path'],'hik')
                 view.sync([],[],run_id=1,board_result={'is_high_low_board':False})
-                self.assertFalse(processor.jobs);self.assertFalse(view._bindings)
+                # An unbound image can run pixel inference before it belongs to a vehicle.
+                self.assertEqual(len(processor.jobs), 1)
+                self.assertTrue(processor.jobs[0].get('precompute'))
+                self.assertFalse(processor.jobs[0]['record'])
+                self.assertFalse(view._bindings)
                 view.sync(rows,[],run_id=1);old=processor.jobs[-1]
                 view.sync(rows+new,[],run_id=2)
                 view._on_processed(dict(job=old,rgb=np.zeros((60,100,3),dtype=np.uint8),prediction={'detections':[]}))

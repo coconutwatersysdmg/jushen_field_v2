@@ -24,6 +24,7 @@ DROP TABLE IF EXISTS `hik_photo`;
 CREATE TABLE `hik_photo`  (
   `photo_id` int(0) NOT NULL AUTO_INCREMENT COMMENT '记录编号，自增',
   `run_id` int(0) NULL DEFAULT NULL COMMENT '车次编号，逻辑对应 vehicle_run.run_id',
+  `vehicle_serial` SMALLINT NULL COMMENT '所属车次从PLC DBW304读取的流水号',
   `corner_no` tinyint(0) NULL DEFAULT NULL COMMENT '角点编号1~8，Bool@102.0（待确认6：8个位还是一个编号）',
   `photo_path` varchar(500) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL DEFAULT NULL COMMENT '照片路径（待确认11：DB200无此字段，本地留底）',
   `capture_x` double NULL DEFAULT NULL COMMENT '拍照位坐标X Real@104（待确认5：发这组还是结果坐标）',
@@ -60,6 +61,7 @@ DROP TABLE IF EXISTS `mech_db200_compare`;
 CREATE TABLE `mech_db200_compare`  (
   `compare_id` int(0) NOT NULL AUTO_INCREMENT,
   `run_id` int(0) NULL DEFAULT NULL COMMENT '车次',
+  `vehicle_serial` SMALLINT NULL COMMENT '所属车次从PLC DBW304读取的流水号',
   `pallet_id` int(0) NULL DEFAULT NULL COMMENT '托盘',
   `photo_path` varchar(500) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL DEFAULT NULL COMMENT '本次计算用的照片',
   `match_time` datetime(3) NULL DEFAULT NULL COMMENT '配对的叉取上升沿被本机采集的时间',
@@ -89,6 +91,7 @@ DROP TABLE IF EXISTS `pallet_task`;
 CREATE TABLE `pallet_task`  (
   `pallet_id` int(0) NOT NULL AUTO_INCREMENT COMMENT '记录编号，自增',
   `run_id` int(0) NULL DEFAULT NULL COMMENT '车次编号，逻辑对应 vehicle_run.run_id',
+  `vehicle_serial` SMALLINT NULL COMMENT '所属车次从PLC DBW304读取的流水号',
   `round_no` int(0) NULL DEFAULT NULL COMMENT '本车第几托盘，从1开始',
   `pick_photo_path` varchar(500) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL DEFAULT NULL COMMENT '插孔照片路径（待确认11：DB200无此字段）',
   `pick_capture_x` double NULL DEFAULT NULL COMMENT '拍插孔时拍照位坐标X Real@2，清单要求下传',
@@ -155,6 +158,9 @@ CREATE TABLE `plc_db200_corner_rev`  (
   `Int1` smallint(0) NOT NULL COMMENT 'DB200 Int 144.0',
   `Int2` smallint(0) NOT NULL COMMENT 'DB200 Int 146.0',
   `Int3` smallint(0) NOT NULL COMMENT 'DB200 Int 148.0',
+  `vehicle_cycle_id` INT NULL COMMENT '本周期的vehicle_run.run_id',
+  `vehicle_serial` SMALLINT NULL COMMENT '来自PLC DBW304的车号；待编号时为空',
+  INDEX `idx_db200_vehicle`(`vehicle_cycle_id`),
   PRIMARY KEY (`id`) USING BTREE,
   UNIQUE INDEX `uq_sample_key`(`sample_key`) USING BTREE,
   INDEX `idx_received_at`(`received_at`) USING BTREE
@@ -196,6 +202,9 @@ CREATE TABLE `plc_db200_corner_send`  (
   `拍照结果坐标R` double NOT NULL COMMENT 'DB200 Real 132.0',
   `Int0` smallint(0) NOT NULL COMMENT 'DB200 Int 136.0',
   `Int1` smallint(0) NOT NULL COMMENT 'DB200 Int 138.0',
+  `vehicle_cycle_id` INT NULL COMMENT '本周期的vehicle_run.run_id',
+  `vehicle_serial` SMALLINT NULL COMMENT '来自PLC DBW304的车号；待编号时为空',
+  INDEX `idx_db200_vehicle`(`vehicle_cycle_id`),
   PRIMARY KEY (`id`) USING BTREE,
   UNIQUE INDEX `uq_sample_key`(`sample_key`) USING BTREE,
   INDEX `idx_received_at`(`received_at`) USING BTREE
@@ -230,6 +239,10 @@ CREATE TABLE `plc_db200_fork_rev`  (
   `Int1` smallint(0) NOT NULL COMMENT 'DB200 Int 44.0',
   `Int2` smallint(0) NOT NULL COMMENT 'DB200 Int 46.0',
   `Int3` smallint(0) NOT NULL COMMENT 'DB200 Int 48.0',
+  `vehicle_cycle_id` INT NULL COMMENT '本周期的vehicle_run.run_id',
+  `vehicle_serial` SMALLINT NULL COMMENT '来自PLC DBW304的车号；待编号时为空',
+  `pallet_seq` INT UNSIGNED NULL COMMENT '本车第几个叉取上升沿，从1开始',
+  INDEX `idx_db200_vehicle`(`vehicle_cycle_id`, `pallet_seq`),
   PRIMARY KEY (`id`) USING BTREE,
   UNIQUE INDEX `uq_sample_key`(`sample_key`) USING BTREE,
   INDEX `idx_received_at`(`received_at`) USING BTREE
@@ -271,6 +284,10 @@ CREATE TABLE `plc_db200_fork_send`  (
   `Int0` smallint(0) NOT NULL COMMENT 'DB200 Int 34.0',
   `Int1` smallint(0) NOT NULL COMMENT 'DB200 Int 36.0',
   `Int2` smallint(0) NOT NULL COMMENT 'DB200 Int 38.0',
+  `vehicle_cycle_id` INT NULL COMMENT '本周期的vehicle_run.run_id',
+  `vehicle_serial` SMALLINT NULL COMMENT '来自PLC DBW304的车号；待编号时为空',
+  `pallet_seq` INT UNSIGNED NULL COMMENT '本车第几个叉取上升沿，从1开始',
+  INDEX `idx_db200_vehicle`(`vehicle_cycle_id`, `pallet_seq`),
   PRIMARY KEY (`id`) USING BTREE,
   UNIQUE INDEX `uq_sample_key`(`sample_key`) USING BTREE,
   INDEX `idx_received_at`(`received_at`) USING BTREE
@@ -305,6 +322,9 @@ CREATE TABLE `plc_db200_radar_rev`  (
   `Int1` smallint(0) NOT NULL COMMENT 'DB200 Int 314.0',
   `Int2` smallint(0) NOT NULL COMMENT 'DB200 Int 316.0',
   `Int3` smallint(0) NOT NULL COMMENT 'DB200 Int 318.0',
+  `vehicle_cycle_id` INT NULL COMMENT '本周期的vehicle_run.run_id',
+  `vehicle_serial` SMALLINT NULL COMMENT '来自PLC DBW304的车号；待编号时为空',
+  INDEX `idx_db200_vehicle`(`vehicle_cycle_id`),
   PRIMARY KEY (`id`) USING BTREE,
   UNIQUE INDEX `uq_sample_key`(`sample_key`) USING BTREE,
   INDEX `idx_received_at`(`received_at`) USING BTREE
@@ -377,6 +397,9 @@ CREATE TABLE `plc_db200_radar_send`  (
   `Int0` smallint(0) NOT NULL COMMENT 'DB200 Int 304.0',
   `Int1` smallint(0) NOT NULL COMMENT 'DB200 Int 306.0',
   `Int2` smallint(0) NOT NULL COMMENT 'DB200 Int 308.0',
+  `vehicle_cycle_id` INT NULL UNIQUE COMMENT '本周期的vehicle_run.run_id',
+  `vehicle_serial` SMALLINT NULL COMMENT '来自PLC DBW304的车号；待编号时为空',
+  `radar_data_at` DATETIME(3) NULL COMMENT '本车首次观测到151.0时的雷达采集时间',
   PRIMARY KEY (`id`) USING BTREE,
   UNIQUE INDEX `uq_sample_key`(`sample_key`) USING BTREE,
   INDEX `idx_received_at`(`received_at`) USING BTREE
@@ -411,6 +434,9 @@ CREATE TABLE `plc_db200_verticality_rev`  (
   `Int1` smallint(0) NOT NULL COMMENT 'DB200 Int 94.0',
   `Int2` smallint(0) NOT NULL COMMENT 'DB200 Int 96.0',
   `Int3` smallint(0) NOT NULL COMMENT 'DB200 Int 98.0',
+  `vehicle_cycle_id` INT NULL COMMENT '本周期的vehicle_run.run_id',
+  `vehicle_serial` SMALLINT NULL COMMENT '来自PLC DBW304的车号；待编号时为空',
+  INDEX `idx_db200_vehicle`(`vehicle_cycle_id`),
   PRIMARY KEY (`id`) USING BTREE,
   UNIQUE INDEX `uq_sample_key`(`sample_key`) USING BTREE,
   INDEX `idx_received_at`(`received_at`) USING BTREE
@@ -458,10 +484,33 @@ CREATE TABLE `plc_db200_verticality_send`  (
   `Int12` smallint(0) NOT NULL COMMENT 'DB200 Int 84.0',
   `Int13` smallint(0) NOT NULL COMMENT 'DB200 Int 86.0',
   `Int14` smallint(0) NOT NULL COMMENT 'DB200 Int 88.0',
+  `vehicle_cycle_id` INT NULL COMMENT '本周期的vehicle_run.run_id',
+  `vehicle_serial` SMALLINT NULL COMMENT '来自PLC DBW304的车号；待编号时为空',
+  INDEX `idx_db200_vehicle`(`vehicle_cycle_id`),
   PRIMARY KEY (`id`) USING BTREE,
   UNIQUE INDEX `uq_sample_key`(`sample_key`) USING BTREE,
   INDEX `idx_received_at`(`received_at`) USING BTREE
 ) ENGINE = InnoDB AUTO_INCREMENT = 1975 CHARACTER SET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT = 'DB200 视觉垂直度send' ROW_FORMAT = Dynamic;
+
+-- ----------------------------
+-- Table structure for plc_db200_vehicle_state
+-- ----------------------------
+DROP TABLE IF EXISTS `plc_db200_vehicle_state`;
+CREATE TABLE `plc_db200_vehicle_state` (
+    source_hash BINARY(32) NOT NULL PRIMARY KEY,
+    active_run_id INT NULL, pending_run_id INT NULL, last_run_id INT NULL,
+    active_serial SMALLINT NULL, last_serial SMALLINT NULL,
+    photo_high BOOLEAN NOT NULL DEFAULT 0, end_high BOOLEAN NOT NULL DEFAULT 0
+) ENGINE=InnoDB COMMENT='每个PLC来源的在途车、待开始车及最近结束车';
+
+-- ----------------------------
+-- Table structure for plc_db200_vehicle_receipt
+-- ----------------------------
+DROP TABLE IF EXISTS `plc_db200_vehicle_receipt`;
+CREATE TABLE `plc_db200_vehicle_receipt` (
+    source_hash BINARY(32) NOT NULL, poll_key CHAR(36) CHARACTER SET ascii NOT NULL,
+    signals_json TEXT NOT NULL, PRIMARY KEY(source_hash,poll_key)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='采集事务重试时复用已提交结果';
 
 -- ----------------------------
 -- Table structure for radar_db200_link
@@ -470,6 +519,7 @@ DROP TABLE IF EXISTS `radar_db200_link`;
 CREATE TABLE `radar_db200_link`  (
   `link_id` int(0) NOT NULL AUTO_INCREMENT,
   `run_id` int(0) NULL DEFAULT NULL COMMENT '车次（本机侧写入时带）',
+  `vehicle_serial` SMALLINT NULL COMMENT '所属车次从PLC DBW304读取的流水号',
   `measure_id` int(0) NULL DEFAULT NULL COMMENT '本机雷达记录 radar_measure.measure_id',
   `sample_key` char(36) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL DEFAULT NULL COMMENT 'DB200 采样标识 plc_db200_radar_send.sample_key',
   `match_time` datetime(3) NULL DEFAULT NULL COMMENT '对齐到本机时钟的配对时间：本机侧=scan_time+偏移，DB侧=received_at',
@@ -490,6 +540,7 @@ DROP TABLE IF EXISTS `radar_measure`;
 CREATE TABLE `radar_measure`  (
   `measure_id` int(0) NOT NULL AUTO_INCREMENT COMMENT '记录编号，自增',
   `run_id` int(0) NULL DEFAULT NULL COMMENT '车次编号，逻辑对应 vehicle_run.run_id',
+  `vehicle_serial` SMALLINT NULL COMMENT '所属车次从PLC DBW304读取的流水号',
   `high_low_board_flag` tinyint(0) NULL DEFAULT NULL COMMENT '高低板车标志 Bool@150.1（待确认1：1是高低板还是平板）',
   `has_dunnage` int(0) NULL DEFAULT NULL COMMENT '有无垫木 Int@152，1=有 2=无',
   `has_front_baffle` int(0) NULL DEFAULT NULL COMMENT '有前挡板 Int@154，1=有 2=无',
@@ -533,6 +584,7 @@ DROP TABLE IF EXISTS `transfer_log`;
 CREATE TABLE `transfer_log`  (
   `transfer_id` int(0) NOT NULL AUTO_INCREMENT COMMENT '记录编号，自增',
   `run_id` int(0) NULL DEFAULT NULL COMMENT '车次编号，逻辑对应 vehicle_run.run_id',
+  `vehicle_serial` SMALLINT NULL COMMENT '所属车次从PLC DBW304读取的流水号',
   `pallet_id` int(0) NULL DEFAULT NULL COMMENT '托盘编号；车级数据为空',
   `group_code` varchar(30) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL DEFAULT NULL COMMENT '数据组：RADAR/VISION_CORNER/VISION_FORK/VERTICALITY',
   `payload_json` varchar(4000) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL DEFAULT NULL COMMENT '当时写进DB200 send区的值快照（待确认9：DB200是变量不是报文）',
@@ -554,6 +606,8 @@ CREATE TABLE `vehicle_run`  (
   `start_time` datetime(0) NULL DEFAULT NULL COMMENT '开始时间',
   `end_time` datetime(0) NULL DEFAULT NULL COMMENT '结束时间',
   `status` varchar(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL DEFAULT NULL COMMENT '状态：进行中/已完成/中止',
+  `vehicle_serial` SMALLINT NULL COMMENT 'PLC雷达流水号，1至30000循环',
+  `plc_endpoint` VARCHAR(2048) NULL COMMENT '由该PLC采集流程建立的车次',
   PRIMARY KEY (`run_id`) USING BTREE
 ) ENGINE = InnoDB AUTO_INCREMENT = 2 CHARACTER SET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT = '车次表：一辆车一条' ROW_FORMAT = Dynamic;
 
@@ -564,6 +618,7 @@ DROP TABLE IF EXISTS `verticality_check`;
 CREATE TABLE `verticality_check`  (
   `check_id` int(0) NOT NULL AUTO_INCREMENT COMMENT '记录编号，自增',
   `run_id` int(0) NULL DEFAULT NULL COMMENT '车次编号，逻辑对应 vehicle_run.run_id',
+  `vehicle_serial` SMALLINT NULL COMMENT '所属车次从PLC DBW304读取的流水号',
   `pallet_id` int(0) NULL DEFAULT NULL COMMENT '托盘编号（待确认8：这组是车级还是托盘级）',
   `center_deflect_0` int(0) NULL DEFAULT NULL COMMENT '中心点偏转0：上下两拖丝包前后偏差mm DInt@52，上层右超出下层为正',
   `center_deflect_1` int(0) NULL DEFAULT NULL COMMENT '中心点偏转1：上下两拖丝包左右偏差mm DInt@56，上层比下层远离相机为正',
