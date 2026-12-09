@@ -411,6 +411,11 @@ class MainWindow(QMainWindow):
             "车次", "测量ID", "扫描时间(工控机)", "DB采样标识", "DB接收时间(本机)", "残差(s)",
         ])
         transfer_l.addWidget(self.tb_radar_link, 1)
+        transfer_l.addWidget(QLabel("雷达角点对比（本机算法 ↔ DB200 现场坐标，平板4点/高低板8点，偏差现算不入库）"))
+        self.tb_radar_compare = self._make_table([
+            "车次", "测量ID", "角点", "本机XYZ(mm)", "现场XYZ(mm)", "偏差XYZ(mm)", "偏差模长",
+        ])
+        transfer_l.addWidget(self.tb_radar_compare, 1)
         self.center_overlay.addWidget(transfer_page)
 
         self.center_overlay.hide()
@@ -1781,6 +1786,24 @@ class MainWindow(QMainWindow):
             ] for link in links])
         except Exception as exc:
             self._log(f'[雷达对应] 刷新表格失败：{exc}')
+
+        # 雷达角点本机 vs DB200 现场（偏差现算，不入库）
+        try:
+            radar_cmps = self.db.fetch("radar_db200_compare", order="compare_id DESC", limit=120)
+            rows = []
+            for c in radar_cmps:
+                our = [c.get("our_x"), c.get("our_y"), c.get("our_z")]
+                site = [c.get("site_x"), c.get("site_y"), c.get("site_z")]
+                diff, norm = None, None
+                if all(v is not None for v in our + site):
+                    diff = [round(our[i] - site[i], 3) for i in range(3)]
+                    norm = round(sum(x * x for x in diff) ** 0.5, 3)
+                rows.append([c.get("run_id"), c.get("measure_id"),
+                             f'P{c.get("corner_no")}' if c.get("corner_no") else "---",
+                             our, site, diff, norm])
+            self._fill_table(self.tb_radar_compare, rows)
+        except Exception as exc:
+            self._log(f'[雷达角点对比] 刷新表格失败：{exc}')
 
         # DB200 状态
         rows, history = self.db200.snapshot()

@@ -75,6 +75,11 @@ TABLES = {
         "link_id", "run_id", "measure_id", "sample_key", "match_time",
         "scan_time", "db_received_at", "time_gap_s",
     },
+    "radar_db200_compare": {
+        "compare_id", "run_id", "measure_id", "sample_key", "corner_no",
+        "match_time", "scan_time", "point_cloud_path",
+        "our_x", "our_y", "our_z", "site_x", "site_y", "site_z",
+    },
 }
 
 DATETIME_COLUMNS = {
@@ -86,6 +91,7 @@ DATETIME_COLUMNS = {
     "transfer_log": {"sent_at"},
     "mech_db200_compare": {"match_time"},
     "radar_db200_link": {"match_time", "scan_time", "db_received_at"},
+    "radar_db200_compare": {"match_time", "scan_time"},
 }
 
 CREATE_SQL = {
@@ -240,6 +246,28 @@ CREATE_SQL = {
           KEY `idx_radar_link_time` (`match_time`)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
         COMMENT='雷达本机扫描与DB200现场雷达数据对应关系：一车一条'
+    """,
+    "radar_db200_compare": """
+        CREATE TABLE IF NOT EXISTS `radar_db200_compare` (
+          `compare_id` INT NOT NULL AUTO_INCREMENT,
+          `run_id` INT NULL COMMENT '车次',
+          `measure_id` INT NULL COMMENT '本机radar_measure测量记录',
+          `sample_key` CHAR(36) CHARACTER SET ascii NULL COMMENT 'DB200雷达采集批次',
+          `corner_no` TINYINT NULL COMMENT '角点序号1~8，与PLC坐标Xn/Yn/Zn对齐',
+          `match_time` DATETIME(3) NULL COMMENT 'DB200信号的received_at（本机钟）',
+          `scan_time` DATETIME NULL COMMENT 'ITL文件名解析的雷达工控机扫描时间',
+          `point_cloud_path` VARCHAR(500) NULL COMMENT '本次计算用的点云文件',
+          `our_x` DOUBLE NULL COMMENT '本机算法角点X(mm)',
+          `our_y` DOUBLE NULL COMMENT '本机算法角点Y(mm)',
+          `our_z` DOUBLE NULL COMMENT '本机算法角点Z(mm)',
+          `site_x` DOUBLE NULL COMMENT 'DB200现场角点X(mm，坐标Xn)',
+          `site_y` DOUBLE NULL COMMENT 'DB200现场角点Y(mm，坐标Yn)',
+          `site_z` DOUBLE NULL COMMENT 'DB200现场角点Z(mm，坐标Zn)',
+          PRIMARY KEY (`compare_id`),
+          UNIQUE KEY `uq_radar_cmp` (`sample_key`, `corner_no`),
+          KEY `idx_radar_cmp_run` (`run_id`)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+        COMMENT='雷达本机角点与DB200现场角点比对：一个角点一条，平板4条/高低板8条'
     """,
 }
 

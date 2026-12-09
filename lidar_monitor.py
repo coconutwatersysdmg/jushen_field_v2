@@ -457,6 +457,16 @@ class LidarMonitor(QObject):
             self.monitorLog.emit(f"[雷达] 信号 {key[:8]} 与测量 {result['lidar_measure_id']} 已绑定")
         elif stats.get('error'):
             self.monitorLog.emit(f"[雷达] 对应关系写入失败：{stats['error']}")
+        # 同一信号：把本机角点与 DB200 现场角点逐条写入对比表（平板4条/高低板8条）
+        try:
+            from services.radar_db200_compare import bind as bind_compare
+            cmp_stats = bind_compare(self.db, sample_key=key)
+            if cmp_stats.get('inserted'):
+                self.monitorLog.emit(f"[雷达] 角点对比已写入 {cmp_stats['inserted']} 条")
+            elif cmp_stats.get('error'):
+                self.monitorLog.emit(f"[雷达] 角点对比未写入：{cmp_stats['error']}")
+        except Exception as exc:
+            self.monitorLog.emit(f'[雷达] 角点对比异常：{type(exc).__name__}: {exc}')
         self._pump_radar_signals()
 
     # ------------------------------------------------------------------ 落库
