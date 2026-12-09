@@ -464,8 +464,9 @@ class NativeLayoutTests(unittest.TestCase):
         self.assertFalse(hasattr(workspace,'tabs'))
         self.assertEqual(table.columnCount(),3)
         self.assertEqual(table.item(0,1).text(),'第 1 排 · 左侧')
-        self.assertEqual(table.cellWidget(1,1).display_values,('10','20','30','40'))
-        self.assertEqual(table.cellWidget(2,2).display_values,('1','2','3'))
+        self.assertEqual(table.cellWidget(1,1).display_values,('---',)*4)
+        self.assertEqual(table.cellWidget(2,2).display_values,('---',)*3)
+        self.assertEqual(table.item(6,2).text(), '待匹配')
         self.assertEqual(table.cellWidget(2,1).display_values[0],'---')  # Unsigned legacy XYZ is not a current algorithm result.
         window.center_tab_bar.setCurrentIndex(4)
         table=window.tb_monitor_compare
@@ -478,7 +479,7 @@ class NativeLayoutTests(unittest.TestCase):
         window.center_tab_bar.setCurrentIndex(3)
         table=window.tb_pick_compare
         self.assertEqual(table.columnCount(),3)
-        self.assertEqual(table.cellWidget(2,2).display_values,('1','2','3'))
+        self.assertEqual(table.cellWidget(2,2).display_values,('---',)*3)
 
     def test_mech_intake_uses_explicit_phase_even_when_camera_filename_is_reused(self):
         with TemporaryDirectory() as folder:
@@ -511,22 +512,44 @@ class NativeLayoutTests(unittest.TestCase):
         window.center_tab_bar.setCurrentIndex(5)
         self.assertIs(window.comparison_stack.currentWidget(),window.tb_transfer_compare)
 
-    def test_all_twenty_four_positions_keep_separate_photo_poses_and_xyz_results(self):
+    @patch('ui.image_signature', return_value='bound-image')
+    @patch('services.mech_db200_compare.lookup_photo_signal')
+    def test_all_twenty_four_positions_keep_separate_photo_poses_and_xyz_results(self, lookup, _signature):
+        def lookup_fixture(db, *, photo_path, pallet_id):
+            self.assertEqual(Path(photo_path), Path(f'pick-{pallet_id}.jpg').resolve())
+            if pallet_id == 24:
+                return None
+            capture = dict(zip(('拍照位坐标' + a for a in 'XYZR'),
+                               (pallet_id + 70, pallet_id + 71, pallet_id + 72, -pallet_id - 0.5)))
+            result = {f'拍照结果坐标{a}': pallet_id + 30 + i for i, a in enumerate('XYZ')}
+            if pallet_id == 13:
+                result['拍照结果坐标Z'] = None
+            return {**capture, **result, 'id': 2371 + pallet_id, 'received_at': '2026-12-09 07:30:00'}
+        lookup.side_effect = lookup_fixture
         self.db.tables['pallet_task']=[dict(pallet_id=n,run_id=42,round_no=n,
             pick_photo_path=f'pick-{n}.jpg',place_photo_path=f'place-{n}.jpg',
             pick_capture_x=n,pick_capture_y=n+1,pick_capture_z=n+2,pick_capture_r=n+3,
             place_capture_x=n+100,place_capture_y=n+101,place_capture_z=n+102,place_capture_r=n+103,
             pick_site_xyzr_json=json.dumps([n+10,n+11,n+12]),
             pick_result_x=n+20,pick_result_y=n+21,pick_result_z=n+22) for n in range(1,25)]
+        self.db.tables['pallet_task'][0].update(pick_image_signature='bound-image',
+                                                pick_algorithm_image_signature='bound-image')
         window=self.window();window.center_tab_bar.setCurrentIndex(3);view=window.camera_workspace.mech
         self.assertEqual(len(view.pages['pick'].row_labels),12)
         self.assertEqual(len(view.pages['place'].row_labels),12)
         for n in range(1,25):
             view.set_phase('pick');view.select_round(n)
             table=window.tb_pick_compare
-            self.assertEqual(table.cellWidget(1,1).display_values,tuple(str(n+i) for i in range(4)))
-            self.assertEqual(table.cellWidget(2,1).display_values,('---',)*3)  # These virtual file names have no bound model result.
-            self.assertEqual(table.cellWidget(2,2).display_values,tuple(str(n+10+i) for i in range(3)))
+            expected_capture = ('---',)*4 if n == 24 else tuple(map(str, (n+70,n+71,n+72,-n-.5)))
+            self.assertEqual(table.cellWidget(1,1).display_values,expected_capture)
+            self.assertEqual(table.cellWidget(2,1).display_values,('21','22','23') if n == 1 else ('---',)*3)
+            expected_result = ['---']*3 if n == 24 else [str(n+30+i) for i in range(3)]
+            if n == 13:
+                expected_result[2] = '---'
+            self.assertEqual(table.cellWidget(2,2).display_values,tuple(expected_result))
+            if n == 1:
+                self.assertEqual(table.item(6,2).text(), 'PLC 叉取 #2372')
+                self.assertIn('plc_db200_fork_send', table.item(6,2).toolTip())
             self.assertEqual(table.item(3,1).text(),f'pick-{n}.jpg')
             view.set_phase('place')
             self.assertEqual(window.tb_monitor_compare.cellWidget(1,1).display_values,tuple(str(n+100+i) for i in range(4)))

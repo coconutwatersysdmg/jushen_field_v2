@@ -207,7 +207,9 @@ CREATE_SQL = {
           `run_id` INT NULL COMMENT '车次',
           `pallet_id` INT NULL COMMENT '托盘',
           `photo_path` VARCHAR(500) NULL COMMENT '本次计算用的照片',
-          `match_time` DATETIME(3) NULL COMMENT 'DB200信号的received_at（本机钟），同时作为配对去重键',
+          `match_time` DATETIME(3) NULL COMMENT '配对的叉取上升沿被本机采集的时间',
+          `plc_sample_key` CHAR(36) CHARACTER SET ascii NULL UNIQUE COMMENT 'plc_db200_fork_send.sample_key',
+          `plc_photo_hash` CHAR(64) CHARACTER SET ascii NULL UNIQUE COMMENT '规范化照片完整路径的SHA-256',
           `our_x` DOUBLE NULL COMMENT '本机算的插取点X(mm)',
           `our_y` DOUBLE NULL COMMENT '本机算的插取点Y(mm)',
           `our_z` DOUBLE NULL COMMENT '本机算的插取点Z(mm)',
@@ -301,6 +303,8 @@ EXTENSION_COLUMNS = {
         "step_code": "VARCHAR(30) NULL DEFAULT NULL COMMENT '对应流程图步骤'",
     },
     "mech_db200_compare": {
+        "plc_sample_key": "CHAR(36) CHARACTER SET ascii NULL UNIQUE COMMENT 'plc_db200_fork_send.sample_key'",
+        "plc_photo_hash": "CHAR(64) CHARACTER SET ascii NULL UNIQUE COMMENT '规范化照片完整路径的SHA-256'",
         "our_capture_x": "DOUBLE NULL COMMENT '本机拍照位X(mm，flange_pose换算)'",
         "our_capture_y": "DOUBLE NULL COMMENT '本机拍照位Y(mm，flange_pose换算)'",
         "our_capture_z": "DOUBLE NULL COMMENT '本机拍照位Z(mm，flange_pose换算)'",
@@ -518,6 +522,9 @@ class Database:
                 for column, definition in columns.items():
                     if column not in existing:
                         self._run_sql(f"ALTER TABLE `{table}` ADD COLUMN `{column}` {definition}")
+                if table == "mech_db200_compare" and "plc_sample_key" not in existing:
+                    self._run_sql("ALTER TABLE `mech_db200_compare` MODIFY COLUMN `match_time` "
+                                  "DATETIME(3) NULL COMMENT '配对的叉取上升沿被本机采集的时间'")
 
             # 旧版曾把现场的 16 位拍照位编号建为 BOOLEAN（MySQL TINYINT）。
             corner_table = TABLE_BY_AREA["视觉角点send"]

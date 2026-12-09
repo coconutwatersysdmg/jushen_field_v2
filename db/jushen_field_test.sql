@@ -62,13 +62,21 @@ CREATE TABLE `mech_db200_compare`  (
   `run_id` int(0) NULL DEFAULT NULL COMMENT '车次',
   `pallet_id` int(0) NULL DEFAULT NULL COMMENT '托盘',
   `photo_path` varchar(500) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL DEFAULT NULL COMMENT '本次计算用的照片',
-  `match_time` datetime(3) NULL DEFAULT NULL COMMENT '对齐到本机时钟的匹配时间：本机侧=照片工控机时间+偏移，DB侧=received_at',
+  `match_time` datetime(3) NULL DEFAULT NULL COMMENT '配对的叉取上升沿被本机采集的时间',
+  `plc_sample_key` char(36) CHARACTER SET ascii NULL UNIQUE COMMENT 'plc_db200_fork_send.sample_key',
+  `plc_photo_hash` char(64) CHARACTER SET ascii NULL UNIQUE COMMENT '规范化照片完整路径的SHA-256',
   `our_x` double NULL DEFAULT NULL COMMENT '本机算的插取点X(mm)',
   `our_y` double NULL DEFAULT NULL COMMENT '本机算的插取点Y(mm)',
   `our_z` double NULL DEFAULT NULL COMMENT '本机算的插取点Z(mm)',
   `site_x` double NULL DEFAULT NULL COMMENT 'DB200拍照结果坐标X(插取点,mm)',
   `site_y` double NULL DEFAULT NULL COMMENT 'DB200拍照结果坐标Y(插取点,mm)',
   `site_z` double NULL DEFAULT NULL COMMENT 'DB200拍照结果坐标Z(插取点,mm)',
+  `our_capture_x` double NULL COMMENT '本机拍照位X(mm，flange_pose换算)',
+  `our_capture_y` double NULL COMMENT '本机拍照位Y(mm，flange_pose换算)',
+  `our_capture_z` double NULL COMMENT '本机拍照位Z(mm，flange_pose换算)',
+  `site_capture_x` double NULL COMMENT 'DB200拍照位坐标X(mm)',
+  `site_capture_y` double NULL COMMENT 'DB200拍照位坐标Y(mm)',
+  `site_capture_z` double NULL COMMENT 'DB200拍照位坐标Z(mm)',
   PRIMARY KEY (`compare_id`) USING BTREE,
   INDEX `idx_cmp_run`(`run_id`) USING BTREE,
   INDEX `idx_cmp_time`(`match_time`) USING BTREE
@@ -266,7 +274,7 @@ CREATE TABLE `plc_db200_fork_send`  (
   PRIMARY KEY (`id`) USING BTREE,
   UNIQUE INDEX `uq_sample_key`(`sample_key`) USING BTREE,
   INDEX `idx_received_at`(`received_at`) USING BTREE
-) ENGINE = InnoDB AUTO_INCREMENT = 2354 CHARACTER SET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT = 'DB200 视觉引导叉取send' ROW_FORMAT = Dynamic;
+) ENGINE = InnoDB AUTO_INCREMENT = 1 CHARACTER SET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT = 'DB200 视觉引导叉取send' ROW_FORMAT = Dynamic;
 
 -- ----------------------------
 -- Table structure for plc_db200_radar_rev

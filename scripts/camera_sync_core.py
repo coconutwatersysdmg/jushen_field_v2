@@ -260,7 +260,7 @@ def pull_latest_group(*, host: str, user: str, password: str, source: str,
     """信号触发的单次拉取：只取最新一组完整梅卡照片，拷完打印 GROUP_READY。
 
     一组 = 同一个时间戳的 rgb / depth / flange_pose / property 四个文件。
-    已经在本地的时间戳不重复拉；没有新的完整组时打印 NO_NEW_GROUP。
+    只检查工控机当前最新的拍摄。完整组不重复拉，缺件可重试，不回退去取历史照片。
     EyeInHand 标定文件是固定的，本地缺才补拷，不参与"最新"判定。
     """
     root = Path(source)
@@ -275,14 +275,17 @@ def pull_latest_group(*, host: str, user: str, password: str, source: str,
 
     files = _all_files(root)
     local = _all_files(dest) if dest.is_dir() else []
-    have = {m.group(1) for p in local for m in (RGB_STAMP.fullmatch(p.name),) if m}
+    latest_local = max((m.group(1) for p in local for m in (RGB_STAMP.fullmatch(p.name),) if m),
+                       default='')
     rgbs = sorted(((m.group(1), p) for p in files
                    for m in (RGB_STAMP.fullmatch(p.name),) if m), key=lambda item: item[0])
-    target = next(((stamp, path) for stamp, path in reversed(rgbs) if stamp not in have), None)
-    if target is None:
+    if not rgbs or rgbs[-1][0] < latest_local:
         log("NO_NEW_GROUP：工控机上没有本地尚未拉取的新照片组")
         return
-    stamp, rgb = target
+    stamp, rgb = rgbs[-1]
+    if len(rgbs) > 1 and rgbs[-2][0] == stamp:
+        log(f"NO_NEW_GROUP：{stamp} 对应多个 RGB 文件，无法确定本次照片")
+        return
     color_dir = rgb.parent
     serial = color_dir.name[:-6] if color_dir.name.endswith('-color') else ''
     bundle_root = color_dir.parent
@@ -295,11 +298,14 @@ def pull_latest_group(*, host: str, user: str, password: str, source: str,
     depth = siblings(f'depth_image_{stamp}', ('.png', '.tiff', '.tif'))
     pose = siblings(f'flange_pose_{stamp}', ('.json',))
     prop = siblings(f'property_{stamp}', ('.json',))
-    if not depth or not pose or not prop:
-        log(f"NO_NEW_GROUP：{stamp} 四件套不齐"
+    if (len(depth), len(pose), len(prop)) != (1, 1, 1):
+        log(f"NO_NEW_GROUP：{stamp} 缺件或存在重名配套文件"
             f"（depth={len(depth)} pose={len(pose)} property={len(prop)}）")
         return
     group = [rgb, depth[0], pose[0], prop[0]]
+    if all((dest / p.relative_to(root)).is_file() for p in group):
+        log(f"NO_NEW_GROUP：最新照片组 {stamp} 已在本地")
+        return
     calibration = [p for p in files if 'EyeInHand' in p.parent.name
                    and p.suffix.lower() in ('.json', '.txt')]
     if serial:
