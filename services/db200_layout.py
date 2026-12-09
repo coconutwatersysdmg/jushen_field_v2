@@ -49,6 +49,18 @@ RADAR_GEOMETRY_FIELDS = (
 )
 _RADAR_DINT_NAMES = (*RADAR_GEOMETRY_FIELDS, "人工补偿AxE1", "人工补偿AxE2", "人工补偿Ay")
 
+# Preserve the raw columns of existing DB200 archives. The field installation
+# assigned names to these previously reserved members without moving them.
+RADAR_SEND = "雷达数据send"
+RADAR_PHOTO_FLAG = "Bool8"      # DB200.DBX151.0
+VEHICLE_END_FLAG = "Bool9"      # DB200.DBX151.1
+RADAR_SERIAL_WORD = "Int0"      # DB200.DBW304, signed Int
+RADAR_SYMBOL_ALIASES = {
+    RADAR_PHOTO_FLAG: ("雷达拍照完成标志", "雷达拍照完毕标志"),
+    VEHICLE_END_FLAG: ("整车完毕标志", "整车完成标志", "整车结束标志"),
+    RADAR_SERIAL_WORD: ("雷达流水号",),
+}
+
 # 顺序对应 TIA 输出的四页 DB 布局，各结构内名称独立。
 AREAS: dict[str, tuple[Field, ...]] = {
     "视觉引导叉取send": (

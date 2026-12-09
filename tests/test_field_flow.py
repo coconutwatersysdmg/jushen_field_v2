@@ -1,8 +1,10 @@
 import json
-import threading
+import os
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+from uuid import uuid4
 
 from flow import FlowEngine
 
@@ -21,23 +23,22 @@ class FieldFlowTests(unittest.TestCase):
         self.assertEqual(row["parse_status"], "仅本地记录")
 
     def test_waits_for_completed_result_in_exact_workflow(self):
-        calls=[];stop=threading.Event()
+        calls=[]
         def fetch(table,**kw):
             calls.append((table,kw))
             if len(calls)==1:return [dict(run_id=7,processing_status='running')]
             return [dict(run_id=7,processing_status='completed',measure_id=19)]
-        owner=SimpleNamespace(db=SimpleNamespace(fetch=fetch),_gate=lambda: not stop.is_set(),stop_event=stop)
-        result=FlowEngine._wait_record(owner,'radar_measure','run_id=%s',(7,),
+        engine=FlowEngine(SimpleNamespace(fetch=fetch),SimpleNamespace())
+        result=engine._wait_record('radar_measure','run_id=%s',(7,),
             lambda row:row.get('processing_status')=='completed')
         self.assertEqual(result['measure_id'],19)
         self.assertEqual(calls[0][1]['params'],(7,))
         self.assertEqual(len(calls),2)
 
     def test_stopping_wait_does_not_create_or_complete_records(self):
-        stop=threading.Event()
-        def fetch(*args,**kwargs):stop.set();return []
-        owner=SimpleNamespace(db=SimpleNamespace(fetch=fetch),_gate=lambda:not stop.is_set(),stop_event=stop)
-        self.assertIsNone(FlowEngine._wait_record(owner,'pallet_task','run_id=%s AND round_no=%s',(7,3),lambda row:True))
+        def fetch(*args,**kwargs):engine.stop_event.set();return []
+        engine=FlowEngine(SimpleNamespace(fetch=fetch),SimpleNamespace())
+        self.assertIsNone(engine._wait_record('pallet_task','run_id=%s AND round_no=%s',(7,3),lambda row:True))
 
     def test_empty_input_stays_waiting_and_marks_stop_instead_of_complete(self):
         calls=[];db=SimpleNamespace()
@@ -82,6 +83,77 @@ class FieldFlowTests(unittest.TestCase):
                          result_x=3,result_y=4,result_z=5)]
         db.fetch=fetch
         with self.assertRaises(InterruptedError):engine._wait_corner_result(7,2)
+
+
+    def test_finished_local_steps_leave_field_cycle_open(self):
+        from db200 import FieldDB200
+        db = Mock()
+        engine = FlowEngine(db, FieldDB200(db, endpoint='127.0.0.1', protocol='s7'))
+        db.fetch.return_value = [{'run_id': 37}]
+        with patch.object(engine, '_process_vehicle') as process:
+            engine._run('平板', 4, 1, 1)
+        process.assert_called_once_with(37, 1, 4, 1)
+        db.insert.assert_not_called()
+        db.update.assert_called_once_with('vehicle_run', 'run_id', 37, {'vehicle_type': '平板'})
+
+
+@unittest.skipUnless(os.getenv('DB200_TEST_MYSQL') == '1', 'Opt-in local MySQL test')
+class FieldCycleFlowTests(unittest.TestCase):
+    def test_start_waits_for_own_plc_cycle_and_advances_when_plc_ends_it(self):
+        from datetime import datetime
+        from db200 import FieldDB200
+        from storage import Database
+        from test_db200_storage import FORK, RADAR, create_test_schema, sample
+
+        db = Database(database=create_test_schema(self.addCleanup))
+        self.addCleanup(db.close)
+        receiver = FieldDB200(db, endpoint='127.0.0.1', protocol='s7')
+        engine = FlowEngine(db, receiver)
+        def save(control, *areas):
+            raw = {**sample(RADAR), 'Int0': control[2], 'Bool8': control[0], 'Bool9': control[1]}
+            db.save_db200_vehicle_poll(
+                {a: sample(a) for a in areas}, receiver.endpoint, datetime.now(), str(uuid4()),
+                radar_control=control, radar_snapshot={RADAR: raw},
+            )
+        def wait_for(predicate):
+            deadline = time.monotonic() + 4
+            while not predicate():
+                self.assertLess(time.monotonic(), deadline, 'field workflow did not advance')
+                time.sleep(.02)
+        def stop_engine():
+            if engine.running:
+                engine.stop()
+            engine._thread.join(4)
+            self.assertFalse(engine._thread.is_alive())
+
+        db.insert('vehicle_run', {'plc_endpoint': 'another PLC', 'status': '进行中'})
+        self.assertTrue(engine.start('平板', 4, 1, 2))
+        self.addCleanup(stop_engine)
+        wait_for(lambda: engine.step_status['S1'] == '等待' and engine.step_detail['S1'])
+        self.assertIsNone(engine.current_run_id)
+        self.assertEqual(len(db.fetch('vehicle_run')), 1)
+
+        save((False, False, 0), FORK)
+        first, = db.fetch('vehicle_run', where='plc_endpoint=%s', params=(receiver.endpoint,))
+        wait_for(lambda: engine.current_run_id == first['run_id'])
+        db.insert('radar_measure', {'run_id': first['run_id'], 'corners_json': '[[1,2,3]]',
+                                    'processing_status': 'completed'})
+        wait_for(lambda: db.fetch('transfer_log'))
+        initial, = db.fetch('transfer_log')
+        self.assertEqual(initial['run_id'], first['run_id'])
+        self.assertIsNone(initial['vehicle_serial'])
+        save((True, False, 40))
+        logged, = db.fetch('transfer_log')
+        self.assertEqual(logged['vehicle_serial'], 40)
+        save((True, True, 40))
+        save((True, False, 41))
+        second, = db.fetch('vehicle_run', where='vehicle_serial=%s', params=(41,))
+        wait_for(lambda: engine.current_run_id == second['run_id'])
+        stop_engine()
+        stopped, = db.fetch('vehicle_run', where='run_id=%s', params=(second['run_id'],))
+        self.assertIsNone(stopped['end_time'])
+        self.assertEqual(stopped['status'], '进行中')
+        self.assertEqual(len(db.fetch('vehicle_run')), 3)
 
 
 if __name__=='__main__':unittest.main()

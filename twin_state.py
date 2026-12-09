@@ -55,19 +55,21 @@ def build_state(db: Database, engine=None) -> dict[str, Any]:
     state = _template()
     state["updated_at"] = now_text()
 
-    run = db.fetch("vehicle_run", order="run_id DESC", limit=1)
-    radar = db.fetch("radar_measure", order="measure_id DESC", limit=1)
+    active_run = getattr(engine, "current_run_id", None)
+    run = (db.fetch("vehicle_run", where="run_id=%s", params=(active_run,), limit=1)
+           if active_run is not None else db.fetch("vehicle_run", order="run_id DESC", limit=1))
+    run_row = run[0] if run else {}
+    current_run = active_run if active_run is not None else run_row.get("run_id")
+    radar = (db.fetch("radar_measure", where="run_id=%s", params=(current_run,),
+                      order="measure_id DESC", limit=1) if current_run is not None else [])
     hiks = db.fetch("hik_photo", order="photo_id")
     pallets = db.fetch("pallet_task", order="pallet_id")
-    run_row = run[0] if run else {}
     radar_row = radar[0] if radar else {}
 
     status = getattr(engine, "step_status", {}) or {}
     # 会话是否真的跑过流程。没跑过时（刚打开界面/清空后）货物一律待装区，
     # 不能拿 MySQL 里的历史 finished_at 直接把货画到车上。
     has_session_activity = any(v != "等待" for v in status.values())
-    active_run = getattr(engine, "current_run_id", None)
-    current_run = active_run if active_run is not None else run_row.get("run_id")
     running_steps = [k for k, v in status.items() if v == "进行中"]
     current_step = running_steps[-1] if running_steps else ""
 
@@ -150,6 +152,7 @@ def build_state(db: Database, engine=None) -> dict[str, Any]:
     state["phase"] = current_step or ("IDLE" if not getattr(engine, "running", False) else "RUNNING")
     state["meta"] = {
         "run_id": current_run,
+        "vehicle_serial": run_row.get("vehicle_serial"),
         "vehicle_type": run_row.get("vehicle_type", ""),
         "step": current_step,
         "hik_corner_count": len([h for h in hiks if h.get("run_id") == current_run]),

@@ -8,7 +8,7 @@ try:
 except ImportError:  # 现场统一走 S7，OPC UA 仅为可选通道，未装依赖时跳过
     Client = Server = ua = None
 
-from services.db200_layout import AREAS, DB_NAME
+from services.db200_layout import AREAS, DB_NAME, RADAR_SEND, RADAR_SYMBOL_ALIASES
 
 try:
     from services.db200_opcua import read_areas, resolve_nodes
@@ -38,7 +38,9 @@ class Db200OpcUaTests(unittest.IsolatedAsyncioTestCase):
             branch = await block.add_object(data_ns, name)
             for field in fields:
                 vartype, value = examples[field.plc_type]
-                await branch.add_variable(data_ns, f" {field.name} ", value, vartype)
+                symbol = (RADAR_SYMBOL_ALIASES.get(field.name, (field.name,))[0]
+                          if name == RADAR_SEND else field.name)
+                await branch.add_variable(data_ns, f" {symbol} ", value, vartype)
 
         async with server:
             async with Client(f"opc.tcp://127.0.0.1:{server.bserver.port}/db200") as client:

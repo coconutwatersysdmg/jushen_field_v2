@@ -20,7 +20,9 @@ import pymysql.cursors
 
 from config import (MYSQL_DATABASE, MYSQL_HOST, MYSQL_PASSWORD,
                     MYSQL_PORT, MYSQL_USER)
-from services.db200_layout import AREAS, TABLE_BY_AREA
+from services.db200_layout import AREAS, RADAR_PHOTO_FLAG, RADAR_SERIAL_WORD, TABLE_BY_AREA, VEHICLE_END_FLAG
+from services.vehicle_serial import RUN_TABLES, SERIAL_FOR_RUN
+from services import db200_vehicle_storage
 
 
 def now_text() -> str:
@@ -244,6 +246,10 @@ CREATE_SQL = {
 }
 
 EXTENSION_COLUMNS = {
+    "vehicle_run": {
+        "vehicle_serial": "SMALLINT NULL COMMENT 'PLC雷达流水号，1至30000循环'",
+        "plc_endpoint": "VARCHAR(2048) NULL COMMENT '由该PLC采集流程建立的车次'",
+    },
     "hik_photo": {
         "capture_meta_json": "LONGTEXT NULL",
         "capture_image_signature": "CHAR(64) NULL",
@@ -309,6 +315,11 @@ EXTENSION_COLUMNS = {
     },
 }
 
+for _table in RUN_TABLES:
+    EXTENSION_COLUMNS.setdefault(_table, {})["vehicle_serial"] = (
+        "SMALLINT NULL COMMENT '所属车次从PLC DBW304读取的流水号'"
+    )
+
 for _table, _columns in EXTENSION_COLUMNS.items():
     TABLES[_table].update(_columns)
 
@@ -334,14 +345,27 @@ CREATE_SQL["plc_db200_result_receipt"] = """
         PRIMARY KEY (`source_group`, `sample_key`)
     ) ENGINE=InnoDB COMMENT='采样重试时复用原归档决定'
 """
+CREATE_SQL["plc_db200_vehicle_state"] = db200_vehicle_storage.STATE_DDL
+CREATE_SQL["plc_db200_vehicle_receipt"] = db200_vehicle_storage.RECEIPT_DDL
 
 for _area, _fields in AREAS.items():
     _table = TABLE_BY_AREA[_area]
+    _radar = _area == "雷达数据send"
     _definitions = ",\n".join(
         f"`{field.name}` {_PLC_SQL_TYPES[field.plc_type]} NOT NULL "
         f"COMMENT 'DB200 {field.plc_type} {field.offset}'"
         for field in _fields
     )
+    _metadata = {
+        "vehicle_cycle_id": "INT NULL" + (" UNIQUE" if _radar else "") + " COMMENT '本周期的vehicle_run.run_id'",
+        "vehicle_serial": "SMALLINT NULL COMMENT '来自PLC DBW304的车号；待编号时为空'",
+    }
+    if _area.startswith("视觉引导叉取"):
+        _metadata["pallet_seq"] = "INT UNSIGNED NULL COMMENT '本车第几个叉取上升沿，从1开始'"
+    if _radar:
+        _metadata["radar_data_at"] = "DATETIME(3) NULL COMMENT '本车首次观测到151.0时的雷达采集时间'"
+    EXTENSION_COLUMNS[_table] = _metadata
+    _meta_definitions = ",\n".join(f"`{col}` {spec}" for col, spec in _metadata.items())
     CREATE_SQL[_table] = f"""
         CREATE TABLE IF NOT EXISTS `{_table}` (
           `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
@@ -349,11 +373,12 @@ for _area, _fields in AREAS.items():
           `endpoint` VARCHAR(2048) NOT NULL COMMENT '采集来源的 PLC 连接地址',
           `received_at` DATETIME(3) NOT NULL COMMENT '本机采集时间',
           {_definitions},
+          {_meta_definitions},
           PRIMARY KEY (`id`), UNIQUE KEY `uq_sample_key` (`sample_key`),
           KEY `idx_received_at` (`received_at`)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='DB200 {_area}'
     """
-    TABLES[_table] = {"id", "sample_key", "endpoint", "received_at", *(f.name for f in _fields)}
+    TABLES[_table] = {"id", "sample_key", "endpoint", "received_at", *(f.name for f in _fields), *_metadata}
     DATETIME_COLUMNS[_table] = {"received_at"}
     _columns = ["sample_key", "endpoint", "received_at", *(field.name for field in _fields)]
     _PLC_INSERT_SQL[_area] = (
@@ -521,6 +546,20 @@ class Database:
                     self._run_sql("ALTER TABLE `mech_db200_compare` MODIFY COLUMN `match_time` "
                                   "DATETIME(3) NULL COMMENT '配对的叉取上升沿被本机采集的时间'")
 
+            for table in RUN_TABLES:
+                self._run_sql(f"UPDATE `{table}` AS t JOIN vehicle_run AS v ON v.run_id=t.run_id "
+                              "SET t.vehicle_serial=v.vehicle_serial "
+                              "WHERE t.vehicle_serial IS NULL AND v.vehicle_serial IS NOT NULL")
+
+            for area, table in TABLE_BY_AREA.items():
+                if area == "雷达数据send":
+                    continue  # UNIQUE vehicle_cycle_id already indexes the radar record.
+                indexes = self._run_sql(f"SHOW INDEX FROM `{table}` WHERE Key_name='idx_db200_vehicle'",
+                                        fetch=True)
+                if not indexes:
+                    columns = "vehicle_cycle_id,pallet_seq" if area.startswith("视觉引导叉取") else "vehicle_cycle_id"
+                    self._run_sql(f"ALTER TABLE `{table}` ADD INDEX idx_db200_vehicle ({columns})")
+
             # 旧版曾把现场的 16 位拍照位编号建为 BOOLEAN（MySQL TINYINT）。
             corner_table = TABLE_BY_AREA["视觉角点send"]
             legacy_column = self._run_sql(
@@ -570,10 +609,17 @@ class Database:
         self._check_columns(table, values)
         if not values:
             raise ValueError("insert 不能为空")
+        if table in RUN_TABLES and "vehicle_serial" in values:
+            raise ValueError("业务记录的车号由所属 run_id 自动关联")
         cols = ",".join(f"`{c}`" for c in values)
         marks = ",".join(["%s"] * len(values))
+        params = tuple(self._convert(table, values).values())
+        if table in RUN_TABLES and values.get("run_id") is not None:
+            cols += ",`vehicle_serial`"
+            marks += "," + SERIAL_FOR_RUN
+            params += (values["run_id"],)
         sql = f"INSERT INTO `{table}` ({cols}) VALUES ({marks})"
-        return int(self._run_sql(sql, tuple(self._convert(table, values).values())))
+        return int(self._run_sql(sql, params))
 
     def save_db200_sample(self, area: str, values: dict, endpoint: str,
                           received_at: datetime, sample_key: str) -> int:
@@ -586,25 +632,61 @@ class Database:
         """在一个事务中保存本轮实际读到的区域，重试沿用同一采样标识。"""
         rows = _db200_rows(values_by_area, endpoint, received_at, sample_key)
         comparisons = _db200_comparisons(rows, first_by_fields or {})
+
+        def store(cursor):
+            ids, skipped = {}, set()
+            for area, params in rows.items():
+                if area in comparisons and not _keep_db200_result(
+                        cursor, area, comparisons[area], endpoint, params[0]):
+                    skipped.add(area.removesuffix("send") + "rev")
+                    continue
+                if area not in skipped:
+                    cursor.execute(_PLC_INSERT_SQL[area], params)
+                    ids[area] = int(cursor.lastrowid)
+            return ids
+
+        return self._db200_transaction(store)
+
+    def save_db200_vehicle_poll(self, values_by_area: dict, endpoint: str, received_at: datetime,
+                                receipt_key: str, *, radar_control: tuple | None,
+                                radar_snapshot: dict | None = None, resync: bool = False) -> dict[str, str]:
+        """在一个可重试的事务内处理车辆边界、托盘归属和该轮有效业务数据。"""
+        if radar_control is not None:
+            photo, ended, serial = radar_control
+            if type(photo) is not bool or type(ended) is not bool or not _valid_plc_value("Int", serial):
+                raise ValueError("DB200车辆状态位或流水号类型不符")
+        if not isinstance(values_by_area, dict):
+            raise ValueError("DB200采集数据格式不正确")
+        if not isinstance(endpoint, str) or not endpoint.strip() or len(endpoint) > 2048:
+            raise ValueError("DB200采集来源无效")
+        if not isinstance(received_at, datetime) or received_at.year < 1000:
+            raise ValueError("DB200采集时间无效")
+        key = str(UUID(receipt_key))
+        when = received_at.astimezone().replace(tzinfo=None) if received_at.tzinfo else received_at
+        when = when.replace(microsecond=when.microsecond // 1000 * 1000)
+        rows = _db200_rows(values_by_area, endpoint, when, key) if values_by_area else {}
+        if any(area.startswith("雷达数据") for area in rows):
+            raise ValueError("雷达首帧须通过 radar_snapshot 提交")
+        if radar_snapshot and set(radar_snapshot) - {"雷达数据send", "雷达数据rev"}:
+            raise ValueError("雷达快照包含未知区域")
+        snapshot = _db200_rows(radar_snapshot, endpoint, when, key) if radar_snapshot else {}
+        if snapshot:
+            raw = radar_snapshot.get("雷达数据send")
+            if raw is None or radar_control != (raw[RADAR_PHOTO_FLAG], raw[VEHICLE_END_FLAG], raw[RADAR_SERIAL_WORD]):
+                raise ValueError("雷达首帧必须与车辆控制位和流水号来自同一次采样")
+        return self._db200_transaction(
+            lambda cur: db200_vehicle_storage.save_poll(cur, rows, endpoint, when, key, radar_control, snapshot, resync))
+
+    def _db200_transaction(self, store):
         with self._lock:
             for attempt in (0, 1):
                 try:
                     # A disconnected session fails BEGIN; retry the entire transaction below.
                     self._conn.begin()
-                    ids = {}
                     with self._conn.cursor() as cursor:
-                        skipped = set()
-                        for area, params in rows.items():
-                            if area in comparisons and not _keep_db200_result(
-                                    cursor, area, comparisons[area], endpoint, params[0]):
-                                skipped.add(area.removesuffix("send") + "rev")
-                                continue
-                            if area in skipped:
-                                continue
-                            cursor.execute(_PLC_INSERT_SQL[area], params)
-                            ids[area] = int(cursor.lastrowid)
+                        result = store(cursor)
                     self._conn.commit()
-                    return ids
+                    return result
                 except BaseException as exc:
                     try:
                         self._conn.rollback()
@@ -623,10 +705,15 @@ class Database:
         if not values:
             return
         self._check_columns(table, values)
+        if table in RUN_TABLES and "vehicle_serial" in values:
+            raise ValueError("业务记录的车号由所属 run_id 自动关联")
         assignments = ",".join(f"`{k}`=%s" for k in values)
+        params = tuple(self._convert(table, values).values())
+        if table in RUN_TABLES and "run_id" in values:
+            assignments += ",`vehicle_serial`=" + SERIAL_FOR_RUN
+            params += (values["run_id"],)
         sql = f"UPDATE `{table}` SET {assignments} WHERE `{key_col}`=%s"
-        params = tuple(self._convert(table, values).values()) + (key_value,)
-        self._run_sql(sql, params)
+        self._run_sql(sql, params + (key_value,))
 
     def fetch(self, table: str, where: str = "", params: tuple = (),
               order: str = "", limit: int = 0) -> list[dict]:

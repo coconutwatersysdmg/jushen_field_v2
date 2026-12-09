@@ -85,7 +85,6 @@ class RadarSignalFlowTests(unittest.TestCase):
 
         self.monitor._intake = StablePcdIntake(stable_seconds=0)
         self.monitor.radar_signal_mode = True
-        self.monitor._radar_expect_pcd = False
         submitted = []
         self.monitor._submit = lambda path, **kw: submitted.append(path)
         with TemporaryDirectory() as folder:
@@ -94,27 +93,56 @@ class RadarSignalFlowTests(unittest.TestCase):
             (Path(folder) / 'stale.pcd').write_bytes(b'cloud')
             self.monitor._poll_pcd()
             self.assertEqual(submitted, [])   # 没拉到信号文件，残留 PCD 不提交
-            self.monitor._radar_expect_pcd = True
+            expected = Path(folder) / 'this_truck.pcd'
+            expected.write_bytes(b'new cloud')
+            self.monitor._radar_files[expected] = ('scan-1', '2026-12-09 16:11:00', 100)
             self.monitor._intake = StablePcdIntake(stable_seconds=0)
             self.monitor._poll_pcd()
-            self.assertEqual(len(submitted), 1)  # 拉到后放行
+            self.assertEqual(submitted, [expected])
+            self.assertEqual(self.monitor._radar_files, {})
 
-    def test_bind_writes_relation_and_releases_queue(self):
+    def test_copied_itl_tracks_its_cycle_even_when_next_scan_starts(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        self._no_fetch()
+        with TemporaryDirectory() as folder:
+            itl_dir = Path(folder, 'itl')
+            pcd_dir = Path(folder, 'pcd')
+            itl_dir.mkdir()
+            scans = {'scan-a': (17, 101), 'scan-b': (18, 102)}
+            def fetch(table, *, where, params, limit):
+                self.assertEqual(table, 'plc_db200_radar_send')
+                run, serial = scans[params[0]]
+                return [{'vehicle_cycle_id': run, 'vehicle_serial': serial, 'received_at': params[0] + '-time'}]
+            with patch.object(module, 'RADAR_ITL_DIR', itl_dir), patch.object(module, 'RADAR_PCD_DIR', pcd_dir), \
+                    patch.object(self.db, 'fetch', side_effect=fetch):
+                for key in scans:
+                    self.monitor._radar_active_key = key
+                    path = itl_dir / (key + '.itl')
+                    path.touch()
+                    self.monitor._on_radar_fetched(key, str(path))
+            self.assertEqual(self.monitor._radar_files, {
+                pcd_dir / 'scan-a.pcd': ('scan-a', 'scan-a-time', 17),
+                pcd_dir / 'scan-b.pcd': ('scan-b', 'scan-b-time', 18)})
+
+    def test_bind_uses_submitted_scan_after_next_vehicle_arrives(self):
         pump = self._no_fetch()
         self.monitor._radar_active_key = "sig-1"
-        self.monitor._radar_received_at = "2026-12-09 16:11:30.120000"
+        sampled_at = "2026-12-09 16:11:30.120000"
         result = dict(lidar_measure_id=42, workflow_run_id=7,
                       scan_time="2026-12-09 15:46:30.120000")
-        self.monitor._bind_radar_result(result)
+        self.monitor._radar_active_key = 'next-vehicle'
+        self.monitor._bind_radar_result(('sig-1', sampled_at, 7), result)
         self.assertEqual(len(self.db.link_rows), 1)
         self.assertEqual(self.db.link_rows[0]["sample_key"], "sig-1")
-        self.assertEqual(self.monitor._radar_active_key, None)
-        self.assertTrue(pump.called)
+        self.assertEqual(self.monitor._radar_active_key, 'next-vehicle')
+        self.assertFalse(pump.called)
 
     def test_bind_ignores_unbound_algorithm(self):
         self._no_fetch()
         self.monitor._radar_active_key = None
-        self.monitor._bind_radar_result(dict(lidar_measure_id=9))
+        self.monitor._bind_radar_result(('sig-2', '2026-12-09 17:00:00', 10),
+                                        dict(lidar_measure_id=9, workflow_run_id=7))
         self.assertEqual(self.db.link_rows, [])
 
 

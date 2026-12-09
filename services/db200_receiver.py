@@ -1,4 +1,4 @@
-"""Read DB200 over S7 or OPC UA and archive the poll when a start flag rises."""
+"""Read DB200 vehicle boundaries and archive the business signals from each poll."""
 from __future__ import annotations
 
 import asyncio
@@ -14,7 +14,8 @@ from uuid import uuid4
 from config import (GROUP_LABELS, OPCUA_ENDPOINT, OPCUA_PASSWORD, OPCUA_POLL_S,
                     OPCUA_ROOT_NODEID, OPCUA_SECURITY, OPCUA_USER, PLC_PROTOCOL,
                     S7_IP, S7_POLL_S, S7_PORT, S7_RACK, S7_SLOT)
-from services.db200_layout import AREAS
+from services.db200_layout import (AREAS, RADAR_PHOTO_FLAG, RADAR_SEND,
+                                   RADAR_SERIAL_WORD, VEHICLE_END_FLAG)
 
 
 _GROUP_PREFIX = {
@@ -42,7 +43,7 @@ def _opcua_url(address: str) -> str:
 
 
 class FieldDB200:
-    """按各组的开始上升沿归档当轮 send 和可读的 rev。"""
+    """根据雷达流水号登记车辆，按各组开始上升沿归档 send 和可读的 rev。"""
 
     def __init__(self, db, *, endpoint=None, poll_s=None, root_id=OPCUA_ROOT_NODEID,
                  protocol=None, on_signal=None):
@@ -167,23 +168,39 @@ class FieldDB200:
                     self._set_status("正在连接", clear=True)
                     async with aclosing(open_samples()) as samples:
                         previous_starts = {}
+                        previous_control = None
                         async for values, errors in samples:
                             sampled_at = datetime.now()
                             with self._lock:
                                 self._values = values
                             starts = {area: fields["开始处理标志"] for area, fields in values.items()
                                       if "开始处理标志" in fields}
+                            radar = values.get(RADAR_SEND)
+                            control = ((radar[RADAR_PHOTO_FLAG], radar[VEHICLE_END_FLAG],
+                                        radar[RADAR_SERIAL_WORD]) if radar is not None else None)
+                            control_changed = control is not None and control != previous_control
                             batch = {}
                             for send, high in starts.items():
+                                if send == RADAR_SEND:
+                                    continue
                                 if high and previous_starts.get(send) is False:
                                     batch[send] = values[send]
                                     rev = send.removesuffix("send") + "rev"
                                     if rev in values:
                                         batch[rev] = values[rev]
-                            if batch:
-                                await self._save(batch, sampled_at)
+                            if batch or control_changed:
+                                # Keep the first photo-complete frame even if 304 still
+                                # holds zero or the previous serial. Storage recognizes
+                                # an already-open cycle when its number arrives later.
+                                radar_snapshot = {}
+                                if control_changed and control[0] and not control[1]:
+                                    radar_snapshot = {a: values[a] for a in (RADAR_SEND, "雷达数据rev")
+                                                      if a in values}
+                                resync = control is not None and previous_control is None
+                                await self._save(batch, sampled_at, control, radar_snapshot, resync=resync)
                             # A missing area or a new session must establish a fresh baseline.
                             previous_starts = starts
+                            previous_control = control
                             self._set_status(f"采集中 {len(values)}/{len(AREAS)} 组" if values
                                              else "等待可读数据",
                                              "\n".join(f"{k}：{v}" for k, v in errors.items()))
@@ -198,13 +215,16 @@ class FieldDB200:
                 self._loop = self._task = None
                 self._values = {}
 
-    async def _save(self, values, sampled_at):
-        # An ambiguous MySQL commit can be retried with the same unique key.
-        key = str(uuid4())
+    async def _save(self, values, sampled_at, radar_control, radar_snapshot, *, resync):
+        # This receipt only distinguishes retries of this poll. The PLC supplies
+        # the vehicle identity; storage returns the committed event's lookup key.
+        receipt_key = str(uuid4())
         while True:
             try:
-                saved = await asyncio.to_thread(self.db.save_db200_cycle, values,
-                                                self.endpoint, sampled_at, key)
+                saved = await asyncio.to_thread(self.db.save_db200_vehicle_poll, values,
+                                                self.endpoint, sampled_at, receipt_key,
+                                                radar_control=radar_control, radar_snapshot=radar_snapshot,
+                                                resync=resync)
             except Exception as exc:
                 self._set_status("写库失败，正在重试", self._error(exc))
                 await asyncio.sleep(3)
@@ -214,7 +234,7 @@ class FieldDB200:
                 if callable(self.on_signal):
                     # 一个上升沿只按 send 区通知一次（rev 是同批镜像，不重复通知）；
                     # 回调只做入队/发信号，不做写库或界面操作。
-                    for area in saved:
+                    for area, key in saved.items():
                         if area.endswith("rev"):
                             continue
                         try:

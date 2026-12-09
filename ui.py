@@ -176,8 +176,6 @@ class MainWindow(QMainWindow):
         self._mech_ready_group: tuple[str, str] | None = None
         self._mech_pending: dict[int, tuple[str, str]] = {}  # pallet_id -> (sample_key, photo_path)
         self._mech_display_cache = None
-        self._mech_slot_run: int | None = None
-        self._mech_slot = 0                          # 1右 1左 2右 2左 …
         self._mech_wait_logged = False
         self._last_radar_link_ts = 0.0
         self._radar_link_warning = ""
@@ -372,19 +370,19 @@ class MainWindow(QMainWindow):
         self.btn_compare.setObjectName('primary')
         compare_bar.addWidget(self.btn_compare)
         self.btn_radar_link = QPushButton("雷达重拉最新")
-        self.btn_radar_link.setToolTip("按最新一条 PLC 雷达信号重新拉取最新 ITL 并计算绑定（补历史用）")
+        self.btn_radar_link.setToolTip("为当前 PLC 车辆重试拉取最新 ITL")
         compare_bar.addWidget(self.btn_radar_link)
         compare_bar.addStretch(1)
         transfer_l.addLayout(compare_bar)
         self.tb_compare = self._make_table([
-            "车次", "托盘", "照片",
+            "PLC 流水号", "流程编号", "托盘", "照片",
             "本机拍照XYZ(mm)", "现场拍照XYZ(mm)", "拍照偏差XYZ(mm)", "拍照偏差模长",
             "本机插取XYZ(mm)", "现场插取XYZ(mm)", "偏差XYZ(mm)", "偏差模长",
         ])
         transfer_l.addWidget(self.tb_compare, 1)
         transfer_l.addWidget(QLabel("雷达本机扫描 ↔ DB200 现场雷达（PLC 信号触发拉取，算完即绑定，只存对应关系）"))
         self.tb_radar_link = self._make_table([
-            "车次", "测量ID", "扫描时间(工控机)", "DB采样标识", "DB接收时间(本机)", "残差(s)",
+            "PLC 流水号", "流程编号", "测量ID", "扫描时间(工控机)", "DB接收时间(本机)", "残差(s)",
         ])
         transfer_l.addWidget(self.tb_radar_link, 1)
         self.center_overlay.addWidget(transfer_page)
@@ -860,7 +858,17 @@ class MainWindow(QMainWindow):
             if rows:
                 board = _json_value(rows[0].get('algorithm_result_json'),{})
                 if not board:board = {'is_high_low_board':rows[0].get('high_low_board_flag')}
-        self.camera_workspace.sync(hik_rows,pallet_rows,run_id=run_id,board_result=board,default_count=int(self.cb_corner.currentText()),pallet_count=self.sp_pallet.value())
+        mech_run = None
+        if self.field_receiver:
+            cycles = self.db.fetch('vehicle_run', where='plc_endpoint=%s', params=(self.field_receiver.endpoint,),
+                                   order='run_id DESC', limit=1)
+            if cycles:
+                cycle = cycles[0]
+                mech_run = cycle['run_id']
+                serial = cycle.get('vehicle_serial')
+                label = f'PLC 流水号 {serial}' if serial is not None else '下辆车 · 待 PLC 流水号'
+                self.lb_progress.setText(f'{label}　{cycle.get("status") or ""}')
+        self.camera_workspace.sync(hik_rows,pallet_rows,run_id=run_id,mech_run_id=mech_run,board_result=board,default_count=int(self.cb_corner.currentText()),pallet_count=self.sp_pallet.value())
 
     def receive_hik_capture(self, path, point_id, *, run_id, capture_pose=None, captured_at=None, capture_meta=None):
         """Communication adapter: associate the provided Pn before inference."""
@@ -1052,15 +1060,6 @@ class MainWindow(QMainWindow):
         """把拉到的照片组登记成一个托盘的插孔记录，再让相机工作区自动算。"""
         if not self._mech_ready_group or self._mech_active_key is None:
             return
-        run_id = self.engine.current_run_id if self.engine.running else None
-        if run_id is None:
-            rows = self.db.fetch('vehicle_run', order='run_id DESC', limit=1)
-            run_id = rows[0].get('run_id') if rows else None
-        if run_id is None:
-            if not self._mech_wait_logged:
-                self._log('[梅卡] 照片组已到位，等车次建立后再登记托盘')
-                self._mech_wait_logged = True
-            return
         stamp, paths = self._mech_ready_group
         rgb = next((p for p in paths.split('|') if p and Path(p).name.lower().startswith('rgb_image_')), None)
         if not rgb:
@@ -1086,12 +1085,10 @@ class MainWindow(QMainWindow):
                 self._mech_ready_group = None
                 self._on_mech_fetch_failed(key)
                 return
-            if run_id != self._mech_slot_run:
-                slots = self.db.fetch('pallet_task', where='run_id=%s', params=(run_id,))
-                self._mech_slot = max((int(row['round_no']) for row in slots
-                                       if row.get('pick_photo_path') and row.get('round_no')), default=0)
-                self._mech_slot_run = run_id
-            number = self._mech_slot + 1
+            trigger = mech_db200_compare.fetch_signal(self.db, key)
+            if not trigger or not trigger.get('vehicle_cycle_id') or not trigger.get('pallet_seq'):
+                raise ValueError('叉取记录缺少已确认的车次或托盘序号')
+            run_id, number = int(trigger['vehicle_cycle_id']), int(trigger['pallet_seq'])
             row_no = (number + 1) // 2
             side = 'right' if number % 2 else 'left'
             # Persist the identity before publishing the photo to inference or selection.
@@ -1103,7 +1100,6 @@ class MainWindow(QMainWindow):
             return
         pallet_id = int(row['pallet_id'])
         self._mech_ready_group = None
-        self._mech_slot = number
         self._mech_pending[pallet_id] = (key, str(photo))
         self._try_bind_mech_pending()
         self._on_camera_ready(str(photo), 'mech', mech_selection=(run_id, 'pick', number))
@@ -1150,22 +1146,35 @@ class MainWindow(QMainWindow):
             self._log('[梅卡] 正在拉取照片' if self._mech_fetch_process else '[梅卡] 等待新的叉取信号')
 
     def _on_radar_relink(self) -> None:
-        """补历史：取最近一条尚未绑定的雷达信号，走正常拉取→计算→绑定链路。"""
+        """最新 ITL 只允许分配给当前仍在装车的雷达周期。"""
+        if not self.field_receiver:
+            return
         try:
             from services.radar_db200_link import DB200_TABLE, LINK_TABLE
-            rows = self.db._run_sql(
-                f"SELECT `sample_key`,`received_at` FROM `{DB200_TABLE}` ORDER BY `received_at` DESC LIMIT 20",
-                fetch=True)
-            linked = {str(r.get('sample_key')) for r in self.db.fetch(LINK_TABLE, limit=2000)}
-            for row in rows or []:
-                key = str(row.get('sample_key') or '')
-                if key and key not in linked:
+            runs = self.db.fetch('vehicle_run', where='plc_endpoint=%s', params=(self.field_receiver.endpoint,),
+                                 order='run_id DESC', limit=1)
+            if runs and runs[0].get('vehicle_serial') is not None and runs[0].get('end_time') is None:
+                rows = self.db.fetch(DB200_TABLE, where='vehicle_cycle_id=%s', params=(runs[0]['run_id'],), limit=1)
+                if rows:
+                    row = rows[0]
+                    key = row['sample_key']
+                    if self.db.fetch(LINK_TABLE, where='sample_key=%s', params=(key,), limit=1):
+                        self._log('[雷达] 当前流水号已绑定点云')
+                        return
                     self.monitor.on_plc_radar_signal(key, row.get('received_at'))
-                    self._log(f'[雷达] 已按最新未绑定信号 {key[:8]} 触发重拉')
+                    self._log(f'[雷达] 当前流水号 {row["vehicle_serial"]} 已触发重拉')
                     return
-            self._log('[雷达] 没有未绑定的雷达信号可重拉')
+            self._log('[雷达] 当前没有进行中的 PLC 雷达车辆')
         except Exception as exc:
             self._log(f'[雷达] 重拉触发失败：{type(exc).__name__}: {exc}')
+
+    def _vehicle_serials(self, records):
+        run_ids = sorted({row['run_id'] for row in records if row.get('run_id') is not None})
+        if not run_ids:
+            return {}
+        markers = ','.join(['%s'] * len(run_ids))
+        runs = self.db.fetch('vehicle_run', where=f'run_id IN ({markers})', params=tuple(run_ids))
+        return {row['run_id']: row.get('vehicle_serial') for row in runs}
 
     def _plc_signal_for_pick_photo(self, record, path):
         if record.get('_sample_preview') or self.camera_workspace.mech.preview_active:
@@ -1177,15 +1186,21 @@ class MainWindow(QMainWindow):
         if Path(record['pick_photo_path']).resolve() != photo:
             return None, '待匹配'
         cached = self._mech_display_cache
-        if cached and cached[0] == identity and (cached[1] or monotonic() < cached[2]):
+        if cached and cached[0] == identity and monotonic() < cached[2]:
             return cached[1], cached[3]
         try:
             signal = mech_db200_compare.lookup_photo_signal(self.db, photo_path=str(photo), pallet_id=identity[0])
             status = f'PLC 叉取 #{signal["id"]}' if signal and signal.get('id') is not None else (
                 '已匹配 PLC 叉取信号' if signal else '待匹配')
+            if signal and signal.get('vehicle_cycle_id'):
+                serial = signal.get('vehicle_serial')
+                owner = f'流水号 {serial}' if serial is not None else '待下辆车流水号'
+                status = f'{owner} · 第 {signal["pallet_seq"]} 托 · {status}'
         except Exception:
             signal, status = None, 'PLC 绑定读取失败'
-        self._mech_display_cache = (identity, signal, monotonic() + 1, status)
+        pending_serial = signal and signal.get('vehicle_cycle_id') and signal.get('vehicle_serial') is None
+        expires = monotonic() + 1 if not signal or pending_serial else float('inf')
+        self._mech_display_cache = (identity, signal, expires, status)
         return signal, status
 
     @staticmethod
@@ -1430,6 +1445,9 @@ class MainWindow(QMainWindow):
             ['扫描 / 完成', dims([r.get('scan_time'), r.get('measured_at')], '---'), reference.get('scan_time', '---')],
             ['点云文件', r.get('point_cloud_path') or '---', reference.get('pcd_path', '---')],
         ]
+        if automatic and self.field_receiver and r.get('run_id') is not None:
+            serial = self._vehicle_serials([r]).get(r['run_id'])
+            pairs.append(['PLC 流水号', '', serial])
         self._fill_table(self.tb_radar, pairs)
         for column in (1, 2):
             if self.tb_radar.cellWidget(0, column) is None:
@@ -1515,6 +1533,7 @@ class MainWindow(QMainWindow):
                     return d, round(sum(x * x for x in d) ** 0.5, 3)
                 return None, None
 
+            serials = self._vehicle_serials(comparisons)
             def _diff_row(c):
                 our_cap = [c.get("our_capture_x"), c.get("our_capture_y"), c.get("our_capture_z")]
                 site_cap = [c.get("site_capture_x"), c.get("site_capture_y"), c.get("site_capture_z")]
@@ -1523,7 +1542,7 @@ class MainWindow(QMainWindow):
                 site = [c.get("site_x"), c.get("site_y"), c.get("site_z")]
                 d, norm = _diff(our, site)
                 return [
-                    c.get("run_id"), c.get("pallet_id"),
+                    serials.get(c.get("run_id")), c.get("run_id"), c.get("pallet_id"),
                     Path(c.get("photo_path") or "").name or "---",
                     our_cap, site_cap, cap_d, cap_norm,
                     our, site, d, norm,
@@ -1535,9 +1554,10 @@ class MainWindow(QMainWindow):
         # 雷达本机扫描与 DB200 现场雷达的对应关系
         try:
             links = self.db.fetch("radar_db200_link", order="link_id DESC", limit=80)
+            serials = self._vehicle_serials(links)
             self._fill_table(self.tb_radar_link, [[
-                link.get("run_id"), link.get("measure_id"), link.get("scan_time"),
-                link.get("sample_key"), link.get("db_received_at"), link.get("time_gap_s"),
+                serials.get(link.get("run_id")), link.get("run_id"), link.get("measure_id"),
+                link.get("scan_time"), link.get("db_received_at"), link.get("time_gap_s"),
             ] for link in links])
         except Exception as exc:
             self._log(f'[雷达对应] 刷新表格失败：{exc}')

@@ -7,7 +7,7 @@ from collections import defaultdict, deque
 
 from asyncua import ua
 
-from services.db200_layout import AREAS, DB_NAME
+from services.db200_layout import AREAS, DB_NAME, RADAR_SEND, RADAR_SYMBOL_ALIASES
 
 
 _BROWSE_CLASSES = ua.NodeClass.Object | ua.NodeClass.Variable
@@ -91,17 +91,20 @@ async def _find_root(client):
     return client.get_node(matches.pop())
 
 
-async def _named_children(client, parent, names, *, variables_only=False):
+async def _named_children(client, parent, names, *, variables_only=False, aliases=None):
     by_name = defaultdict(set)
     for ref in await _children(parent):
         if not variables_only or ref.NodeClass == ua.NodeClass.Variable:
             by_name[_key(ref.BrowseName.Name)].add(ref.NodeId)
     # A duplicated BrowseName across namespaces must not select a random field.
-    return {
-        name: client.get_node(next(iter(ids)))
-        for name in names
-        if len(ids := by_name.get(_key(name), ())) == 1
-    }
+    members = {}
+    for name in names:
+        ids = set(by_name.get(_key(name), ()))
+        for alias in (aliases or {}).get(name, ()):
+            ids.update(by_name.get(_key(alias), ()))
+        if len(ids) == 1:
+            members[name] = client.get_node(next(iter(ids)))
+    return members
 
 
 async def resolve_nodes(client, root_id: str = "") -> dict:
@@ -112,7 +115,8 @@ async def resolve_nodes(client, root_id: str = "") -> dict:
     for area, parent in branches.items():
         try:
             nodes[area] = await _named_children(
-                client, parent, (field.name for field in AREAS[area]), variables_only=True
+                client, parent, (field.name for field in AREAS[area]), variables_only=True,
+                aliases=RADAR_SYMBOL_ALIASES if area == RADAR_SEND else None,
             )
         except _UNAVAILABLE_NODE:
             # An inaccessible rev area must not prevent independent send areas.
