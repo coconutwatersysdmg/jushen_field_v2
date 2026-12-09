@@ -1,21 +1,21 @@
 # -*- coding: utf-8 -*-
-"""雷达文件命名解析与 DB200 对应关系离线自测：不连数据库、不连工控机。
+"""雷达 ITL 文件名解析与 PLC 信号前驱配对离线自测：不连数据库、不连工控机。
 
 运行： python -m unittest tests.test_radar_db200_link
 """
 from __future__ import annotations
 
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from services import radar_db200_link as R
 
 
 class FakeDB:
     def __init__(self):
-        self.rows = []
-        self.measure_rows = []
-        self.db200 = []
+        self.rows: list[dict] = []
+        self.measure_rows: list[dict] = []
+        self.db200: list[dict] = []
         self._next = 1
 
     def insert(self, table, values):
@@ -30,9 +30,6 @@ class FakeDB:
         if table == R.MEASURE_TABLE:
             return list(self.measure_rows)
         if table == R.LINK_TABLE:
-            if "match_time BETWEEN" in where:
-                lo, hi = params
-                return [r for r in self.rows if lo <= r.get("match_time", "") <= hi]
             return list(self.rows)
         return []
 
@@ -59,92 +56,96 @@ def _db200(sample_key, received_at):
     return dict(sample_key=sample_key, received_at=received_at)
 
 
-class FileAndGroupTest(unittest.TestCase):
+# 本机时间 19:40:14 − 偏差1500s = 工控机 19:15:14
+NOW = datetime(2026, 12, 3, 19, 41, 0)
+
+
+class FileNameTest(unittest.TestCase):
     def test_file_name_time(self):
-        row = _measure(1, "20261203_191504_495")
-        self.assertEqual(R.file_scan_time(row), datetime(2026, 12, 3, 19, 15, 4))
+        self.assertEqual(R.file_scan_time("radar_20261203_191504_495.pcd"),
+                         datetime(2026, 12, 3, 19, 15, 4))
 
-    def test_short_name_and_fallback(self):
-        self.assertEqual(R.file_scan_time(dict(source_file_name="LaserData-2025-09-14-12-28-45.pcd")),
+    def test_laserdata_and_short_name(self):
+        self.assertEqual(R.file_scan_time("LaserData-2025-09-14-12-28-45.pcd"),
                          datetime(2025, 9, 14, 12, 28, 45))
-        stamp = datetime(2026, 12, 3, 19, 20, 36)
-        self.assertEqual(R.file_scan_time(dict(source_file_name="任意.pcd", scan_time=stamp)), stamp)
-
-    def test_group_takes_last_and_splits_at_60s(self):
-        rows = [_measure(1, "20261203_191504_495"),
-                _measure(2, "20261203_191514_548"),
-                _measure(3, "20261203_192036_521")]
-        groups = R.group_measures(rows, gap_s=60)
-        self.assertEqual(len(groups), 2)
-        self.assertEqual(groups[0]["last"]["measure_id"], 2)
-        self.assertEqual(groups[0]["scan_time"], datetime(2026, 12, 3, 19, 15, 14))
-        self.assertEqual([len(g["scans"]) for g in groups], [2, 1])
+        self.assertEqual(R.file_scan_time("20261203_191504.pcd"),
+                         datetime(2026, 12, 3, 19, 15, 4))
 
     def test_default_offset_uses_measured_25_minutes(self):
         self.assertEqual(R.OFFSET_S, 1500.0)
         self.assertNotEqual(R.OFFSET_S, 420.0, "不得套用梅卡工控机的偏差")
-        self.assertEqual(R.MATCH_WINDOW_S, 30.0)
+        self.assertEqual(R.SETTLE_S, 10.0)
 
 
-class LinkTest(unittest.TestCase):
-    def test_measure_first_then_db200_updates(self):
+class PredecessorLinkTest(unittest.TestCase):
+    def test_signal_pairs_last_file_before_it(self):
+        """信号对应工控机 19:15:14，取此前最后一个文件 19:15:04（不是更早的）。"""
         db = FakeDB()
-        db.measure_rows = [_measure(11, "20261203_191504_495")]
-        stats = R.upsert_measure(db, offset_s=1500, window_s=30)
+        db.measure_rows = [_measure(11, "20261203_191000_000"),
+                           _measure(12, "20261203_191504_495")]
+        db.db200 = [_db200("key-1", "2026-12-03 19:40:14.000")]
+        stats = R.link_all(db, now=NOW)
         self.assertEqual(stats["inserted"], 1)
         self.assertEqual(len(db.rows), 1)
-        self.assertEqual(db.rows[0]["measure_id"], 11)
-        self.assertIsNone(db.rows[0].get("sample_key"))
-        self.assertEqual(db.rows[0]["match_time"], "2026-12-03 19:40:04.000000")
-
-        db.db200 = [_db200("key-1", "2026-12-03 19:40:14.000")]
-        stats = R.upsert_db200(db, offset_s=1500, window_s=30)
-        self.assertEqual(stats["updated"], 1)
-        self.assertEqual(len(db.rows), 1, "后到方应补同一条")
+        self.assertEqual(db.rows[0]["measure_id"], 12, "应取信号前最后一个文件")
         self.assertEqual(db.rows[0]["sample_key"], "key-1")
+        self.assertEqual(db.rows[0]["scan_time"], "2026-12-03 19:15:04.000000")
+        self.assertEqual(db.rows[0]["match_time"], "2026-12-03 19:40:14.000000")
         self.assertEqual(db.rows[0]["time_gap_s"], 10.0)
-        self.assertEqual(db.rows[0]["measure_id"], 11)
 
-    def test_db200_first_then_measure_updates(self):
+    def test_file_after_signal_not_used(self):
+        """信号时刻之后的文件不能配给这个信号。"""
         db = FakeDB()
+        db.measure_rows = [_measure(13, "20261203_191504_495"),
+                           _measure(14, "20261203_191610_000")]
         db.db200 = [_db200("key-2", "2026-12-03 19:40:14.000")]
-        R.upsert_db200(db, offset_s=1500, window_s=30)
-        self.assertEqual(len(db.rows), 1)
-        self.assertIsNone(db.rows[0].get("measure_id"))
+        R.link_all(db, now=NOW)
+        self.assertEqual(db.rows[0]["measure_id"], 13, "19:16:10 的文件在信号之后，不能配")
 
-        db.measure_rows = [_measure(12, "20261203_191504_495")]
-        R.upsert_measure(db, offset_s=1500, window_s=30)
+    def test_one_file_only_one_signal(self):
+        """一个文件只被第一个信号占用，第二个信号配不上就留空。"""
+        db = FakeDB()
+        db.measure_rows = [_measure(15, "20261203_191504_495")]
+        db.db200 = [_db200("key-a", "2026-12-03 19:40:14.000"),
+                    _db200("key-b", "2026-12-03 19:40:20.000")]
+        stats = R.link_all(db, now=NOW)
+        self.assertEqual(stats["inserted"], 1)
+        self.assertEqual(stats["pending"], 1)
+        self.assertEqual(db.rows[0]["sample_key"], "key-a")
+
+    def test_recent_signal_waits_for_file(self):
+        """DB 刚写入时先不配，等过了 SETTLE_S 再跑才配。"""
+        db = FakeDB()
+        db.measure_rows = [_measure(16, "20261203_191504_495")]
+        db.db200 = [_db200("key-c", "2026-12-03 19:40:58.000")]
+        soon = datetime(2026, 12, 3, 19, 41, 0)  # 距信号仅 2 秒
+        stats = R.link_all(db, now=soon)
+        self.assertEqual(stats["pending"], 1)
+        self.assertEqual(len(db.rows), 0, "信号刚到不能立刻配")
+        late = datetime(2026, 12, 3, 19, 41, 12)  # 距信号 14 秒，已过 SETTLE_S
+        stats = R.link_all(db, now=late)
+        self.assertEqual(stats["inserted"], 1)
         self.assertEqual(len(db.rows), 1)
-        self.assertEqual(db.rows[0]["measure_id"], 12)
-        self.assertEqual(db.rows[0]["sample_key"], "key-2")
-        self.assertEqual(db.rows[0]["time_gap_s"], 10.0)
 
     def test_repeated_trigger_does_not_duplicate(self):
         db = FakeDB()
-        db.measure_rows = [_measure(13, "20261203_191504_495")]
-        R.upsert_measure(db, offset_s=1500, window_s=30)
-        R.upsert_measure(db, offset_s=1500, window_s=30)
-        R.upsert_measure(db, offset_s=1500, window_s=30)
-        self.assertEqual(len(db.rows), 1)
+        db.measure_rows = [_measure(17, "20261203_191504_495")]
+        db.db200 = [_db200("key-d", "2026-12-03 19:40:14.000")]
+        R.link_all(db, now=NOW)
+        R.link_all(db, now=NOW)
+        R.link_all(db, now=NOW)
+        self.assertEqual(len(db.rows), 1, "重复触发应去重")
 
-    def test_wrong_offset_keeps_both_halves(self):
-        """偏差没设对（这里故意用 0）时不把相差 25 分钟的数据硬配。"""
+    def test_gap_jump_warns(self):
+        """相邻两次残差相差过大时给出告警。"""
         db = FakeDB()
-        db.measure_rows = [_measure(14, "20261203_191504_495")]
-        R.upsert_measure(db, offset_s=0)
-        db.db200 = [_db200("key-3", "2026-12-03 19:40:14.000")]
-        R.upsert_db200(db, offset_s=0)
-        self.assertEqual(len(db.rows), 2)
-        self.assertIsNone(db.rows[0].get("sample_key"))
-        self.assertIsNone(db.rows[1].get("measure_id"))
-
-    def test_window_outside_does_not_pair(self):
-        db = FakeDB()
-        db.measure_rows = [_measure(15, "20261203_191504_495")]
-        R.upsert_measure(db, offset_s=1500, window_s=30)
-        db.db200 = [_db200("key-4", "2026-12-03 19:42:14.000")]
-        R.upsert_db200(db, offset_s=1500, window_s=30)
-        self.assertEqual(len(db.rows), 2)
+        db.measure_rows = [_measure(18, "20261203_191504_495"),
+                           _measure(19, "20261203_192000_000")]
+        db.db200 = [_db200("key-e", "2026-12-03 19:40:14.000"),
+                    _db200("key-f", "2026-12-03 19:47:00.000")]
+        stats = R.link_all(db, now=datetime(2026, 12, 3, 19, 48, 0))
+        self.assertEqual(stats["inserted"], 2)
+        self.assertTrue(stats["warnings"], "残差跳变应告警")
 
 
 if __name__ == "__main__":

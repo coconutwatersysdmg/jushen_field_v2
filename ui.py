@@ -337,7 +337,7 @@ class MainWindow(QMainWindow):
         self.tb_transfer = self._make_table(["时间", "数据组", "步骤", "事件", "详情", "ACK", "解析结果"])
         transfer_l.addWidget(self.tb_transfer, 1)
         compare_bar = QHBoxLayout()
-        compare_bar.addWidget(QLabel("梅卡本机结果 vs DB200 现场（60秒分组取最后一张）"))
+        compare_bar.addWidget(QLabel("梅卡本机结果 vs DB200 现场（信号前最后一张照片）"))
         self.btn_compare = QPushButton("重新比对")
         self.btn_compare.setObjectName('primary')
         compare_bar.addWidget(self.btn_compare)
@@ -568,8 +568,8 @@ class MainWindow(QMainWindow):
         completed_id=result.get('lidar_measure_id')
         if isinstance(latest_id,int) and isinstance(completed_id,int) and completed_id<latest_id:
             return
-        if hasattr(self, '_run_radar_measure_link'):
-            self._run_radar_measure_link()
+        if hasattr(self, '_run_radar_link'):
+            self._run_radar_link()
         self._latest_auto_path = path; self._latest_auto_result = result
         if hasattr(self.radar_preview, 'set_input_path'):
             self.radar_preview.set_input_path(path, mode='automatic')
@@ -878,12 +878,13 @@ class MainWindow(QMainWindow):
             else:self.camera_store.save_prediction(payload)
         except Exception as exc:self._log(f'[相机] 像素结果保存失败：{exc}')
         if payload.get('job',{}).get('device')=='mech':
-            self._run_our_side()
+            self._run_mech_link()
 
-    def _run_our_side(self, *, force: bool = False, verbose: bool = False) -> None:
-        """本机照片算完 → 先到先存：补 our 那半，不碰 DB200 侧。
+    def _run_mech_link(self, *, force: bool = False, settle_s: float | None = None) -> None:
+        """梅卡配对：以 DB200 信号为准取信号前最后一张照片。
 
-        先到的写半条，DB 后到时再补 site。重复触发会被去重跳过。
+        照片算完或 DB 写入都会走到这里；服务内部按 received_at 排序逐个配，
+        刚到的信号会等 SETTLE_S 秒再配，避免文件还没拷过来就配错托盘。
         """
         import time as _time
         now = _time.monotonic()
@@ -891,87 +892,46 @@ class MainWindow(QMainWindow):
             return
         self._last_compare_ts = now
         try:
-            from services.mech_db200_compare import upsert_our
-            stats = upsert_our(self.db, run_id=self.engine.current_run_id, verbose=verbose)
-            self._report_compare(stats, '本机')
+            from services.mech_db200_compare import link_all
+            stats = link_all(self.db, run_id=self.engine.current_run_id,
+                             settle_s=0 if force else settle_s)
+            self._report_link(stats, '梅卡', self._compare_warning, '_compare_warning')
         except Exception as exc:
-            self._log(f'[DB200比对] 本机侧异常：{type(exc).__name__}: {exc}')
+            self._log(f'[DB200比对] 异常：{type(exc).__name__}: {exc}')
 
-    def _run_db200_side(self, *, force: bool = False, verbose: bool = False) -> None:
-        """DB200 采集写库后 → 后到补更新：补 site 那半，不碰本机侧。"""
+    def _run_radar_link(self, *, force: bool = False, settle_s: float | None = None) -> None:
+        """雷达对应：以 DB200 信号为准取信号前最后一个 ITL 扫描。"""
         import time as _time
         now = _time.monotonic()
-        if not force and now - self._last_compare_ts < 3.0:
+        if not force and now - self._last_radar_link_ts < 3.0:
             return
-        self._last_compare_ts = now
+        self._last_radar_link_ts = now
         try:
-            from services.mech_db200_compare import upsert_db200
-            stats = upsert_db200(self.db, verbose=verbose)
-            self._report_compare(stats, 'DB200')
+            from services.radar_db200_link import link_all
+            stats = link_all(self.db, run_id=self.engine.current_run_id,
+                             settle_s=0 if force else settle_s)
+            self._report_link(stats, '雷达', self._radar_link_warning, '_radar_link_warning')
         except Exception as exc:
-            self._log(f'[DB200比对] DB200侧异常：{type(exc).__name__}: {exc}')
+            self._log(f'[雷达对应] 异常：{type(exc).__name__}: {exc}')
 
-    def _report_compare(self, stats: dict, source: str) -> None:
-        if stats.get('error'):
-            if stats['error'] != self._compare_warning:
-                self._compare_warning = stats['error']
-                self._log(f'[DB200比对] {stats["error"]}')
+    def _report_link(self, stats: dict, source: str, prev_warning: str, warn_attr: str) -> None:
+        err = stats.get('error')
+        if err:
+            if err != prev_warning:
+                setattr(self, warn_attr, err)
+                self._log(f'[{source}] {err}')
             return
-        self._compare_warning = ""
+        setattr(self, warn_attr, "")
+        for warning in stats.get('warnings') or []:
+            self._log(f'[{source}] {warning}')
         added = stats.get('inserted', 0)
-        updated = stats.get('updated', 0)
-        if added or updated:
-            self._log(f'[DB200比对] {source}侧：先存 {added} 条 / 补更新 {updated} 条')
+        if added:
+            self._log(f'[{source}] 新配 {added} 条，待文件到齐 {stats.get("pending", 0)} 条')
 
     def _run_compare(self, *, force: bool = False) -> None:
-        """手动"重新比对"：两路都跑一遍，顺序无关，用于补历史数据。"""
-        self._run_db200_side(force=force)
-        self._run_our_side(force=True)
-
-    def _run_radar_measure_link(self, *, force: bool = False) -> None:
-        """雷达本机结果落库 → 补本机那半条对应关系，不碰 DB200 侧。"""
-        import time as _time
-        now = _time.monotonic()
-        if not force and now - self._last_radar_link_ts < 3.0:
-            return
-        self._last_radar_link_ts = now
-        try:
-            from services.radar_db200_link import upsert_measure
-            stats = upsert_measure(self.db, run_id=self.engine.current_run_id)
-            self._report_radar_link(stats, '雷达本机')
-        except Exception as exc:
-            self._log(f'[雷达对应] 本机侧异常：{type(exc).__name__}: {exc}')
-
-    def _run_radar_db200_link(self, *, force: bool = False) -> None:
-        """DB200 雷达写库后 → 补现场那半条对应关系，不碰本机侧。"""
-        import time as _time
-        now = _time.monotonic()
-        if not force and now - self._last_radar_link_ts < 3.0:
-            return
-        self._last_radar_link_ts = now
-        try:
-            from services.radar_db200_link import upsert_db200
-            stats = upsert_db200(self.db)
-            self._report_radar_link(stats, 'DB200雷达')
-        except Exception as exc:
-            self._log(f'[雷达对应] DB200侧异常：{type(exc).__name__}: {exc}')
-
-    def _report_radar_link(self, stats: dict, source: str) -> None:
-        if stats.get('error'):
-            if stats['error'] != self._radar_link_warning:
-                self._radar_link_warning = stats['error']
-                self._log(f'[雷达对应] {stats["error"]}')
-            return
-        self._radar_link_warning = ""
-        added = stats.get('inserted', 0)
-        updated = stats.get('updated', 0)
-        if added or updated:
-            self._log(f'[雷达对应] {source}侧：先存 {added} 条 / 补更新 {updated} 条')
-
-    def _run_radar_link(self, *, force: bool = False) -> None:
-        """手动"重新对应"：两路都跑一遍，顺序无关，用于补历史数据。"""
-        self._run_radar_db200_link(force=force)
-        self._run_radar_measure_link(force=True)
+        """手动"重新比对"：两路都按信号驱动重跑一遍，用于补历史数据。"""
+        self._run_mech_link(force=True)
+        self._run_radar_link(force=True)
 
     def _refresh_camera_comparison(self, reference):
         workspace=self.camera_workspace;record=workspace.current_record
@@ -1299,12 +1259,13 @@ class MainWindow(QMainWindow):
             r["label"], r["start_flag"], r["done_flag"],
             r["payload"] if self.field_receiver else f"{r['step']} · {r['payload']}"
         ] for r in rows])
-        # DB200 采集新写入 → 后到补更新 site 那半（不阻塞界面）
+        # DB200 信号驱动的对应关系：每轮按节流尝试，服务内部按 SETTLE_S
+        # 延后配对——刚到的信号先 pending，等照片/ITL 拷过来后再补齐。
         latest = max((r.get("payload") or "" for r in rows), default="")
         if self.field_receiver and latest and latest != self._last_db200_payload:
             self._last_db200_payload = latest
-            self._run_db200_side(force=True)
-            self._run_radar_db200_link(force=True)
+        self._run_mech_link()
+        self._run_radar_link()
         if self.field_receiver:
             status, detail = self.field_receiver.status()
             self.plc_status.setText(status)

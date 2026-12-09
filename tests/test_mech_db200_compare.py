@@ -1,12 +1,12 @@
 # -*- coding: utf-8 -*-
-"""梅卡分组与DB200先到先存比对离线自测：不连数据库、不连工控机。
+"""梅卡分组与 PLC 信号前驱配对离线自测：不连数据库、不连工控机。
 
 运行： python -m unittest tests.test_mech_db200_compare
 """
 from __future__ import annotations
 
 import unittest
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 
 from services import mech_db200_compare as M
@@ -48,18 +48,29 @@ class GroupPhotosTest(unittest.TestCase):
         items = [_p("20261208_100000_000"), _p("20261208_100010_000")]
         self.assertEqual(last_photos(items, 60), [items[1]])
 
-    def test_dict_captured_at_iso(self):
-        item = dict(photo_path="x.jpg", captured_at="2026-12-08 10:00:00.000")
-        self.assertEqual(photo_time(item), datetime(2026, 12, 8, 10, 0, 0))
+    def test_photo_time_only_reads_color_stamp(self):
+        # 配对侧传的是纯文件名字符串，只认 color 文件名时间戳
+        self.assertEqual(photo_time("rgb_image_20261208_100000_123.jpg"),
+                         datetime(2026, 12, 8, 10, 0, 0, 123000))
+
+    def test_timeline_ignores_local_captured_at(self):
+        """pallet_task 的本机 captured_at 不能污染配对，只认 color 文件名时间。"""
+        db = FakeDB()
+        db.our_rows = [_our(9, "20261208_100000_123", (100., 200., 300.))]
+        db.our_rows[0]["pick_captured_at"] = "2026-12-08 11:00:00.000"
+        db.db200 = [_db200("2026-12-08 10:07:30.000", (105., 198., 302.))]
+        M.link_all(db, now=NOW)
+        self.assertEqual(db.rows[0]["pallet_id"], 9)
+        # 残差是按文件名 10:00:00 算的 30 秒，不是按本机 11:00 算的负数
+        self.assertNotIn("time_gap_s", db.rows[0])
 
 
 class FakeDB:
-    """内存比对表：支持 insert/fetch/update，可被两个 upsert 共用。"""
     def __init__(self):
-        self.rows = []
+        self.rows: list[dict] = []
         self._next = 1
-        self.our_rows = []
-        self.db200 = []
+        self.our_rows: list[dict] = []
+        self.db200: list[dict] = []
 
     def insert(self, table, values):
         row = dict(values)
@@ -72,9 +83,6 @@ class FakeDB:
         if table == "pallet_task":
             return list(self.our_rows)
         if table == M.COMPARE_TABLE:
-            if "match_time BETWEEN" in where:
-                lo, hi = params
-                return [r for r in self.rows if lo <= r.get("match_time", "") <= hi]
             return list(self.rows)
         return []
 
@@ -90,10 +98,9 @@ class FakeDB:
         return 1
 
 
-def _our(pallet_id, photo_stamp, xyz):
-    return dict(pallet_id=pallet_id,
+def _our(pallet_id, photo_stamp, xyz, run_id=7):
+    return dict(pallet_id=pallet_id, run_id=run_id,
                 pick_photo_path=f"rgb_image_{photo_stamp}.jpg",
-                pick_captured_at=datetime.strptime(photo_stamp[:15], "%Y%m%d_%H%M%S").strftime("%Y-%m-%d %H:%M:%S.%f"),
                 pick_result_x=xyz[0], pick_result_y=xyz[1], pick_result_z=xyz[2])
 
 
@@ -102,76 +109,70 @@ def _db200(at, xyz):
                 拍照结果坐标X=xyz[0], 拍照结果坐标Y=xyz[1], 拍照结果坐标Z=xyz[2])
 
 
-class UpsertTest(unittest.TestCase):
-    def setUp(self):
-        self.offset = M.OFFSET_S
-        self.window = M.MATCH_WINDOW_S
-        M.OFFSET_S = 420.0
-        M.MATCH_WINDOW_S = 90.0
+# 本机 10:07:30 − 偏差420s = 梅卡工控机 10:00:30
+NOW = datetime(2026, 12, 8, 10, 8, 0)
 
-    def tearDown(self):
-        M.OFFSET_S = self.offset
-        M.MATCH_WINDOW_S = self.window
 
-    def test_our_first_then_db200_updates(self):
-        """本机先到写半条，DB200 后到补 site。"""
+class PredecessorLinkTest(unittest.TestCase):
+    def test_signal_pairs_last_photo_before_it(self):
         db = FakeDB()
-        # 照片 10:00:00 + 420s = 10:07:00；DB received_at 10:07:30（偏 6.5 分钟，在窗口内）
-        db.our_rows = [_our(1, "20261208_100000_000", (100.0, 200.0, 300.0))]
-        M.upsert_our(db)
-        self.assertEqual(len(db.rows), 1)
+        db.our_rows = [_our(1, "20261208_095800_000", (90., 190., 290.)),
+                       _our(2, "20261208_100000_123", (100., 200., 300.))]
+        db.db200 = [_db200("2026-12-08 10:07:30.000", (105., 198., 302.))]
+        stats = M.link_all(db, now=NOW)
+        self.assertEqual(stats["inserted"], 1)
         row = db.rows[0]
-        self.assertEqual((row["our_x"], row["our_y"], row["our_z"]), (100.0, 200.0, 300.0))
-        self.assertIsNone(row.get("site_x"))
-        self.assertEqual(row["match_time"], "2026-12-08 10:07:00.000000")
+        self.assertEqual(row["pallet_id"], 2, "应取信号前最后一张照片的托盘")
+        self.assertEqual((row["our_x"], row["our_y"], row["our_z"]), (100., 200., 300.))
+        self.assertEqual((row["site_x"], row["site_y"], row["site_z"]), (105., 198., 302.))
+        self.assertEqual(row["match_time"], "2026-12-08 10:07:30.000000")
+        self.assertEqual(row["photo_path"], "rgb_image_20261208_100000_123.jpg")
 
-        db.db200 = [_db200("2026-12-08 10:07:30.000", (105.0, 198.0, 302.0))]
-        M.upsert_db200(db)
-        self.assertEqual(len(db.rows), 1, "后到方应更新同一条，不新建")
-        self.assertEqual((db.rows[0]["site_x"], db.rows[0]["site_y"], db.rows[0]["site_z"]),
-                         (105.0, 198.0, 302.0))
-        self.assertEqual(db.rows[0]["our_x"], 100.0, "补 site 不应覆盖 our")
-
-    def test_db200_first_then_our_updates(self):
-        """DB200 先到写半条，本机后到补 our。"""
+    def test_photo_after_signal_not_used(self):
         db = FakeDB()
-        db.db200 = [_db200("2026-12-08 10:07:30.000", (105.0, 198.0, 302.0))]
-        M.upsert_db200(db)
-        self.assertEqual(len(db.rows), 1)
-        self.assertIsNone(db.rows[0].get("our_x"))
+        db.our_rows = [_our(3, "20261208_100000_123", (100., 200., 300.)),
+                       _our(4, "20261208_100200_000", (110., 210., 310.))]
+        db.db200 = [_db200("2026-12-08 10:07:30.000", (105., 198., 302.))]
+        M.link_all(db, now=NOW)
+        self.assertEqual(db.rows[0]["pallet_id"], 3, "10:02 的照片在信号之后，不能配")
 
-        db.our_rows = [_our(2, "20261208_100000_000", (100.0, 200.0, 300.0))]
-        M.upsert_our(db)
-        self.assertEqual(len(db.rows), 1, "后到方应更新同一条")
-        self.assertEqual((db.rows[0]["our_x"], db.rows[0]["our_y"], db.rows[0]["our_z"]),
-                         (100.0, 200.0, 300.0))
-        self.assertEqual(db.rows[0]["site_x"], 105.0, "补 our 不应覆盖 site")
-        self.assertEqual(db.rows[0]["pallet_id"], 2)
+    def test_one_pallet_only_one_signal(self):
+        db = FakeDB()
+        db.our_rows = [_our(5, "20261208_100000_123", (100., 200., 300.))]
+        db.db200 = [_db200("2026-12-08 10:07:30.000", (105., 198., 302.)),
+                    _db200("2026-12-08 10:07:36.000", (106., 199., 303.))]
+        stats = M.link_all(db, now=NOW)
+        self.assertEqual(stats["inserted"], 1)
+        self.assertEqual(stats["pending"], 1)
+        self.assertEqual(db.rows[0]["match_time"], "2026-12-08 10:07:30.000000")
+
+    def test_recent_signal_waits_for_photo(self):
+        db = FakeDB()
+        db.our_rows = [_our(6, "20261208_100000_123", (100., 200., 300.))]
+        db.db200 = [_db200("2026-12-08 10:07:58.000", (105., 198., 302.))]
+        soon = datetime(2026, 12, 8, 10, 8, 0)  # 距信号仅 2 秒
+        self.assertEqual(M.link_all(db, now=soon)["pending"], 1)
+        self.assertEqual(len(db.rows), 0)
+        late = datetime(2026, 12, 8, 10, 8, 12)  # 距信号 14 秒
+        self.assertEqual(M.link_all(db, now=late)["inserted"], 1)
+        self.assertEqual(len(db.rows), 1)
 
     def test_repeated_trigger_does_not_duplicate(self):
-        """重复触发（同一托盘算多次）不会写重、不会覆盖。"""
         db = FakeDB()
-        db.our_rows = [_our(3, "20261208_100000_000", (100.0, 200.0, 300.0))]
-        M.upsert_our(db)
-        M.upsert_our(db)
-        M.upsert_our(db)
-        self.assertEqual(len(db.rows), 1, "重复触发应去重")
-        self.assertEqual(db.rows[0]["our_x"], 100.0)
-
-    def test_out_of_window_creates_separate_row(self):
-        """偏差超出 6~8 分钟范围 → 不配对，各自建条。"""
-        db = FakeDB()
-        db.our_rows = [_our(4, "20261208_100000_000", (100.0, 200.0, 300.0))]
-        M.upsert_our(db)
-        # 照片换算后 10:07:00，DB 10:12:00 相差 300 秒，远超 90 秒窗口
-        db.db200 = [_db200("2026-12-08 10:12:00.000", (1.0, 2.0, 3.0))]
-        M.upsert_db200(db)
-        self.assertEqual(len(db.rows), 2, "窗口外应各建一条，不强配")
+        db.our_rows = [_our(7, "20261208_100000_123", (100., 200., 300.))]
+        db.db200 = [_db200("2026-12-08 10:07:30.000", (105., 198., 302.))]
+        M.link_all(db, now=NOW)
+        M.link_all(db, now=NOW)
+        M.link_all(db, now=NOW)
+        self.assertEqual(len(db.rows), 1)
 
     def test_site_uses_photo_result(self):
-        row = _db200("2026-12-08 10:07:30.000", (1500.0, 6200.0, 1300.0))
-        row.update(拍照位坐标X=1.0, 拍照位坐标Y=2.0, 拍照位坐标Z=3.0)
-        self.assertEqual(M._site_pose(row), [1500.0, 6200.0, 1300.0])
+        row = _db200("2026-12-08 10:07:30.000", (1500., 6200., 1300.))
+        row.update(拍照位坐标X=1., 拍照位坐标Y=2., 拍照位坐标Z=3.)
+        self.assertEqual(M._site_pose(row), [1500., 6200., 1300.])
+
+    def test_default_offset_uses_measured_7_minutes(self):
+        self.assertEqual(M.OFFSET_S, 420.0)
 
 
 if __name__ == "__main__":

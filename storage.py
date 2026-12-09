@@ -204,7 +204,7 @@ CREATE_SQL = {
           `run_id` INT NULL COMMENT '车次',
           `pallet_id` INT NULL COMMENT '托盘',
           `photo_path` VARCHAR(500) NULL COMMENT '本次计算用的照片',
-          `match_time` DATETIME(3) NULL COMMENT '对齐到本机时钟的匹配时间：本机侧=照片工控机时间+偏移，DB侧=received_at',
+          `match_time` DATETIME(3) NULL COMMENT 'DB200信号的received_at（本机钟），同时作为配对去重键',
           `our_x` DOUBLE NULL COMMENT '本机算的插取点X(mm)',
           `our_y` DOUBLE NULL COMMENT '本机算的插取点Y(mm)',
           `our_z` DOUBLE NULL COMMENT '本机算的插取点Z(mm)',
@@ -221,10 +221,10 @@ CREATE_SQL = {
           `run_id` INT NULL COMMENT '车次',
           `measure_id` INT NULL COMMENT '本机radar_measure测量记录',
           `sample_key` CHAR(36) CHARACTER SET ascii NULL COMMENT 'DB200雷达采集批次',
-          `match_time` DATETIME(3) NULL COMMENT '文件名时间+实测偏差；DB侧=received_at',
-          `scan_time` DATETIME NULL COMMENT '文件名解析出的雷达工控机扫描时间',
+          `match_time` DATETIME(3) NULL COMMENT 'DB200信号的received_at（本机钟），同时作为配对去重键',
+          `scan_time` DATETIME NULL COMMENT '配上的ITL文件名解析出的雷达工控机扫描时间',
           `db_received_at` DATETIME(3) NULL COMMENT 'DB200本机采集时间',
-          `time_gap_s` DOUBLE NULL COMMENT 'received_at−(scan_time+偏差)的残差秒数',
+          `time_gap_s` DOUBLE NULL COMMENT '信号工控机时刻−扫描时间的残差秒数（现场计算耗时）',
           PRIMARY KEY (`link_id`), KEY `idx_radar_link_run` (`run_id`),
           KEY `idx_radar_link_time` (`match_time`)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
