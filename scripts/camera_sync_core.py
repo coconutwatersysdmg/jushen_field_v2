@@ -269,8 +269,40 @@ def scan_acknowledged():
     return sys.stdin.readline().rstrip("\r\n") == "CONTINUE"
 
 
-def _all_files(root: Path, *, strict: bool = False, progress=None) -> list[Path]:
-    """一次 scandir 递归列全，避免对每个文件单独发 SMB 请求。"""
+_DATE_DIR_HIK = re.compile(r'^\d{8}$')  # 海康日期文件夹，如 20261209（无横杠）
+
+
+def latest_date_dir(root: Path, pattern: re.Pattern) -> Path | None:
+    """按目录名挑出共享根下最新的日期文件夹；没有合法日期目录时返回 None。
+
+    只认文件名整体匹配 pattern 的目录，并校验是真实日期。目录名定宽，
+    字符串序即时间序。不依赖本机时钟或文件修改时间。
+    """
+    try:
+        entries = list(os.scandir(root))
+    except OSError:
+        return None
+    names = []
+    for entry in entries:
+        if not entry.is_dir(follow_symlinks=False) or entry.is_symlink():
+            continue
+        if not pattern.fullmatch(entry.name):
+            continue
+        try:
+            datetime.strptime(entry.name, '%Y%m%d' if pattern is _DATE_DIR_HIK else '%Y-%m-%d')
+        except ValueError:
+            continue
+        names.append(entry.name)
+    return (Path(root) / max(names)) if names else None
+
+
+def _all_files(root: Path, *, strict: bool = False, progress=None,
+               only_dir: Path | None = None) -> list[Path]:
+    """一次 scandir 递归列全，避免对每个文件单独发 SMB 请求。
+
+    only_dir 指定共享根下的一个子目录（如当天日期文件夹）作为唯一递归入口；
+    返回的文件仍是绝对路径，相对路径基准仍是 root，身份串不变。
+    """
     found: list[Path] = []
     is_junction = getattr(os.path, "isjunction", None)
 
@@ -310,12 +342,13 @@ def _all_files(root: Path, *, strict: bool = False, progress=None) -> list[Path]
         for folder in dirs:
             walk(folder)
 
+    start = str(only_dir) if only_dir is not None else str(root)
     if progress:
         progress.stage = "正在枚举目录"
-        progress.folder = str(root)
+        progress.folder = start
         progress.directories = progress.files = 0
         progress.write(progress.stage)
-    walk(str(root))
+    walk(start)
     if progress:
         progress.write("目录枚举完成，最后访问")
         progress.stage = "正在整理扫描结果，最后访问"
@@ -423,7 +456,10 @@ def source_baseline_stamp(root, device, *, progress=None):
     root = Path(root)
     if not root.is_dir():
         raise FileNotFoundError(root)
-    files = _all_files(root, strict=True, progress=progress)
+    # 海康共享按 YYYYMMDD 分日期文件夹，只进当天目录建基线；历史日期不递归。
+    # 相对路径仍以 root 为基准（_all_files 传入 only_dir 只改递归起点）。
+    only_dir = latest_date_dir(root, _DATE_DIR_HIK) if device == "hik" else None
+    files = _all_files(root, strict=True, progress=progress, only_dir=only_dir)
     return max((s for s, _ in _primary_images(files, device)), default="")
 
 
@@ -776,7 +812,9 @@ def pull_latest_groups_hik(*, host: str, user: str, password: str, source: str,
     if _capture_paused():
         return
     hik = _hik_group_modules()
-    files = _all_files(root, strict=bool(request_id))
+    # 只递归最新日期文件夹，避免整棵共享树逐个日期扫描；相对路径基准仍是 root。
+    only_dir = latest_date_dir(root, _DATE_DIR_HIK)
+    files = _all_files(root, strict=bool(request_id), only_dir=only_dir)
     groups = hik.group_captures(files, gap_s=gap_s)
     local = _all_files(dest) if dest.is_dir() and not request_id else []
     have = {str(p.relative_to(dest)) for p in local}
