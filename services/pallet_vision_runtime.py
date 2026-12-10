@@ -11,8 +11,15 @@ _SIGNATURES={}
 
 
 class PalletVisionRuntime:
-    def __init__(self,detector_factory=None):
+    def __init__(self,detector_factory=None,hole_detector=None):
         self._models={};self._versions={};self._lock=RLock();self._factory=detector_factory
+        self._hole_detector=hole_detector  # 可注入的整图双孔检测器；None 时按需要懒加载
+
+    def _get_hole_detector(self):
+        if self._hole_detector is None:
+            from services.hole_full_detector import detect_holes
+            self._hole_detector=detect_holes
+        return self._hole_detector
 
     def _create_detector(self,task):
         if self._factory:return self._factory(task)
@@ -21,15 +28,17 @@ class PalletVisionRuntime:
 
     @staticmethod
     def model_signature(phase,material='auto'):
-        files=[ROOT/'weights'/('holes.pt' if phase=='pick' else 'direct.pt')]
+        files=[ROOT/'weights'/('holes_full_best.pt' if phase=='pick' else 'direct.pt')]
         files += list((ROOT/'common').glob('*.py'))+[Path(__file__),Path(__file__).with_name('mech_geometry.py'),Path(__file__).with_name('mech_depth_projection.py'),Path(__file__).with_name('pallet_positions.py')]
-        if phase=='pick':files.append(Path(__file__).with_name('mech_pick_radius.py'))
+        if phase=='pick':
+            files.append(Path(__file__).with_name('mech_pick_radius.py'))
+            files.append(Path(__file__).with_name('hole_full_detector.py'))
         else:files.append(Path(__file__).with_name('mech_lateral_offset.py'))
         profile=ROOT.parents[1]/'camera_config/mech_calibration.json'
         if profile.is_file():files.append(profile)
         version=(phase,material,tuple((str(p),p.stat().st_size,p.stat().st_mtime_ns) for p in sorted(files)))
         if version in _SIGNATURES:return _SIGNATURES[version]
-        h=hashlib.sha256(f'{phase}|{material}|holes-only-direct-stack-world-v2'.encode())
+        h=hashlib.sha256(f'{phase}|{material}|full-image-holes-direct-stack-world-v3'.encode())
         for path in sorted(files):h.update(path.read_bytes())
         _SIGNATURES[version]=h.hexdigest()
         return _SIGNATURES[version]
@@ -41,9 +50,15 @@ class PalletVisionRuntime:
         upright=cv2.rotate(bgr,cv2.ROTATE_90_CLOCKWISE) if rotated else bgr.copy()
         task='center' if phase=='pick' else 'offset'
         if cached_prediction is not None:prediction=dict(cached_prediction)
+        elif phase=='pick':
+            # 新交付整图双孔模型只认原始横图（宽>高）。bgr 是相机原图：
+            # rotated=True 表示它本就是横图（upright 才需要旋转），直接送入；
+            # rotated=False 表示已是竖图，先确定性转回横图（90CCW，可逆），不猜测。
+            original=cv2.rotate(bgr,cv2.ROTATE_90_COUNTERCLOCKWISE) if not rotated else bgr
+            prediction=self._get_hole_detector()(Image.fromarray(cv2.cvtColor(original,cv2.COLOR_BGR2RGB)))
         else:
             with self._lock:
-                weight=ROOT/'weights'/('holes.pt' if task=='center' else 'direct.pt')
+                weight=ROOT/'weights'/'direct.pt'
                 version=(weight.name,weight.stat().st_size,weight.stat().st_mtime_ns)
                 if task not in self._models or self._versions.get(task)!=version:
                     self._models[task]=self._create_detector(task)

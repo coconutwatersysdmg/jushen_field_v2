@@ -70,16 +70,23 @@ class AlgorithmTests(unittest.TestCase):
 
     def test_runtime_infers_before_thumbnail_and_reuses_correct_models_by_phase(self):
         from services.pallet_vision_runtime import PalletVisionRuntime
-        calls=[];created=[]
-        runtime=PalletVisionRuntime(detector_factory=lambda task:(created.append(task) or object()))
+        calls=[];created=[];hole_calls=[]
+        def hole_detect(image):
+            hole_calls.append(image.size)
+            return dict(task='center',success=False,status='review',unit='px',failure_reason='check')
+        runtime=PalletVisionRuntime(
+            detector_factory=lambda task:(created.append(task) or object()),
+            hole_detector=hole_detect)
         def detect(source,task,**kw):
             calls.append((source.size,task));return dict(task=task,success=False,status='review',unit='px',failure_reason='check')
-        bgr=np.zeros((1500,2000,3),np.uint8)
+        bgr=np.zeros((1500,2000,3),np.uint8)  # 竖图数组；pick 会还原成横图喂整图模型
         with patch('algorithm_modules.pallet_vision_module.common.engine.detect',side_effect=detect):
             runtime.process(bgr,'pick');runtime.process(bgr,'pick');runtime.process(bgr,'place')
-        self.assertEqual([t for size,t in calls],['center','center','offset'])
+        # pick 走注入的整图双孔检测器（横图 2000x1500），place 走 direct.pt 竖图链路
+        self.assertEqual(hole_calls,[(2000,1500),(2000,1500)])
+        self.assertEqual([t for size,t in calls],['offset'])
         self.assertTrue(all(size==(1500,2000) for size,t in calls))
-        self.assertEqual(created,['center','offset'])
+        self.assertEqual(created,['offset'])
 
     def test_preview_pixels_do_not_write_database_and_pixel_center_is_not_xyz(self):
         from services.mech_capture_store import MechCaptureStore

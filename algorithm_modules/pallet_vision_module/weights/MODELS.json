@@ -12,9 +12,10 @@
   "weights": {
     "direct.pt": "3334df2c30a8b9fef4905e605904921c9fce135eefacbefe09f892280b8e95a3",
     "holes.pt": "46b3eed4e4d387aec90da0609a2c17ecf62b208800f9d07746f629dc506d96f0",
-    "offset.pt": "33eaa4169f1993b388edb145dddf47c899ae02298582d50965e200f2f361b12c"
+    "offset.pt": "33eaa4169f1993b388edb145dddf47c899ae02298582d50965e200f2f361b12c",
+    "holes_full_best.pt": "7b59a64e2ae9b870a541dd80461cb9cdd7f011d7a56b1063662a6b428b8a39a8"
   },
-  "note": "direct为既有20轮；offset按验证选择；holes为本轮局部候选，是否启用由center_config决定",
+  "note": "direct为既有20轮；offset按验证选择；holes为本轮局部候选（保留回退）；pick插孔已换用整图交付模型 holes_full_best.pt，参数 imgsz=1280/conf=0.25/iou=0.7、仅横图",
   "edge_guard": {
     "version": "20261204",
     "weights_retrained": false,
