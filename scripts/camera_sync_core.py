@@ -593,7 +593,8 @@ def _capture_paused():
     return bool(marker and Path(marker).is_file())
 
 
-def _select_request(root, dest, request_id, items, count, *, accept_since=None):
+def _select_request(root, dest, request_id, items, count, *, accept_since=None,
+                    require_baseline=False):
     """Persist this exact selection before copying, so retries cannot acquire a later group."""
     path = _cursor_path(root, dest)
     store = _archive_services()
@@ -607,6 +608,11 @@ def _select_request(root, dest, request_id, items, count, *, accept_since=None):
         held = bool(receipt and receipt.get("mech_hold"))
         baseline_ready = state.get("primed", False)
         missing_groups = state.get("mech_missing_groups", 0)
+        if receipt is None and require_baseline and not baseline_ready:
+            # The listening-session baseline is still scanning. Do not reserve a
+            # partial batch or advance the cursor before its boundary is known.
+            log("NOT_ENOUGH_GROUPS：等待海康启动基线完成")
+            return None
         # A shutter may have been put on hold while its scan was in flight.
         # Its finished inventory can account for missed groups, but can never bind to this key.
         if receipt is None or (held and baseline_ready and missing_groups):
@@ -859,7 +865,8 @@ def pull_latest_groups_hik(*, host: str, user: str, password: str, source: str,
     if request_id:
         primary = dict((p, stamp) for stamp, p in _primary_images(files, "hik"))
         items = [(stamp, p) for p, stamp in primary.items()]
-        selected_files = _select_request(root, dest, request_id, items, count, accept_since=since)
+        selected_files = _select_request(root, dest, request_id, items, count,
+                                         accept_since=since, require_baseline=True)
         if not selected_files:
             if selected_files is None:
                 log(f"NOT_ENOUGH_GROUPS：等待本次 {count} 个角点")

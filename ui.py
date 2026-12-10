@@ -56,6 +56,8 @@ from services import hik_db200_compare, radar_db200_compare
 from mech_camera_workspace import PoseCoordinatesGrid,pallet_position
 
 QML_FILE = Path(__file__).resolve().parent / "twin" / "qml" / "TwinScene.qml"
+HIK_IMAGE_WAIT_SECONDS = 300
+HIK_IMAGE_RETRY_MS = 3000
 CENTER_TABS = ("数字孪生", "实时雷达", "角点精定位", "托盘插孔识别", "货物动态监测", "下传记录")
 # 左侧步骤 → 中间 tab（CENTER_TABS 的下标），点步骤时直接跳过去看结果
 STEP_TAB_INDEX = {
@@ -209,9 +211,9 @@ class MainWindow(QMainWindow):
         self._mech_wait_logged = False
         # 海康独立信号通道：一个信号=一个角点，整车拍完再统一登记/计算。
         self._hik_signals: list[tuple[str, str]] = []
-        self._hik_batch_timer = QTimer(self)       # 攒够角点数后的短确认
+        self._hik_batch_timer = QTimer(self)       # 信号齐数后在下一轮事件循环立即取图
         self._hik_batch_timer.setSingleShot(True)
-        self._hik_batch_timer.setInterval(5000)
+        self._hik_batch_timer.setInterval(0)
         self._hik_batch_timer.timeout.connect(self._on_hik_quiet)
         self._hik_quiet_timer = QTimer(self)       # 角点数不足时的长静默兜底
         self._hik_quiet_timer.setSingleShot(True)
@@ -220,6 +222,7 @@ class MainWindow(QMainWindow):
         self._hik_batch_busy = False
         self._hik_fetch_process = None
         self._hik_fetch_retries = 0
+        self._hik_fetch_deadline = None
         self._hik_run_id = None
         self._hik_active_batch = None  # immutable (run ID, ordered signals, shot plan)
         self._hik_conflicted = False
@@ -1123,6 +1126,7 @@ class MainWindow(QMainWindow):
             self._hik_signals.clear()
             self._hik_active_batch = self._hik_run_id = None
             self._hik_batch_busy = self._hik_conflicted = False
+            self._hik_fetch_deadline = None
             self._mech_active_key = self._mech_ready_group = None
             self._hik_fetch_process = None
             if hasattr(self.monitor, 'suspend_field'):
@@ -1489,13 +1493,22 @@ class MainWindow(QMainWindow):
         self._hik_batch_busy = True
         self._hik_conflicted = False
         self._hik_fetch_retries = 0
+        self._hik_fetch_deadline = monotonic() + HIK_IMAGE_WAIT_SECONDS
         self._start_hik_group_fetch(len(plan))
 
     def _finish_hik_batch(self):
         self._hik_active_batch = None
         self._hik_batch_busy = self._hik_conflicted = False
+        self._hik_fetch_deadline = None
         if self._hik_signals:
-            self._hik_batch_timer.start()
+            if not self._hik_quiet_timer.isActive():
+                self._hik_quiet_timer.start()
+            try:
+                plan = self._hik_plan(self._hik_run_id)
+            except Exception:
+                plan = ()
+            if plan and len(self._hik_signals) >= len(plan):
+                self._hik_batch_timer.start()
 
     def _capture_ambiguous(self, device, key, reason=''):
         if device == 'hik' and self._hik_active_batch and key == self._hik_active_batch[1][0]['sample_key']:
@@ -1643,6 +1656,7 @@ class MainWindow(QMainWindow):
                     self._hik_batch_busy = True
                     self._hik_conflicted = False
                     self._hik_fetch_retries = 0
+                    self._hik_fetch_deadline = monotonic() + HIK_IMAGE_WAIT_SECONDS
                     self._start_hik_group_fetch(len(plan))
                 elif device == 'mech':
                     self._import_interrupted_pick(key, files)
@@ -1665,11 +1679,19 @@ class MainWindow(QMainWindow):
         if not batch:
             return
         self._hik_fetch_retries += 1
-        if self._hik_conflicted or self._hik_fetch_retries > 3:
-            self._log(f'[海康] 流程 {batch[0]} 未能取得唯一的完整照片组，待核对')
+        if self._hik_conflicted:
+            self._log(f'[海康] 流程 {batch[0]} 取图期间又收到角点信号，照片归属待核对')
             self._finish_hik_batch()
             return
-        QTimer.singleShot(3000, lambda: self._start_hik_group_fetch(len(batch[2]))
+        if self._hik_fetch_deadline is None:
+            self._hik_fetch_deadline = monotonic() + HIK_IMAGE_WAIT_SECONDS
+        if monotonic() >= self._hik_fetch_deadline:
+            self._log(f'[海康] 流程 {batch[0]} 等待照片 {HIK_IMAGE_WAIT_SECONDS} 秒后仍未取得完整照片组，待核对')
+            self._finish_hik_batch()
+            return
+        if self._hik_fetch_retries == 1:
+            self._log(f'[海康] 流程 {batch[0]} 照片尚未齐全或写稳，继续等待并重试')
+        QTimer.singleShot(HIK_IMAGE_RETRY_MS, lambda: self._start_hik_group_fetch(len(batch[2]))
                           if self._hik_active_batch is batch else None)
 
     def _on_hik_group_ready(self, body: str) -> None:

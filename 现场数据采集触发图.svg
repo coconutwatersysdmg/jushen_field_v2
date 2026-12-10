@@ -45,15 +45,15 @@
 <line x1="773" y1="961" x2="1335" y2="961" stroke="#d6e1e8" stroke-width="2"/>
 <text x="773" y="571" font-family="Microsoft YaHei" font-size="29" font-weight="700" fill="#337954">PLC 触发</text>
 <text x="773" y="605" font-family="Microsoft YaHei" font-size="22" font-weight="400" fill="#18334e">DBX100.0 每拍上升沿记 1 条角点信号</text>
-<text x="773" y="635" font-family="Microsoft YaHei" font-size="22" font-weight="400" fill="#18334e">平板累计 4 条；高低板累计 6 条</text>
-<text x="773" y="665" font-family="Microsoft YaHei" font-size="22" font-weight="400" fill="#18334e">收齐后等 5 秒，去工控机取图</text>
+<text x="773" y="635" font-family="Microsoft YaHei" font-size="22" font-weight="400" fill="#18334e">平板等 4 条；高低板等 6 条</text>
+<text x="773" y="665" font-family="Microsoft YaHei" font-size="22" font-weight="400" fill="#18334e">收齐立即扫描工控机</text>
 <text x="773" y="695" font-family="Microsoft YaHei" font-size="22" font-weight="400" fill="#18334e">未收齐且 60 秒无新信号：待核对</text>
 <text x="773" y="789" font-family="Microsoft YaHei" font-size="29" font-weight="700" fill="#337954">工控机取文件</text>
 <text x="773" y="825" font-family="Microsoft YaHei" font-size="22" font-weight="400" fill="#18334e">平板取本次最新 4 张角点图</text>
 <text x="773" y="855" font-family="Microsoft YaHei" font-size="22" font-weight="400" fill="#18334e">高低板取本次最新 6 张角点图</text>
-<text x="773" y="885" font-family="Microsoft YaHei" font-size="22" font-weight="400" fill="#18334e">每张连同深度 / XYZ 等配套文件</text>
-<text x="773" y="915" font-family="Microsoft YaHei" font-size="22" font-weight="400" fill="#18334e">计算所需先拷，PLY 后台补拷</text>
-<text x="773" y="945" font-family="Microsoft YaHei" font-size="22" font-weight="400" fill="#18334e">仅认领未使用的新图；歧义待核对</text>
+<text x="773" y="885" font-family="Microsoft YaHei" font-size="22" font-weight="400" fill="#18334e">只认领新图；未齐/未写稳每 3 秒重试</text>
+<text x="773" y="915" font-family="Microsoft YaHei" font-size="22" font-weight="400" fill="#18334e">5 分钟仍未齐：待核对；歧义立即待核对</text>
+<text x="773" y="945" font-family="Microsoft YaHei" font-size="22" font-weight="400" fill="#18334e">配套深度/XYZ 先拷，PLY 后台补拷</text>
 <text x="773" y="1025" font-family="Microsoft YaHei" font-size="29" font-weight="700" fill="#337954">角点精定位</text>
 <text x="773" y="1065" font-family="Microsoft YaHei" font-size="24" font-weight="400" fill="#18334e">平板 P3 → P4 → P1 → P2</text>
 <text x="773" y="1101" font-family="Microsoft YaHei" font-size="24" font-weight="400" fill="#18334e">高低板 P7 → P8 → P4 → P3 → P1 → P2</text>
