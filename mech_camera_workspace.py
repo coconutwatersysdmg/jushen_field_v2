@@ -13,6 +13,11 @@ from services.hole_full_detector import WEIGHTS as PICK_WEIGHTS, configured_mode
 from services.pallet_positions import pallet_number,pallet_slot,pallet_position,monitoring_edge
 
 
+# A set of fork events can be displayed before the PLC confirms its vehicle.
+# It is never a database run_id.
+_AWAITING_RADAR = object()
+
+
 class PalletPhotoCard(QFrame):
     selected=Signal(int)
 
@@ -260,13 +265,17 @@ class MechCameraWorkspace(QObject):
 
     @property
     def current_record(self):
-        record=dict(self._records.get(self._selected_round,{}))
+        record = {} if self.awaiting_radar and self.phase == 'place' else dict(self._records.get(self._selected_round, {}))
         record.update(camera_kind=self.phase,round_no=self._selected_round,
                       photo_path=record.get(self.phase+'_photo_path') or '')
         return record
 
     @property
     def current_path(self):return self.current_record['photo_path']
+
+    @property
+    def awaiting_radar(self):
+        return self._scope is _AWAITING_RADAR
 
     @property
     def current_output(self):
@@ -345,7 +354,7 @@ class MechCameraWorkspace(QObject):
                                           and state in (None, '', 'cancelled', 'review'))
         self.cancel_manual_button.setEnabled(truck and state in ('preflight', 'armed'))
         transferable = state != 'available' or bool(record.get('_manual_capture_path'))
-        self.observation_button.setEnabled(not self.preview_active and not saved and transferable
+        self.observation_button.setEnabled(not self.awaiting_radar and not self.preview_active and not saved and transferable
                                            and state not in ('preflight', 'armed', 'preview'))
         if not live:
             return
@@ -399,7 +408,8 @@ class MechCameraWorkspace(QObject):
             if run_algorithm and hasattr(self.processor,'mech_model_signature') else None)
         from services.mech_field_samples import capture_context_signature
         context=capture_context_signature(record,phase)
-        identity=(scope,record.get('pallet_id'),number,phase,str(path),signature,run_algorithm,material,model_signature,context,generation)
+        identity=(scope,record.get('pallet_id'),record.get('_pick_event_key'),number,phase,str(path),signature,
+                  run_algorithm,material,model_signature,context,generation)
         if previous and previous['identity'] == identity:
             return previous
         job=dict(device='mech',phase=phase,round_no=number,run_id=scope,path=str(path),
@@ -420,7 +430,19 @@ class MechCameraWorkspace(QObject):
             self.processor.cancel_mech_waiting(scope=old_live_scope)
         self._live_sync=(rows,scope,default_count)
         if self.preview_active:rows=self._preview_rows;scope=('sample_preview',self._preview_source,self._preview_epoch)
+        elif self.field_mode and scope is None:
+            rows = [r for r in rows if r.get('_pick_pending_vehicle') and r.get('_pick_event_key')]
+            if rows:
+                scope = _AWAITING_RADAR
+        selected_event = None
+        pending_images = {}
         if scope!=self._scope:
+            if self.awaiting_radar and isinstance(scope, int):
+                selected_event = self._records.get(self._selected_round, {}).get('_pick_event_key')
+                for number, record in self._records.items():
+                    view = self.pages['pick'].cards[number].image
+                    if view.source_signature and not view.image.isNull():
+                        pending_images[record['_pick_event_key']] = (view.source_signature, view.image)
             if not self.field_mode and self._scope!=self._live_sync[1] and hasattr(self.processor,'cancel_mech_waiting'):
                 self.processor.cancel_mech_waiting(scope=self._scope)
             self._scope=scope;self._records={};self._jobs={};self._results={};self._selected_round=1
@@ -429,8 +451,11 @@ class MechCameraWorkspace(QObject):
         records={}
         for row in sorted(rows,key=lambda r:r.get('pallet_id') or 0):
             number=pallet_number(row.get('round_no'))
-            if (self.preview_active or row.get('run_id')==scope) and number is not None:
+            if (self.preview_active or self.awaiting_radar
+                    or (not row.get('_pick_pending_vehicle') and row.get('run_id')==scope)) and number is not None:
                 record = dict(row)
+                if selected_event and record.get('_pick_event_key') == selected_event:
+                    self._selected_round = number
                 if record.get('_manual_capture_state') == 'available' and not record.get('place_photo_path'):
                     record['place_photo_path'] = record.get('_manual_capture_path')
                     record['place_capture_meta_json'] = '{}'
@@ -445,6 +470,8 @@ class MechCameraWorkspace(QObject):
         for number,record in records.items():
             for phase,page in self.pages.items():
                 key=(phase,number);raw=record.get(phase+'_photo_path');card=page.cards[number]
+                if self.awaiting_radar and phase != 'pick':
+                    continue
                 if not raw:continue
                 path=Path(raw).resolve()
                 if not path.is_file():
@@ -457,15 +484,21 @@ class MechCameraWorkspace(QObject):
                 if self.field_mode and phase == 'place' and not self.preview_active:
                     # A manually attached observation photo only needs decoding.
                     run_algorithm = False
-                if phase == 'pick' and record.get('_pick_preview_only'):
+                if self.awaiting_radar or (phase == 'pick' and record.get('_pick_preview_only')):
                     run_algorithm = False
                 try:
                     generation=self._preview_generation[phase] if self.preview_active else 0
-                    job=self.build_job(record,phase,path,signature,scope,number,run_algorithm=run_algorithm,generation=generation,previous=self._jobs.get(key))
+                    job=self.build_job(record,phase,path,signature,None if self.awaiting_radar else scope,number,
+                                       run_algorithm=run_algorithm,generation=generation,previous=self._jobs.get(key))
                 except (ValueError,OSError,TypeError) as exc:
                     self._jobs.pop(key,None);self._results.pop(key,None);card.clear();card.image.setToolTip(str(exc));continue
                 if self._jobs.get(key,{}).get('identity') == job['identity']:continue
                 self._jobs[key]=job;self._results.pop(key,None);card.clear();card.state.setText('读取中')
+                prior = pending_images.get(record.get('_pick_event_key')) if phase == 'pick' else None
+                if prior and prior[0] == signature:
+                    card.image.source_path = str(path)
+                    card.image.source_signature = signature
+                    card.image.set_image(prior[1])
                 self.submit_job(job)
         for key in set(self._jobs)-active:
             self._jobs.pop(key,None);self._results.pop(key,None)
@@ -478,6 +511,7 @@ class MechCameraWorkspace(QObject):
             page.live_button.setVisible(self.preview_active)
             page.run_button.setVisible(self.preview_active)
             page.notice.setText('现场样本预览 · 临时排位，不保存' if self.preview_active else
+                '已收到叉取信号，等待雷达确认流水号' if self.awaiting_radar and phase == 'pick' else
                 '已收到图像，等待对应排位和拍照阶段' if self._received else '从车头向车尾 · 先右后左')
         self.select_round(self._selected_round)
         if self._simulation_waiting is not None and self._simulation_waiting not in self._jobs:

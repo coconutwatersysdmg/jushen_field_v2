@@ -10,7 +10,7 @@ from pathlib import Path
 
 from scripts.camera_sync_core import RGB_STAMP
 from services.vehicle_archive import (
-    _capture_scope, _digest, _load, _lock, _safe_join, _save, archive_file,
+    _capture_scope, _digest, _load, _lock, _lock_dir, _safe_join, _save, archive_file,
 )
 
 
@@ -39,15 +39,20 @@ def archive_state(root, source, primary):
     return _load(path).get("status", "queued") if path.is_file() else "queued"
 
 
+def _review_key(primary):
+    return _digest("mech-index-review|" + str(primary).casefold())
+
+
 def queue_mech_review(source, stage, primary, reason):
     """Register a source-relative candidate for the existing background review archive."""
-    from scripts.camera_sync_core import _cursor_path, _receipt_path
+    from scripts.camera_sync_core import _cursor_path, _owner_path, _receipt_path
     rel = _relative_rgb(primary)
     cursor = _cursor_path(source, stage)
-    key = _digest("mech-index-review|" + str(rel).casefold())
+    key = _review_key(rel)
     path = _receipt_path(cursor, "unmatched", key)
-    if not path.is_file():
-        _save(path, dict(files=[rel.as_posix()], reason=str(reason), shared_source=True))
+    with _lock(cursor.with_suffix(".lock")):
+        if not _owner_path(cursor, rel).is_file() and not path.is_file():
+            _save(path, dict(files=[rel.as_posix()], reason=str(reason), shared_source=True))
 
 
 def archive_manual_preview(db, source, base_stage, primary, stamp, run_id, pallet_seq, *, root=None):
@@ -146,6 +151,34 @@ def _signature(path):
     if not info.st_size:
         raise OSError(f"源文件尚未写完 {path.name}")
     return (info.st_size, info.st_mtime_ns)
+
+
+def restore_review_files(root, source, stage, primary, stamp, phase):
+    """Reuse this exact exposure's verified local review copy, retaining its original share identity."""
+    rel = _relative_rgb(primary, stamp)
+    receipt = _lock_dir(root) / '待核对' / 'mech' / (_review_key(rel) + '.json')
+    if not receipt.is_file():
+        return None
+    review = Path(root) / '_待核对' / 'mech' / _digest(str(source).casefold())[:16]
+    index = _load(receipt)
+    versions = index.get('observed', {})
+    if rel.as_posix() not in versions or not _safe_join(review, rel).is_file():
+        return None
+    files = [rel]
+    if phase == 'inputs':
+        files, missing = _input_files(review, rel, stamp, lambda *_: None)
+        if missing:
+            return None
+    bundle = pick_stage(stage, source, rel)
+    for path in files:
+        local = _safe_join(review, path)
+        if not local.is_file() or list(_signature(local)) != versions.get(path.as_posix()):
+            return None
+    for path in files:
+        archive_file(_safe_join(review, path), _safe_join(bundle, path), link=True)
+    if phase == 'inputs':
+        mech_input_bundle([bundle / path for path in files])
+    return [path.as_posix() for path in files]
 
 
 def _check_cancelled(cancelled):

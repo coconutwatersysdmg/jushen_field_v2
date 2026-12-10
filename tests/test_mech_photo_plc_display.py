@@ -109,8 +109,23 @@ class MechPhotoPlcTests(unittest.TestCase):
             confirmed, after = MainWindow._plc_signal_for_pick_photo(target, record, photo)
         self.assertEqual(pending['vehicle_cycle_id'], record['run_id'])
         self.assertEqual(confirmed['vehicle_cycle_id'], record['run_id'])
-        self.assertIn('待下辆车流水号 · 第 1 托', first)
+        self.assertIn('待雷达确认流水号 · 第 1 托', first)
         self.assertIn('流水号 317 · 第 1 托', after)
+
+    def test_early_fork_queues_and_displays_its_own_signal_before_radar(self):
+        target = self.controller()
+        target._display_run_id = None
+        early = dict(sample_key='first', vehicle_cycle_id=9, pallet_seq=1, vehicle_serial=None)
+        with patch('services.mech_db200_compare.fetch_signal', side_effect=[early, OSError('数据库稍后重试')]):
+            MainWindow._queue_mech_signal(target, 'first', '09:00')
+            MainWindow._queue_mech_signal(target, 'second', '09:05')
+        self.assertEqual(target._mech_picks.queue.submit.call_args_list,
+                         [call('first', 9, 1), call('second', None, None)])
+        target._mech_picks.queue.scan_gap.assert_not_called()
+        record = dict(_pick_pending_vehicle=True, _pick_event_key='first', _pick_signal=early)
+        self.assertEqual(MainWindow._plc_signal_for_pick_photo(target, record, None)[0], early)
+        record['_pick_event_key'] = 'other'
+        self.assertIsNone(MainWindow._plc_signal_for_pick_photo(target, record, None)[0])
 
     def test_previously_registered_photo_cannot_be_reused_for_new_signal(self):
         target = self.controller()

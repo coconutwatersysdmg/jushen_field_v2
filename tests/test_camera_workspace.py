@@ -140,6 +140,47 @@ class CameraTests(unittest.TestCase):
             cached=runtime.process(dict(job,cached_prediction=prediction))
             self.assertEqual(calls,[(60,100,3)]);self.assertTrue(cached['from_cache'])
 
+    def test_fork_before_radar_previews_exact_photo_and_promotes_selection_by_event(self):
+        with TemporaryDirectory() as folder:
+            path = self.images(folder, 1)[0]['photo_path']
+            early = dict(_pick_pending_vehicle=True, _pick_event_key='fork-A', run_id=9,
+                         round_no=2, pick_photo_path=path, pick_capture_meta_json='{}')
+            orphan = dict(run_id=None, round_no=1, pick_photo_path=path)
+            processor = Processor()
+            view = CameraWorkspace(processor=processor)
+            view.mech.manual_capture_enabled = True
+            completed = []
+            view.captureProcessed.connect(completed.append)
+            try:
+                view.sync([], [orphan, early], strict_scope=True)
+                job, = processor.jobs
+                self.assertTrue(view.mech.awaiting_radar)
+                self.assertEqual(set(view.mech._records), {2})
+                self.assertIsNone(job['run_id'])
+                self.assertFalse(job['run_algorithm'])
+                view.mech.select_round(2)
+                view._on_processed(dict(job=job, rgb=np.zeros((12, 20, 3), dtype=np.uint8)))
+                self.assertFalse(view.mech.pages['pick'].cards[2].image.image.isNull())
+                self.assertEqual(completed, [])
+                view.mech.set_phase('place')
+                self.assertFalse(view.mech.current_path)
+                self.assertFalse(view.mech.observation_button.isEnabled())
+                self.assertFalse(view.mech.arm_manual_button.isEnabled())
+                view.mech.set_phase('pick')
+
+                view.reset_live_scope(next_run=9)
+                confirmed = dict(early, _pick_pending_vehicle=False, round_no=3, pallet_id=11)
+                view.sync([], [confirmed], run_id=9, strict_scope=True)
+                self.assertFalse(view.mech.awaiting_radar)
+                self.assertEqual(view.mech.current_record['round_no'], 3)
+                self.assertFalse(view.mech.pages['pick'].cards[3].image.image.isNull())
+                self.assertTrue(processor.jobs[-1]['run_algorithm'])
+                view._on_processed(dict(job=job, rgb=np.zeros((12, 20, 3), dtype=np.uint8)))
+                self.assertTrue(view.mech.pages['pick'].cards[2].image.image.isNull())
+                self.assertEqual(completed, [])
+            finally:
+                view.shutdown()
+
     def test_manual_field_observation_decodes_its_photo_without_starting_inference(self):
         with TemporaryDirectory() as folder:
             path = self.images(folder, 1)[0]['photo_path']

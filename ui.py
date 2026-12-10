@@ -1227,7 +1227,7 @@ class MainWindow(QMainWindow):
             self.radar_preview.set_input_path('', mode='automatic')
             if hasattr(self.radar_preview, 'set_auto_mode'):
                 self.radar_preview.set_auto_mode(True)
-        self.camera_workspace.reset_live_scope()
+        self.camera_workspace.reset_live_scope(next_run=run_id)
         for table in (self.tb_hik_camera_compare, self.tb_pick_compare, self.tb_monitor_compare):
             table.setRowCount(0)
         self.refresh()
@@ -1257,7 +1257,7 @@ class MainWindow(QMainWindow):
         pallet_rows = self._display_rows('pallet_task', order='pallet_id') if pallet_rows is None else pallet_rows
         if self.field_receiver:
             board = {} if self._display_board is None else {'is_high_low_board': self._display_board == 'high_low'}
-            if self._mech_picks and self._display_run_id is not None:
+            if self._mech_picks and (self._display_run_id is not None or self._field_listening):
                 pallet_rows = self._mech_picks.display_rows(self._display_run_id, pallet_rows)
             self.camera_workspace.sync(hik_rows, pallet_rows, run_id=self._display_run_id,
                 board_result=board, strict_scope=True, pallet_count=1)
@@ -1740,15 +1740,21 @@ class MainWindow(QMainWindow):
     def _queue_mech_signal(self, sample_key, received_at):
         key = str(sample_key)
         try:
-            signal = mech_db200_compare.fetch_signal(self.db, key)
-            if not signal or not signal.get('vehicle_cycle_id') or not signal.get('pallet_seq'):
-                raise ValueError('原始叉取记录尚无车次或托盘号')
-            run, number = int(signal['vehicle_cycle_id']), int(signal['pallet_seq'])
+            signal = mech_db200_compare.fetch_signal(self.db, key) or {}
+        except Exception as exc:
+            # The event has already been committed. Start the photo lookup now;
+            # the worker can reread the original PLC row using this exact key.
+            self._log(f'[梅卡] 叉取 {key[:8]} 已到，稍后补读该笔 PLC 记录：{exc}')
+            signal = {}
+        try:
+            run, number = signal.get('vehicle_cycle_id'), signal.get('pallet_seq')
             self._mech_picks.queue.submit(key, run, number)
             self._mech_picks.wake()
-            self._log(f'[梅卡] 流程 {run} 第 {number} 托已记入叉取照片名单（{key[:8]}）')
+            serial = signal.get('vehicle_serial')
+            owner = f'流水号 {serial}' if serial is not None else '待雷达确认流水号'
+            slot = f'第 {number} 托' if number else '托盘序号待确认'
+            self._log(f'[梅卡] {owner} · {slot} 已记入叉取照片名单（{key[:8]}）')
         except Exception as exc:
-            # A PLC row without a known owner must not leave its photo available for the next pick.
             self._mech_picks.queue.scan_gap()
             self._interrupted_captures.mark_mech_review(key, str(exc))
             self._log(f'[梅卡] 信号 {key[:8]} 已保留待核对：{exc}')
@@ -1944,8 +1950,17 @@ class MainWindow(QMainWindow):
     def _plc_signal_for_pick_photo(self, record, path):
         if record.get('_sample_preview') or self.camera_workspace.mech.preview_active:
             return None, '样本预览'
+        if record.get('_pick_pending_vehicle') and self._display_run_id is None:
+            key = record.get('_pick_event_key')
+            signal = record.get('_pick_signal') or {}
+            if signal.get('sample_key') != key or not key:
+                signal = None
+            return signal, record.get('_pick_transfer') or '等待雷达确认流水号'
         if record.get('_pick_event_key') and record.get('run_id') == self._display_run_id:
-            signal = mech_db200_compare.fetch_signal(self.db, record['_pick_event_key'])
+            try:
+                signal = mech_db200_compare.fetch_signal(self.db, record['_pick_event_key'])
+            except Exception:
+                return None, 'PLC 记录待读取'
             if signal and (signal.get('vehicle_cycle_id'), signal.get('pallet_seq')) == (
                     record['run_id'], record['round_no']):
                 return signal, record['_pick_transfer']
@@ -1964,7 +1979,7 @@ class MainWindow(QMainWindow):
                 '已匹配 PLC 叉取信号' if signal else '待匹配')
             if signal and signal.get('vehicle_cycle_id'):
                 serial = signal.get('vehicle_serial')
-                owner = f'流水号 {serial}' if serial is not None else '待下辆车流水号'
+                owner = f'流水号 {serial}' if serial is not None else '待雷达确认流水号'
                 status = f'{owner} · 第 {signal["pallet_seq"]} 托 · {status}'
         except Exception:
             signal, status = None, 'PLC 绑定读取失败'
@@ -2057,10 +2072,18 @@ class MainWindow(QMainWindow):
                 plc_capture = [plc.get('拍照位坐标' + axis) for axis in 'XYZR']
                 plc_pick = [plc.get('拍照结果坐标' + axis) for axis in 'XYZ']
                 captured_at=captured_at or record.get('started_at')
+                source_file = record.get('_pick_source_rgb') or path
+                serial = plc.get('vehicle_serial')
+                if record.get('_pick_pending_vehicle'):
+                    serial = '待雷达确认'
+                elif (serial is None and not record.get('_sample_preview')
+                      and record.get('run_id') and record['run_id'] == self._display_run_id):
+                    serial = self.field_session_serial
                 pairs=[['当前排位',position,''],['拍照位 PLC 坐标','',''],
-                    ['插取点坐标','',''],['图像文件',Path(path).name if path else None,''],
-                    ['拍照时间',captured_at,''],['流程编号',record.get('run_id'),''],
-                    ['来源','现场样本预览 · 不保存' if record.get('_sample_preview') else '实拍记录', match_status]]
+                    ['插取点坐标','',''],['图像文件',Path(source_file).name if source_file else None,''],
+                    ['拍照时间',captured_at,''],['PLC 流水号',serial,''],
+                    ['来源','现场样本预览 · 不保存' if record.get('_sample_preview') else '实拍记录', match_status],
+                    ['内部流程编号', record.get('run_id'), '']]
                 our_pick = None
                 model_name = result_model_name(prediction) if prediction else f'当前配置：{configured_model_name()}'
                 if world.get('world_ready') and prediction.get('success'):

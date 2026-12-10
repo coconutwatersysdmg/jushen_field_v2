@@ -510,9 +510,9 @@ def mech_image_is_owned(root, dest, relative):
     return _owner_path(cursor, relative).is_file()
 
 
-def reserve_indexed_mech_image(root, dest, key, relative):
+def reserve_indexed_mech_image(root, dest, key, relative, *, boundary_reason=None):
     """Claim a fixed RGB identity. Manual, held or conflicting owners return False."""
-    return _reserve_indexed_image(root, dest, key, relative, "automatic")
+    return _reserve_indexed_image(root, dest, key, relative, "automatic", boundary_reason)
 
 
 def reserve_indexed_mech_manual(root, dest, manual_key, relative):
@@ -520,7 +520,7 @@ def reserve_indexed_mech_manual(root, dest, manual_key, relative):
     return _reserve_indexed_image(root, dest, "manual/" + str(manual_key), relative, "manual")
 
 
-def _reserve_indexed_image(root, dest, key, relative, kind):
+def _reserve_indexed_image(root, dest, key, relative, kind, boundary_reason=None):
     rel = Path(relative)
     primary = RGB_STAMP.fullmatch(rel.name)
     if rel.is_absolute() or rel.drive or '..' in rel.parts or not primary:
@@ -537,6 +537,19 @@ def _reserve_indexed_image(root, dest, key, relative, kind):
             if current.get("kind") != kind or current.get("request") != code:
                 return False
         previous = _receipt_path(cursor, "request", code)
+        boundary_manifest = None
+        if boundary_reason:
+            # Only the indexer's own single-photo boundary quarantine can be reclaimed.
+            from services.mech_pick_transfer import _review_key
+
+            boundary_code = _review_key(rel)
+            path = _receipt_path(cursor, "unmatched", boundary_code)
+            if path.exists():
+                held = store._load(path)
+                if (held.get("reason") != boundary_reason or not held.get("shared_source")
+                        or [Path(item) for item in held.get("files", [])] != [rel]):
+                    return False
+                boundary_manifest = path
         if previous.exists():
             receipt = store._load(previous)
             if (receipt.get("reason") or receipt.get("kind", "automatic") != kind
@@ -544,14 +557,18 @@ def _reserve_indexed_image(root, dest, key, relative, kind):
                 return False
             if not owner.exists():
                 store._save(owner, {"kind": kind, "request": code})
+            if boundary_manifest:
+                boundary_manifest.unlink(missing_ok=True)
             return True
-        if primary[1] <= state.get("seen_through", ""):
+        if boundary_reason or primary[1] <= state.get("seen_through", ""):
             # Legacy quarantines recorded paths in a per-request manifest rather
             # than the owner index. A restored old file must stay in review.
             for manifest in (cursor.with_suffix("") / "unmatched").glob("*/*.json"):
-                if any(Path(item) == rel for item in store._load(manifest)["files"]):
+                if manifest != boundary_manifest and any(Path(item) == rel for item in store._load(manifest)["files"]):
                     return False
         _commit_selection(cursor, state, store, code, {"files": [str(rel)], "kind": kind})
+        if boundary_manifest:
+            boundary_manifest.unlink(missing_ok=True)
         return True
 
 

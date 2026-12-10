@@ -13,13 +13,23 @@ from services import mech_db200_compare
 from services.mech_capture_store import MechCaptureStore, saved_prediction
 from services.mech_pick_queue import MechPickQueue
 from services.mech_pick_transfer import (archive_manual_preview, archive_state, mech_input_bundle,
-                                        pick_stage, queue_mech_review)
+                                        pick_stage, queue_mech_review, restore_review_files)
 from services.mech_source_index import scan_mech_index
 from services.vehicle_archive import archive_camera_capture
 
 
 class PickConflict(ValueError):
     """A recorded identity conflicts with the original claim and needs a person to review it."""
+
+
+def pick_signals(db, jobs):
+    """Read only the PLC events referenced by these local queue rows."""
+    keys = tuple(job['key'] for job in jobs)
+    if not keys:
+        return {}
+    params = ','.join(['%s'] * len(keys))
+    return {row['sample_key']: row for row in db.fetch(
+        'plc_db200_fork_send', where=f'sample_key IN ({params})', params=keys)}
 
 
 def _transfer(source, stage, job, phase, cancelled):
@@ -89,6 +99,7 @@ class MechPickService:
         self.cancel = Event()
         self.cancel.set()
         self._scheduled = set()
+        self._signal_read_failed = False
 
     def start(self, generation):
         if self.busy():
@@ -150,6 +161,7 @@ class MechPickService:
     def _process_jobs(self, phase, generation):
         retry = {}
         restore_manual = phase == 'manual'
+        next_binding_check = 0.
         while not self.cancel.is_set():
             try:
                 manual = phase == 'manual'
@@ -188,7 +200,7 @@ class MechPickService:
                                 self.ready(generation, key, job['run_id'], job['pallet_seq'], str(path))
                                 retry[key] = monotonic() + 10
                         else:
-                            files = _transfer(self.source, self.stage, job, phase, self.cancel)
+                            files = self._pick_files(job, phase)
                             if self.cancel.is_set():
                                 return
                             if phase == 'preview':
@@ -198,7 +210,8 @@ class MechPickService:
                             retry.pop(key, None)
                         if phase in ('preview', 'inputs'):
                             label = '彩色图已到' if phase == 'preview' else '计算文件已到'
-                            self.log(f"[梅卡] 流程 {job['run_id']} 第 {job['pallet_seq']} 托{label}")
+                            owner = '待流水号' if job.get('awaiting_vehicle') else f"流程 {job['run_id']}"
+                            self.log(f"[梅卡] {owner} · 叉取 {key[:8]} {label}")
                     except PickConflict as exc:
                         if manual:
                             self.queue.reject_place(key, str(exc))
@@ -211,6 +224,9 @@ class MechPickService:
                                 self.log(f'[梅卡] 信号 {key[:8]} 等待重试原文件：{exc}')
                             retry[key] = monotonic() + 8
                 if phase == 'register':
+                    if monotonic() >= next_binding_check:
+                        next_binding_check = monotonic() + 5
+                        self._restore_confirmed_picks()
                     for item in self.queue.reviews():
                         if self.cancel.is_set():
                             return
@@ -221,6 +237,36 @@ class MechPickService:
                 if self.cancel.wait(5):
                     return
             self.cancel.wait(1)
+
+    def _pick_files(self, job, phase):
+        try:
+            files = restore_review_files(self.root, self.source, self.stage, job['rgb'], job['stamp'], phase)
+        except (OSError, ValueError):
+            # A partial or outdated review archive cannot replace the locked source.
+            files = None
+        return files or _transfer(self.source, self.stage, job, phase, self.cancel)
+
+    def _restore_confirmed_picks(self):
+        # A restarted listener may never see the original radar edge again.
+        # The numbered radar and fork rows must agree on the original PLC cycle.
+        jobs = [job for job in self.queue.pending_bindings() if not job.get('binding_issue')]
+        signals = pick_signals(self.db, jobs)
+        checked = {}
+        for job in jobs:
+            event = signals.get(job['key']) or {}
+            run, serial, number = (event.get(k) for k in ('vehicle_cycle_id', 'vehicle_serial', 'pallet_seq'))
+            if not (run and serial and number) or self.cancel.is_set():
+                continue
+            if (run, serial) not in checked:
+                radar = self.db.fetch('plc_db200_radar_send', where='vehicle_cycle_id=%s AND vehicle_serial=%s',
+                                      params=(run, serial), limit=1)
+                checked[run, serial] = bool(radar)
+            if checked[run, serial]:
+                try:
+                    self.queue.bind_vehicle(job['key'], run, number, confirmed=True)
+                except ValueError as exc:
+                    self.queue.review_binding(job['key'], str(exc))
+                    self.log(f"[梅卡] 叉取 {job['key'][:8]} 的流水号关联待核对：{exc}")
 
     def _restore_saved_observations(self, jobs):
         # MySQL may have committed a manual record just before the application stopped.
@@ -238,8 +284,8 @@ class MechPickService:
     def _register(self, job):
         key, run, number = job['key'], job['run_id'], job['pallet_seq']
         plc = mech_db200_compare.fetch_signal(self.db, key)
-        if not plc or not plc.get('vehicle_cycle_id') or not plc.get('pallet_seq'):
-            raise OSError('原始叉取记录尚未就绪')
+        if not plc or not all(plc.get(field) for field in ('vehicle_cycle_id', 'vehicle_serial', 'pallet_seq')):
+            raise OSError('等待原始叉取记录的流水号和托盘序号')
         if (plc['vehicle_cycle_id'], plc['pallet_seq']) != (run, number):
             raise PickConflict('文件清单和原始 PLC 记录的车次或托盘号不符')
         stage = pick_stage(self.stage, self.source, job['rgb'])
@@ -247,7 +293,7 @@ class MechPickService:
         try:
             mapped = archive_camera_capture(self.db, run_id=run, device='mech', event_key=key,
                 stamp=job['stamp'], files=inputs, stage_root=stage, source_root=self.source,
-                pallet_seq=number, phase='pick', shared_source=True)
+                pallet_seq=number, phase='pick', shared_source=True, root=self.root)
             photo = mapped[str((stage / job['rgb']).resolve())]
             previous = mech_db200_compare.lookup_photo_signal(self.db, photo_path=str(photo))
             if previous and previous['sample_key'] != key:
@@ -272,24 +318,55 @@ class MechPickService:
 
     def display_rows(self, run_id, records):
         """Attach local transfer progress to this run's cards without creating business rows."""
-        rows = {row['round_no']: dict(row) for row in records}
-        for job in self.queue.status(run_id):
+        rows = {row['round_no']: dict(row) for row in records} if run_id is not None else {}
+        jobs = self.queue.status(run_id)
+        signals = {}
+        if jobs and run_id is None:
+            try:
+                signals = pick_signals(self.db, jobs)
+                self._signal_read_failed = False
+            except Exception as exc:
+                if not self._signal_read_failed:
+                    self.log(f'[梅卡] 暂时无法读取叉取信号详情，继续展示本机照片名单：{exc}')
+                self._signal_read_failed = True
+        used_numbers = set(rows) | {job['pallet_seq'] for job in jobs if job['pallet_seq']}
+        temporary_number = 1
+        for job in jobs:
             number, phase = job['pallet_seq'], job['state']
-            row = rows.setdefault(number, dict(run_id=run_id, round_no=number))
+            if number is None or (run_id is None and number in rows):
+                while temporary_number in used_numbers:
+                    temporary_number += 1
+                number = temporary_number
+                used_numbers.add(number)
+            row = rows.setdefault(number, dict(run_id=job['run_id'], round_no=number))
+            if row.get('_pick_event_key') and row['_pick_event_key'] != job['key']:
+                # A disputed second event belongs in the ledger, never over the original card.
+                continue
             label = {'waiting': '等照片', 'preview': '已认领，等彩色图', 'inputs': '图片已到，等计算文件',
                      'register': '计算文件已到', 'review': '待核对', 'complete': '计算文件已到'}[phase]
+            if job.get('awaiting_vehicle'):
+                label = '待流水号 · ' + label
+                row['_pick_pending_vehicle'] = True
+                row['_pick_signal'] = signals.get(job['key'])
             if phase == 'complete':
                 calculated = bool(row.get('pick_algorithm_result_json'))
                 archived = archive_state(self.root, self.source, job['rgb']) == 'complete'
                 label = ('计算完成' if calculated else '等待计算') + (' · 归档完成' if archived else ' · 后台归档中')
             row['_pick_transfer'] = label
             row['_pick_event_key'] = job['key']
-            row['_pick_review_reason'] = job.get('reason', '')
-            if phase in ('inputs', 'register') and not row.get('pick_photo_path'):
-                row['pick_photo_path'] = str(pick_stage(self.stage, self.source, job['rgb']) / job['rgb'])
-                row['pick_capture_meta_json'] = '{}'
-                row['_pick_preview_only'] = True
-        for shot in self.queue.placements(run_id):
+            row['_pick_review_reason'] = job.get('binding_issue') or job.get('reason', '')
+            if job.get('binding_issue'):
+                row['_pick_transfer'] = '流水号关联待核对 · ' + label
+            row['_pick_source_rgb'] = job.get('rgb')
+            if job.get('stamp') and not row.get('pick_captured_at'):
+                row['pick_captured_at'] = datetime.strptime(job['stamp'], '%Y%m%d_%H%M%S_%f')
+            if job.get('rgb') and not row.get('pick_photo_path'):
+                preview = pick_stage(self.stage, self.source, job['rgb']) / job['rgb']
+                if preview.is_file():
+                    row['pick_photo_path'] = str(preview)
+                    row['pick_capture_meta_json'] = '{}'
+                    row['_pick_preview_only'] = True
+        for shot in self.queue.placements(run_id) if run_id is not None else ():
             number = shot['pallet_seq']
             row = rows.setdefault(number, dict(run_id=run_id, round_no=number))
             row.update(_manual_capture_state=shot['state'], _manual_capture_reason=shot.get('reason'),

@@ -365,7 +365,7 @@ class CameraWorkspace(QObject):
         return job
 
     def _submit_capture(self, job):
-        if self._field_mode and not job['record'].get('_sample_preview'):
+        if self._field_mode and not job['record'].get('_sample_preview') and not job['record'].get('_pick_pending_vehicle'):
             record = job['record']
             key = (job['device'], record.get('photo_id') or record.get('pallet_id'), record.get('run_id'),
                    job.get('phase'), job['path'], job['signature'], job.get('model_signature'),
@@ -407,7 +407,7 @@ class CameraWorkspace(QObject):
         job['background'] = True
         self._submit_capture(job)
 
-    def reset_live_scope(self):
+    def reset_live_scope(self, *, next_run=None):
         self._scope = None
         self._selected_point = 'P1'
         self._bindings.clear()
@@ -418,7 +418,8 @@ class CameraWorkspace(QObject):
         self._preview.clear()
         for card in self.cards.values():
             card.clear()
-        self.mech.reset_live_scope()
+        if not (self.mech.awaiting_radar and next_run is not None):
+            self.mech.reset_live_scope()
 
     def sync(self,hik_rows,pallet_rows,*,run_id=None,mech_run_id=None,board_result=None,default_count=8,pallet_count=3,strict_scope=False):
         self._field_mode = self.mech.field_mode = strict_scope
@@ -433,7 +434,7 @@ class CameraWorkspace(QObject):
             self._scope=scope;self._bindings={};self._results={};self._jobs={}
             self._selected_point='P1'
             for card in self.cards.values():card.clear()
-        selected=[row for row in hik_rows if row.get('run_id')==scope]
+        selected=[row for row in hik_rows if row.get('run_id')==scope and (scope is not None or not strict_scope)]
         kind=board_kind(board_result or {})
         self.diagram.parentWidget().setVisible(not strict_scope or kind is not None)
         if kind is None:kind='high_low' if default_count==8 or any((point_name(row.get('corner_no')) or 'P0')>'P4' for row in selected) else 'single'
@@ -520,7 +521,8 @@ class CameraWorkspace(QObject):
                 self.precomputeDone.emit(f"{Path(job['path']).name}：像素角点预识别完成")
             return
         self._pending_records.pop(job.get('token'), None)
-        self.captureProcessed.emit(payload)
+        if not job.get('record', {}).get('_pick_pending_vehicle'):
+            self.captureProcessed.emit(payload)
         if job.get('background'):
             return
         image=QImage();rgb=payload.get('rgb')
