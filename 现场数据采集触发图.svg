@@ -1,0 +1,96 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="2100" height="1740" viewBox="0 0 2100 1740">
+<defs><marker id="arrow" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="12" markerHeight="12" orient="auto"><path d="M 1 1 L 11 6 L 1 11 Z" fill="#8199aa"/></marker></defs>
+<rect width="2100" height="1740" fill="#f3f7fb"/>
+<text x="65" y="105" font-family="Microsoft YaHei" font-size="59" font-weight="700" fill="#17334e">现场装车 / PLC 信号与文件采集</text>
+<text x="65" y="157" font-family="Microsoft YaHei" font-size="31" font-weight="400" fill="#526f85">按键开始监听  ·  PLC 事件先入库  ·  文件认领与后台复制分开进行</text>
+<rect x="66" y="206" width="550" height="116" rx="16" ry="16" fill="#fff" stroke="#b6cadb" stroke-width="2"/>
+<text x="92" y="268" font-family="Microsoft YaHei" font-size="35" font-weight="700" fill="#18334e">打开软件</text>
+<text x="92" y="303" font-family="Microsoft YaHei" font-size="25" font-weight="400" fill="#57738b">待机，等待操作员启动</text>
+<rect x="776" y="206" width="550" height="116" rx="16" ry="16" fill="#fff" stroke="#b6cadb" stroke-width="2"/>
+<text x="802" y="268" font-family="Microsoft YaHei" font-size="35" font-weight="700" fill="#18334e">点击「开始监听」</text>
+<text x="802" y="303" font-family="Microsoft YaHei" font-size="25" font-weight="400" fill="#57738b">连接 PLC，启动采集与后台服务</text>
+<rect x="1487" y="206" width="550" height="116" rx="16" ry="16" fill="#fff" stroke="#b6cadb" stroke-width="2"/>
+<text x="1513" y="268" font-family="Microsoft YaHei" font-size="35" font-weight="700" fill="#18334e">PLC 事件写入数据库</text>
+<text x="1513" y="303" font-family="Microsoft YaHei" font-size="25" font-weight="400" fill="#57738b">按原始信号编号保留每次事件</text>
+<line x1="622" y1="264" x2="758" y2="264" stroke="#8199aa" stroke-width="4" marker-end="url(#arrow)"/>
+<line x1="1332" y1="264" x2="1468" y2="264" stroke="#8199aa" stroke-width="4" marker-end="url(#arrow)"/>
+<path d="M 1760 322 V 371 H 355" fill="none" stroke="#8199aa" stroke-width="4"/>
+<line x1="355" y1="371" x2="1745" y2="371" stroke="#8199aa" stroke-width="4"/>
+<line x1="355" y1="371" x2="355" y2="410" stroke="#8199aa" stroke-width="4" marker-end="url(#arrow)"/>
+<line x1="1050" y1="371" x2="1050" y2="410" stroke="#8199aa" stroke-width="4" marker-end="url(#arrow)"/>
+<line x1="1745" y1="371" x2="1745" y2="410" stroke="#8199aa" stroke-width="4" marker-end="url(#arrow)"/>
+<rect x="66" y="420" width="612" height="814" rx="16" ry="16" fill="#fff" stroke="#b6cadb" stroke-width="2"/>
+<path d="M 83 420 H 661 Q 678 420 678 437 V 512 H 66 V 437 Q 66 420 83 420 Z" fill="#e9f4f8"/>
+<rect x="66" y="420" width="612" height="814" rx="17" ry="17" fill="none" stroke="#b6cadb" stroke-width="2"/>
+<text x="91" y="484" font-family="Microsoft YaHei" font-size="36" font-weight="700" fill="#2b7599">雷达 / 一车一次</text>
+<line x1="91" y1="728" x2="653" y2="728" stroke="#d6e1e8" stroke-width="2"/>
+<line x1="91" y1="961" x2="653" y2="961" stroke="#d6e1e8" stroke-width="2"/>
+<text x="91" y="571" font-family="Microsoft YaHei" font-size="29" font-weight="700" fill="#2b7599">PLC 触发</text>
+<text x="91" y="608" font-family="Microsoft YaHei" font-size="24" font-weight="400" fill="#18334e">DBX151.0 拍照完成</text>
+<text x="91" y="644" font-family="Microsoft YaHei" font-size="24" font-weight="400" fill="#18334e">DBW304 有效流水号</text>
+<text x="91" y="680" font-family="Microsoft YaHei" font-size="24" font-weight="400" fill="#18334e">确认本车板型和流水号</text>
+<text x="91" y="789" font-family="Microsoft YaHei" font-size="29" font-weight="700" fill="#2b7599">工控机取文件</text>
+<text x="91" y="829" font-family="Microsoft YaHei" font-size="24" font-weight="400" fill="#18334e">本次最新 ITL 或 PCD</text>
+<text x="91" y="865" font-family="Microsoft YaHei" font-size="24" font-weight="400" fill="#18334e">优先取计算所需文件</text>
+<text x="91" y="901" font-family="Microsoft YaHei" font-size="24" font-weight="400" fill="#18334e">同次扫描其余文件后台归档</text>
+<text x="91" y="1025" font-family="Microsoft YaHei" font-size="29" font-weight="700" fill="#2b7599">实时雷达与比对</text>
+<text x="91" y="1065" font-family="Microsoft YaHei" font-size="24" font-weight="400" fill="#18334e">转点云并计算板型、尺寸</text>
+<text x="91" y="1101" font-family="Microsoft YaHei" font-size="24" font-weight="400" fill="#18334e">前挡板及 4 / 8 个角点 XYZ</text>
+<text x="91" y="1137" font-family="Microsoft YaHei" font-size="24" font-weight="400" fill="#18334e">现场雷达值与本机结果分别保存</text>
+<rect x="748" y="420" width="612" height="814" rx="16" ry="16" fill="#fff" stroke="#b6cadb" stroke-width="2"/>
+<path d="M 765 420 H 1343 Q 1360 420 1360 437 V 512 H 748 V 437 Q 748 420 765 420 Z" fill="#eaf4ed"/>
+<rect x="748" y="420" width="612" height="814" rx="17" ry="17" fill="none" stroke="#b6cadb" stroke-width="2"/>
+<text x="773" y="484" font-family="Microsoft YaHei" font-size="36" font-weight="700" fill="#337954">海康 / 每个角点</text>
+<line x1="773" y1="728" x2="1335" y2="728" stroke="#d6e1e8" stroke-width="2"/>
+<line x1="773" y1="961" x2="1335" y2="961" stroke="#d6e1e8" stroke-width="2"/>
+<text x="773" y="571" font-family="Microsoft YaHei" font-size="29" font-weight="700" fill="#337954">PLC 触发</text>
+<text x="773" y="605" font-family="Microsoft YaHei" font-size="22" font-weight="400" fill="#18334e">DBX100.0 每拍上升沿记 1 条角点信号</text>
+<text x="773" y="635" font-family="Microsoft YaHei" font-size="22" font-weight="400" fill="#18334e">平板累计 4 条；高低板累计 6 条</text>
+<text x="773" y="665" font-family="Microsoft YaHei" font-size="22" font-weight="400" fill="#18334e">收齐后等 5 秒，去工控机取图</text>
+<text x="773" y="695" font-family="Microsoft YaHei" font-size="22" font-weight="400" fill="#18334e">未收齐且 60 秒无新信号：待核对</text>
+<text x="773" y="789" font-family="Microsoft YaHei" font-size="29" font-weight="700" fill="#337954">工控机取文件</text>
+<text x="773" y="825" font-family="Microsoft YaHei" font-size="22" font-weight="400" fill="#18334e">平板取本次最新 4 张角点图</text>
+<text x="773" y="855" font-family="Microsoft YaHei" font-size="22" font-weight="400" fill="#18334e">高低板取本次最新 6 张角点图</text>
+<text x="773" y="885" font-family="Microsoft YaHei" font-size="22" font-weight="400" fill="#18334e">每张连同深度 / XYZ 等配套文件</text>
+<text x="773" y="915" font-family="Microsoft YaHei" font-size="22" font-weight="400" fill="#18334e">计算所需先拷，PLY 后台补拷</text>
+<text x="773" y="945" font-family="Microsoft YaHei" font-size="22" font-weight="400" fill="#18334e">仅认领未使用的新图；歧义待核对</text>
+<text x="773" y="1025" font-family="Microsoft YaHei" font-size="29" font-weight="700" fill="#337954">角点精定位</text>
+<text x="773" y="1065" font-family="Microsoft YaHei" font-size="24" font-weight="400" fill="#18334e">平板 P3 → P4 → P1 → P2</text>
+<text x="773" y="1101" font-family="Microsoft YaHei" font-size="24" font-weight="400" fill="#18334e">高低板 P7 → P8 → P4 → P3 → P1 → P2</text>
+<text x="773" y="1137" font-family="Microsoft YaHei" font-size="24" font-weight="400" fill="#18334e">原图、PLC 位姿、现场与本机 XYZ</text>
+<rect x="1430" y="420" width="612" height="814" rx="16" ry="16" fill="#fff" stroke="#b6cadb" stroke-width="2"/>
+<path d="M 1447 420 H 2025 Q 2042 420 2042 437 V 512 H 1430 V 437 Q 1430 420 1447 420 Z" fill="#fbf2e8"/>
+<rect x="1430" y="420" width="612" height="814" rx="17" ry="17" fill="none" stroke="#b6cadb" stroke-width="2"/>
+<text x="1455" y="484" font-family="Microsoft YaHei" font-size="36" font-weight="700" fill="#936744">梅卡 / 每次叉取</text>
+<line x1="1455" y1="728" x2="2017" y2="728" stroke="#d6e1e8" stroke-width="2"/>
+<line x1="1455" y1="961" x2="2017" y2="961" stroke="#d6e1e8" stroke-width="2"/>
+<text x="1455" y="571" font-family="Microsoft YaHei" font-size="29" font-weight="700" fill="#936744">PLC 触发</text>
+<text x="1455" y="608" font-family="Microsoft YaHei" font-size="24" font-weight="400" fill="#18334e">DBX0.0 每托叉取上升沿</text>
+<text x="1455" y="644" font-family="Microsoft YaHei" font-size="24" font-weight="400" fill="#18334e">立刻登记原 PLC 事件</text>
+<text x="1455" y="680" font-family="Microsoft YaHei" font-size="24" font-weight="400" fill="#18334e">雷达还没到时先显示「待流水号」</text>
+<text x="1455" y="789" font-family="Microsoft YaHei" font-size="29" font-weight="700" fill="#936744">工控机取文件</text>
+<text x="1455" y="829" font-family="Microsoft YaHei" font-size="24" font-weight="400" fill="#18334e">信号后首份目录清单选最新 RGB</text>
+<text x="1455" y="865" font-family="Microsoft YaHei" font-size="24" font-weight="400" fill="#18334e">先锁定照片与事件，不等复制</text>
+<text x="1455" y="901" font-family="Microsoft YaHei" font-size="24" font-weight="400" fill="#18334e">后台先拷 RGB，再补计算资料</text>
+<text x="1455" y="1025" font-family="Microsoft YaHei" font-size="29" font-weight="700" fill="#936744">托盘插孔识别</text>
+<text x="1455" y="1065" font-family="Microsoft YaHei" font-size="24" font-weight="400" fill="#18334e">RGB 到本机先显示原图</text>
+<text x="1455" y="1101" font-family="Microsoft YaHei" font-size="24" font-weight="400" fill="#18334e">深度 / 位姿 / 属性 / 标定随后计算</text>
+<text x="1455" y="1137" font-family="Microsoft YaHei" font-size="24" font-weight="400" fill="#18334e">流水号到后归本车原托盘事件</text>
+<line x1="355" y1="1235" x2="355" y2="1276" stroke="#8199aa" stroke-width="4" marker-end="url(#arrow)"/>
+<line x1="1050" y1="1235" x2="1050" y2="1276" stroke="#8199aa" stroke-width="4" marker-end="url(#arrow)"/>
+<line x1="1745" y1="1235" x2="1745" y2="1276" stroke="#8199aa" stroke-width="4" marker-end="url(#arrow)"/>
+<rect x="66" y="1286" width="1970" height="116" rx="16" ry="16" fill="#eaf3f9" stroke="#aac4d8" stroke-width="2"/>
+<text x="93" y="1348" font-family="Microsoft YaHei" font-size="35" font-weight="700" fill="#17334e">归入本车文件夹</text>
+<text x="470" y="1347" font-family="Microsoft YaHei" font-size="33" font-weight="700" fill="#17334e">桌面 / jushen_field_data / 日期+PLC流水号</text>
+<text x="93" y="1381" font-family="Microsoft YaHei" font-size="23" font-weight="400" fill="#57738b">按设备、角点或托盘保存；工控机原相对目录保留在托盘文件夹。照片和结果按同一笔 PLC 事件关联。</text>
+<rect x="66" y="1454" width="933" height="120" rx="16" ry="16" fill="#fff" stroke="#b6cadb" stroke-width="2"/>
+<text x="94" y="1516" font-family="Microsoft YaHei" font-size="34" font-weight="700" fill="#257d6c">PLC 整车结束 · DBX151.1</text>
+<text x="94" y="1551" font-family="Microsoft YaHei" font-size="24" font-weight="400" fill="#57738b">清空本车显示，继续监听下一辆车</text>
+<rect x="1034" y="1454" width="1002" height="120" rx="16" ry="16" fill="#fff" stroke="#b6cadb" stroke-width="2"/>
+<text x="1061" y="1516" font-family="Microsoft YaHei" font-size="34" font-weight="700" fill="#a26945">操作员点击「停止监听」</text>
+<text x="1061" y="1551" font-family="Microsoft YaHei" font-size="24" font-weight="400" fill="#57738b">停止接收，清空当前显示；可重新开始</text>
+<text x="65" y="1647" font-family="Microsoft YaHei" font-size="28" font-weight="700" fill="#17334e">人工动态监测</text>
+<text x="310" y="1647" font-family="Microsoft YaHei" font-size="24" font-weight="400" fill="#57738b">选托盘 → 点「准备拍动态监测照片」 → 5 分钟窗口内手动拍照 → 登记实测</text>
+<text x="65" y="1694" font-family="Microsoft YaHei" font-size="28" font-weight="700" fill="#17334e">垂直度信号</text>
+<text x="310" y="1694" font-family="Microsoft YaHei" font-size="24" font-weight="400" fill="#57738b">DBX50.0 上升沿单独留档；不触发工控机拉图</text>
+</svg>
