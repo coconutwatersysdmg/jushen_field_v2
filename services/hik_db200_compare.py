@@ -44,8 +44,38 @@ def _photo_path(path: Any) -> str:
     return ntpath.normcase(ntpath.abspath(str(path))) if path and str(path).strip() else ""
 
 
-def _error(message: str) -> dict:
-    return dict(inserted=0, updated=0, skipped=0, complete=False, error=message)
+def _error(message: str, *, retryable=False) -> dict:
+    return dict(inserted=0, updated=0, skipped=0, complete=False, error=message, retryable=retryable)
+
+
+def _database_retry(exc):
+    from pymysql.err import IntegrityError, InterfaceError, OperationalError
+    code = exc.args[0] if exc.args else None
+    if isinstance(exc, OperationalError):
+        return code in (1040, 1042, 1053, 1158, 1159, 1160, 1161, 1205, 1213, 2002, 2003, 2006, 2013, 2055)
+    return isinstance(exc, (OSError, InterfaceError)) or (isinstance(exc, IntegrityError) and code == 1062)
+
+
+def verified_world_xyz(photo, processor):
+    """Read the committed local point only if its photo, model, pose and geometry still match."""
+    from services.camera_pose_runtime import image_signature
+    if (photo.get('pose_status') != 'completed' or photo.get('world_coordinate_frame') != 'world'
+            or not photo.get('photo_path') or not photo.get('pose_image_signature')
+            or not photo.get('pose_model_signature') or not photo.get('world_calibration_signature')
+            or not hasattr(processor, 'geometry_signature')
+            or photo['pose_model_signature'] != processor.model_signature):
+        return None
+    xyz = [_num(photo.get(f'result_{axis}')) for axis in 'xyz']
+    if None in xyz:
+        return None
+    try:
+        sig = image_signature(photo['photo_path'])
+        if (photo['pose_image_signature'] == sig and photo.get('capture_image_signature') in (None, sig)
+                and photo['world_calibration_signature'] == processor.geometry_signature(photo)):
+            return xyz
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+    return None
 
 
 def _values(sample_key: str, *, run_id=None, corner_no=None, photo_id=None,
@@ -87,6 +117,13 @@ def bind(db, *, sample_key: str, run_id=None, corner_no=None, photo_id=None,
     key = str(sample_key or "").strip()
     if not key:
         return _error("缺少 sample_key，不写海康角点对比")
+    if our_xyz is not None:
+        try:
+            our_xyz = tuple(our_xyz)
+        except TypeError:
+            return _error('海康本机坐标必须是完整的有限 XYZ')
+        if len(our_xyz) != 3 or any(_num(value) is None for value in our_xyz):
+            return _error('海康本机坐标必须是完整的有限 XYZ')
     values = _values(key, run_id=run_id, corner_no=corner_no, photo_id=photo_id,
                      photo_path=photo_path, match_time=match_time,
                      our_xyz=our_xyz, site_xyz=site_xyz)
@@ -104,20 +141,23 @@ def bind(db, *, sample_key: str, run_id=None, corner_no=None, photo_id=None,
         conflict = _identity_conflict(row, values)
         if conflict:
             return _error(conflict)
-        missing = {field: value for field, value in values.items()
+        changes = {field: value for field, value in values.items()
                    if field != "sample_key" and value is not None and row.get(field) is None}
-        if missing:
-            db.update(COMPARE_TABLE, "compare_id", row["compare_id"], missing)
-            row = dict(row, **missing)
+        if our_xyz is not None:
+            changes.update({field: values[field] for field in ('our_x', 'our_y', 'our_z')
+                            if values[field] != _num(row.get(field))})
+        if changes:
+            db.update(COMPARE_TABLE, "compare_id", row["compare_id"], changes)
+            row = dict(row, **changes)
         complete = all(row.get(f"{prefix}_{axis}") is not None
                        for prefix in ("our", "site") for axis in "xyz")
-        return dict(inserted=0, updated=int(bool(missing)), skipped=int(not missing),
+        return dict(inserted=0, updated=int(bool(changes)), skipped=int(not changes),
                     complete=complete, sample_key=key)
     except Exception as exc:
-        return _error(f"海康角点对比写入失败：{type(exc).__name__}: {exc}")
+        return _error(f"海康角点对比写入失败：{type(exc).__name__}: {exc}", retryable=_database_retry(exc))
 
 
-def bind_result(db, *, photo_id: int, our_xyz=None) -> dict:
+def bind_result(db, *, photo_id: int, our_xyz=None, expected_photo=None) -> dict:
     """算法结果落库后，按 photo_id 反查同一条照片/信号登记并补本机坐标。"""
     try:
         rows = db.fetch(PHOTO_TABLE, where="photo_id=%s", params=(int(photo_id),), limit=2)
@@ -127,13 +167,23 @@ def bind_result(db, *, photo_id: int, our_xyz=None) -> dict:
         key = photo.get("sample_key")
         if not key:
             return _error("该照片尚未绑定 DB200 角点信号，不写对比")
+        if not all(photo.get(k) for k in ('photo_id', 'run_id', 'corner_no', 'photo_path')):
+            return _error("海康照片缺少完整的车次、角点或原图路径")
+        if expected_photo is not None:
+            fields = ('photo_id', 'run_id', 'sample_key', 'corner_no', 'photo_path',
+                      'capture_image_signature', 'pose_image_signature', 'pose_model_signature',
+                      'world_calibration_signature', 'capture_meta_json', 'world_coordinate_frame',
+                      'pose_status', 'capture_x', 'capture_y', 'capture_z', 'capture_r')
+            if (any(photo.get(k) != expected_photo.get(k) for k in fields)
+                    or [_num(photo.get(f'result_{axis}')) for axis in 'xyz'] != list(our_xyz)):
+                return dict(inserted=0, updated=0, skipped=1, complete=False, superseded=True)
         return bind(db, sample_key=key, run_id=photo.get("run_id"),
                     corner_no=photo.get("corner_no"), photo_id=photo.get("photo_id"),
                     photo_path=photo.get("photo_path"),
                     our_xyz=our_xyz,
                     site_xyz=[photo.get(f"site_result_{axis}") for axis in "xyz"])
     except Exception as exc:
-        return _error(f"海康角点结果补齐失败：{type(exc).__name__}: {exc}")
+        return _error(f"海康角点结果补齐失败：{type(exc).__name__}: {exc}", retryable=_database_retry(exc))
 
 
-__all__ = ["bind", "bind_result", "PHOTO_TABLE", "COMPARE_TABLE"]
+__all__ = ["bind", "bind_result", "verified_world_xyz", "PHOTO_TABLE", "COMPARE_TABLE"]

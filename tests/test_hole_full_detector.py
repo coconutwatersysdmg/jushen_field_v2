@@ -21,7 +21,7 @@ class HoleFullDetectorTests(unittest.TestCase):
 
     def _run(self, boxes):
         fake = SimpleNamespace(predict=lambda image, **kw: [FakeResult(boxes)])
-        with patch.object(detector, '_load', return_value=fake), \
+        with patch.object(detector, '_load', return_value=(fake, detector.DELIVERY_SHA256)), \
              patch.object(detector, 'WEIGHTS', Path('x.pt')):
             return detector.detect_holes(Image.new('RGB', (2000, self.H)))
 
@@ -31,6 +31,8 @@ class HoleFullDetectorTests(unittest.TestCase):
         lower = [1749, 766, 1798, 1123, 0.95, 0.0]  # y 大 -> 竖图左孔
         r = self._run([upper, lower])
         self.assertTrue(r['success'])
+        self.assertEqual((r['model_file'], r['model_sha256']), ('x.pt', detector.DELIVERY_SHA256))
+        self.assertEqual(detector.result_model_name(r), detector.DELIVERY_NAME)
         self.assertEqual(r['method'], 'full_image_two_holes_horizontal')
         # 竖图映射: (H-1-y2, x1, H-1-y1, x2)
         self.assertAlmostEqual(r['hole_R']['box'][0], self.H - 1 - 741)
@@ -46,7 +48,7 @@ class HoleFullDetectorTests(unittest.TestCase):
             seen.update(kw)
             return [FakeResult([[1, 2, 3, 4, 0.9, 0], [5, 6, 7, 8, 0.9, 0]])]
         fake = SimpleNamespace(predict=predict)
-        with patch.object(detector, '_load', return_value=fake), \
+        with patch.object(detector, '_load', return_value=(fake, detector.DELIVERY_SHA256)), \
              patch.object(detector, 'WEIGHTS', Path('x.pt')):
             detector.detect_holes(Image.new('RGB', (2000, self.H)))
         self.assertEqual(seen['imgsz'], 1280)
@@ -78,6 +80,12 @@ class HoleFullDetectorTests(unittest.TestCase):
         self.assertTrue(p.is_file(), p)
         self.assertEqual(hashlib.sha256(p.read_bytes()).hexdigest(),
                          '7b59a64e2ae9b870a541dd80461cb9cdd7f011d7a56b1063662a6b428b8a39a8')
+
+    def test_historical_result_uses_recorded_method_or_unknown_model(self):
+        old_method = {'method': 'holes_only_overlapping_tiles_lowest_unambiguous_pair'}
+        self.assertEqual(detector.result_model_name(old_method), 'holes.pt')
+        self.assertEqual(detector.result_model_name({'success': False}), '未记录模型')
+        self.assertEqual(detector.result_model_name({}), '---')
 
 
 if __name__ == '__main__':

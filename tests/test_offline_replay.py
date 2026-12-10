@@ -77,9 +77,10 @@ class OfflineReplayTests(unittest.TestCase):
         self.assertEqual((w.field_session_serial, w.field_session_board), (129, 'flat'))
         self.assertNotEqual(w.field_session_run_id, first_run)
         self.assertEqual((w.lb_field_serial.text(), w.lb_field_board.text()), ('129', '平板'))
-        for point in (3, 4, 2, 1):
+        for shot, point in enumerate((3, 4, 1, 2), 1):
             self.tick()
-            self.assertEqual(w.camera_workspace._bindings[f'P{point}']['run_id'], w.field_session_run_id)
+            row = w.camera_workspace._bindings[f'P{point}']
+            self.assertEqual((row['run_id'], row['shot_no']), (w.field_session_run_id, shot))
         self.wait_thumbnails({'P1', 'P2', 'P3', 'P4'})
         self.assertEqual(w.tb_hik_camera_compare.rowCount(), 4)
         w.btn_stop.click()

@@ -73,6 +73,9 @@ class HikWorldGeometry:
                 try:files[key]=image_signature(path)
                 except OSError:files[key]='missing'
         parts['files']=files
+        if meta.get('source_kind') == 'hik_vehicle_batch':
+            # Previously these batches skipped float TIFF geometry and used raw PLC R.
+            parts['field_geometry_version'] = 2
         return sha256(json.dumps(parts,sort_keys=True,default=str).encode('utf-8')).hexdigest()
 
     def camera_to_world(self,camera_xyz,pose,frame='camera_rgb_optical'):
@@ -97,6 +100,16 @@ class HikWorldGeometry:
                     raise ValueError('当前RGB与配套HIBAG尺寸不一致')
                 converted=HibagCameraProjector().project(frame,detection['pixel_xy'])
                 coordinate_frame='camera_rgb_optical'
+            elif (meta.get('source_kind') == 'hik_vehicle_batch'
+                  and (Path(meta.get('xyz_map_path') or '').suffix.lower() in ('.tif', '.tiff')
+                       or not meta.get('geometry_unit'))):
+                from algorithm_modules.truck_corner_yolo_module.capture_io import load_hik_batch_xyz
+                from algorithm_modules.truck_corner_yolo_module.camera_geometry import CameraCoordinateProjector
+                xyz = load_hik_batch_xyz(meta, detection['image_size_px'], profile['rgb_intrinsics'])
+                converted = CameraCoordinateProjector().project(
+                    detection['pixel_xy'], detection['image_size_px'],
+                    xyz_map=xyz, geometry_unit='mm', aligned_to_rgb=True)
+                coordinate_frame = 'camera_rgb_optical'
             else:
                 from algorithm_modules.truck_corner_yolo_module.capture_io import load_capture_geometry
                 from algorithm_modules.truck_corner_yolo_module.camera_geometry import CameraCoordinateProjector
@@ -112,7 +125,13 @@ class HikWorldGeometry:
                     aligned_to_rgb=bool(meta.get('aligned_to_rgb')))
                 coordinate_frame=meta.get('camera_coordinate_frame') or ('camera_rgb_optical' if geometry['xyz_map'] is None else None)
             result['camera_xyz_mm']=converted['camera_xyz_mm']
-            pose=meta.get('actual_robot_pose') or [record.get(f'capture_{axis}') for axis in 'xyzr']
+            pose = meta.get('actual_robot_pose')
+            if pose is None:
+                pose = [record.get(f'capture_{axis}') for axis in 'xyzr']
+                if meta.get('source_kind') == 'hik_vehicle_batch' and frame is None and pose[3] is not None:
+                    # The site's DB200 corner-send encodes 90 degrees as 1090.
+                    # Preserve the original receipt and convert only for this transform.
+                    pose[3] = float(pose[3]) - 1000.
             world=self.camera_to_world(converted['camera_xyz_mm'],pose,coordinate_frame)
             result.update(world_ready=True,world_xyz_mm=world,status='world_point_ready',
                           calibration_source=profile['source_name'],calibration_sha256=profile['source_sha256'],geometry=converted)

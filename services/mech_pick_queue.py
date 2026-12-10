@@ -150,12 +150,19 @@ class MechPickQueue:
 
     @staticmethod
     def _pay_one(db):
-        # Several RGBs observed together can be retakes of the same pallet.
-        consumed = db.execute("""UPDATE pick SET debt=0 WHERE rowid=(
-                      SELECT rowid FROM pick WHERE debt=1 ORDER BY rowid LIMIT 1)""")
-        if not consumed.rowcount:
-            db.execute("""UPDATE placement SET debt=0 WHERE rowid=(
-                          SELECT rowid FROM placement WHERE debt=1 ORDER BY rowid LIMIT 1)""")
+        # Cover one prior observation gap without binding this file to an event.
+        row = db.execute("""SELECT kind,key FROM (
+            SELECT 'pick' AS kind,key,updated_at,rowid AS seq FROM pick WHERE debt=1
+            UNION ALL
+            SELECT 'placement',key,updated_at,rowid FROM placement WHERE debt=1
+        ) ORDER BY updated_at,kind DESC,seq LIMIT 1""").fetchone()
+        if row:
+            sql = (
+                'UPDATE pick SET debt=0 WHERE key=?'
+                if row['kind'] == 'pick'
+                else 'UPDATE placement SET debt=0 WHERE key=?'
+            )
+            db.execute(sql, (row['key'],))
 
     @staticmethod
     def _quarantine_candidates(db, reason):

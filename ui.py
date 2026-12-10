@@ -47,9 +47,10 @@ from services.axis_settings import default_axis_settings, load_axis_settings
 from camera_workspace import CameraWorkspace
 from services.camera_capture_store import CameraCaptureStore
 from services.hik_corner_groups import (FLAT_SHOTS, STEPPED_SHOTS, build_capture_meta,
-                                        capture_time, parse_group_receipt)
+                                        capture_time, compatible_capture_plan, hik_display_corner, parse_group_receipt)
 from services.camera_pose_runtime import image_signature
 from services.mech_capture_store import MechCaptureStore
+from services.hole_full_detector import configured_model_name, result_model_name
 from services import mech_db200_compare
 from services import hik_db200_compare, radar_db200_compare
 from mech_camera_workspace import PoseCoordinatesGrid,pallet_position
@@ -182,7 +183,9 @@ class MainWindow(QMainWindow):
         self.axis_dialog = None
         self.engine = FlowEngine(self.db, self.db200, self)
         from services.field_workflow_results import FieldWorkflowResults
-        self._field_results = FieldWorkflowResults(self.db, self.engine.logMessage.emit) if self.field_receiver and not replay_mode else None
+        self._field_results = FieldWorkflowResults(self.db, self.engine.logMessage.emit,
+            hik_world_xyz=lambda row: hik_db200_compare.verified_world_xyz(row, self.camera_workspace.processor)
+        ) if self.field_receiver and not replay_mode else None
         self.bridge = TwinBridge(self)
         # 现场接 DB200 时才启用信号门控；模拟模式仍按文件落地自动算。
         self.monitor.radar_signal_mode = bool(self.field_receiver)
@@ -484,7 +487,9 @@ class MainWindow(QMainWindow):
             "车次", "测量ID", "角点", "本机XYZ(mm)", "现场XYZ(mm)", "偏差XYZ(mm)", "偏差模长",
         ])
         transfer_l.addWidget(self.tb_radar_compare, 1)
-        transfer_l.addWidget(QLabel("海康角点对比（本机算法 ↔ DB200 拍照结果坐标，平板拍摄顺序 3421，高低板 784312，偏差现算不入库）"))
+        flat_order = ''.join(map(str, FLAT_SHOTS))
+        stepped_order = ''.join(map(str, STEPPED_SHOTS))
+        transfer_l.addWidget(QLabel(f"海康角点对比（本机算法 ↔ DB200 拍照结果坐标，平板拍摄顺序 {flat_order}，高低板 {stepped_order}，偏差现算不入库）"))
         self.tb_hik_compare = self._make_table([
             "PLC 流水号", "车次", "角点", "照片", "本机XYZ(mm)", "现场XYZ(mm)", "偏差XYZ(mm)", "偏差模长",
         ])
@@ -1408,10 +1413,13 @@ class MainWindow(QMainWindow):
             else:
                 saved = self.camera_store.save_prediction(payload)
                 world = payload.get('world_result') or {}
-                if saved and world.get('world_ready'):
-                    hik_db200_compare.bind_result(
+                if (saved and world.get('world_ready') and not getattr(self, '_field_results', None)
+                        and job['record'].get('sample_key')):
+                    comparison = hik_db200_compare.bind_result(
                         self.db, photo_id=job['record']['photo_id'],
                         our_xyz=world.get('world_xyz_mm'))
+                    if comparison.get('error'):
+                        self._log(f"[海康比对] 照片 {job['record']['photo_id']}：{comparison['error']}")
             if saved and getattr(self, '_field_results', None):
                 record = job['record']
                 if job['device'] == 'hik':
@@ -1626,8 +1634,9 @@ class MainWindow(QMainWindow):
                 if device == 'hik' and not self._hik_active_batch:
                     run = receipt['run']
                     rows = self.db.fetch('plc_db200_corner_send', where='vehicle_cycle_id=%s', params=(run,), order='id')
-                    plan = self._hik_plan(run)
-                    if [r['sample_key'] for r in rows] != receipt['signals'] or list(plan) != receipt['plan']:
+                    plan = tuple(receipt['plan'])
+                    if ([r['sample_key'] for r in rows] != receipt['signals']
+                            or not compatible_capture_plan(plan, self._hik_plan(run))):
                         self._log(f'[归档] 海康 {key} 的原批次已变化，待核对')
                         continue
                     self._hik_active_batch = (run, rows, plan)
@@ -1776,7 +1785,8 @@ class MainWindow(QMainWindow):
                     run, keys = receipt['run'], receipt['signals']
                     rows = self.db.fetch('plc_db200_corner_send', where='vehicle_cycle_id=%s', params=(run,), order='id')
                     signals = [row for row in rows if row['sample_key'] in keys]
-                    if [row['sample_key'] for row in signals] != keys or self._hik_plan(run) != tuple(receipt['plan']):
+                    if ([row['sample_key'] for row in signals] != keys
+                            or not compatible_capture_plan(receipt['plan'], self._hik_plan(run))):
                         raise ValueError('原车次信号或板型与已保存回执不符')
                     self._hik_active_batch = (run, signals, tuple(receipt['plan']))
                     self._on_hik_group_ready(receipt['body'])
@@ -1966,15 +1976,23 @@ class MainWindow(QMainWindow):
         return signal, status
 
     @staticmethod
-    def _stored_pick_xyz(record, path):
+    def _pick_result_matches_image(record, path):
         signature = record.get('pick_algorithm_image_signature')
         if (not signature or record.get('_sample_preview') or not path or not record.get('pick_photo_path')
                 or Path(record['pick_photo_path']).resolve() != Path(path).resolve()
                 or record.get('pick_image_signature') not in (None, signature)):
-            return None
+            return False
+        try:
+            return image_signature(path) == signature
+        except OSError:
+            return False
+
+    @staticmethod
+    def _stored_pick_xyz(record, path):
         values = [record.get('pick_result_' + axis) for axis in 'xyz']
         try:
-            if all(v is not None and isfinite(float(v)) for v in values) and image_signature(path) == signature:
+            if (all(v is not None and isfinite(float(v)) for v in values)
+                    and MainWindow._pick_result_matches_image(record, path)):
                 return values
         except (OSError, ValueError, TypeError, OverflowError):
             pass
@@ -1990,22 +2008,23 @@ class MainWindow(QMainWindow):
             if self.field_receiver and self._display_board is None:
                 count = 0
             rows = []
+            xyz_details = []
             for point in range(1, count + 1):
                 name = f'P{point}'
                 entry = workspace._bindings.get(name, {})
-                world = (workspace._results.get(name) or {}).get('world_result') or {}
-                ours = world.get('world_xyz_mm') if world.get('world_ready') else None
-                job = workspace._jobs.get(name, {})
-                if (ours is None and job and entry.get('world_coordinate_frame') == 'world'
-                        and entry.get('pose_image_signature') == job['signature']
-                        and entry.get('pose_model_signature') == job['model_signature']
-                        and entry.get('world_calibration_signature') == job['geometry_signature']):
-                    ours = [entry.get(f'result_{axis}') for axis in 'xyz']
+                xyz, status, detail = workspace.hik_local_xyz(name)
+                ours = status or None
+                if xyz is not None:
+                    ours = ' / '.join(f'{float(value):.3f}'.rstrip('0').rstrip('.') for value in xyz)
+                    detail = '\n'.join(f'{axis} = {value} mm' for axis, value in zip('XYZ', xyz))
+                xyz_details.append(detail)
                 shot = entry.get('shot_no') or (shots.index(point) + 1 if point in shots else '计划不拍')
                 pose = [entry.get(f'capture_{axis}') for axis in 'xyzr']
                 site = [entry.get(f'site_result_{axis}') for axis in 'xyz']
                 rows.append([name, shot, pose, site, ours, entry.get('source_captured_at') or entry.get('captured_at')])
             self._fill_table(table, rows)
+            for row, detail in enumerate(xyz_details):
+                table.item(row, 4).setToolTip(detail)
             if rows:
                 table.selectRow(int(workspace._selected_point[1:]) - 1)
             if self.center_tab_bar.currentIndex() == 2:
@@ -2043,12 +2062,21 @@ class MainWindow(QMainWindow):
                     ['拍照时间',captured_at,''],['流程编号',record.get('run_id'),''],
                     ['来源','现场样本预览 · 不保存' if record.get('_sample_preview') else '实拍记录', match_status]]
                 our_pick = None
+                model_name = result_model_name(prediction) if prediction else f'当前配置：{configured_model_name()}'
                 if world.get('world_ready') and prediction.get('success'):
                     our_pick = world['world_xyz_mm']
                 elif not output:
                     our_pick = self._stored_pick_xyz(record, path)
+                    if our_pick is not None or (record.get('pick_algorithm_result_json')
+                            and self._pick_result_matches_image(record, path)):
+                        try:
+                            saved = json.loads(record.get('pick_algorithm_result_json') or '{}')
+                        except (ValueError, TypeError):
+                            saved = {}
+                        saved_prediction = saved.get('prediction') if isinstance(saved, dict) else None
+                        model_name = result_model_name(saved_prediction) if saved_prediction else '未记录模型'
                 pose_cells=[(1,1,plc_capture,'XYZR'),(2,1,our_pick,'XYZ'),(2,2,plc_pick,'XYZ')]
-                pairs += [['识别模型','holes.pt','---'],['识别状态',status,'---'],
+                pairs += [['识别模型',model_name,'---'],['识别状态',status,'---'],
                     ['处理耗时',elapsed_text,'---'],['三维状态',world.get('message'),'---'],
                     ['复核说明',output.get('error') or prediction.get('failure_reason') or '---','---']]
                 if record.get('_pick_transfer'):
@@ -2096,7 +2124,7 @@ class MainWindow(QMainWindow):
             table.item(3 if phase=='pick' else 2,1).setToolTip(path)
             if self.center_tab_bar.currentIndex() in (3,4):
                 self.comparison_title.setText(('托盘插孔识别' if phase=='pick' else '货物动态监测')+' · 结果与拍照记录')
-                self.comparison_note.setText('holes.pt · 同步深度、标定及实际拍照位换算XYZ' if phase=='pick' else '二维最大外伸候选 · 内部深度换算 · 仅估算宽度方向(mm)')
+                self.comparison_note.setText('使用同步深度、标定及实际拍照位换算 XYZ' if phase=='pick' else '二维最大外伸候选 · 内部深度换算 · 仅估算宽度方向(mm)')
 
     # ------------------------------------------------------------------ 表格刷新
     def _fill_table(self, table: QTableWidget, rows: list[list]) -> None:
@@ -2283,12 +2311,18 @@ class MainWindow(QMainWindow):
         hik_rows = self._display_rows('hik_photo',order='photo_id')
         pallet_rows = self._display_rows('pallet_task',order='pallet_id')
         self._active_reference = reference
+        def displayed_corner(row):
+            if self._display_board == 'high_low' and row.get('run_id') == self._display_run_id:
+                return row.get('corner_no')
+            return hik_display_corner(row)
+
         newest_hik = max(hik_rows, key=lambda row: row.get('photo_id') or 0, default={})
-        self._overview_corner = f"P{newest_hik['corner_no']}" if newest_hik.get('corner_no') else None
+        newest_point = displayed_corner(newest_hik)
+        self._overview_corner = f"P{newest_point}" if newest_point else None
         self._overview_pallet = max((p.get('round_no') or 0 for p in pallet_rows), default=0) or None
         self._sync_camera_workspace(hik_rows,pallet_rows)
         self._fill_table(self.tb_hik, [[
-            h["corner_no"],
+            displayed_corner(h),
             h.get("result_x"), h.get("result_y"), h.get("result_z"), h.get("result_r"),
             h.get("capture_x"), h.get("capture_y"), h.get("capture_z"), h.get("capture_r"),
             h.get("captured_at"),
@@ -2389,15 +2423,33 @@ class MainWindow(QMainWindow):
             hik_cmps = self._display_rows("hik_db200_compare", order="compare_id DESC", limit=120)
             serials = self._vehicle_serials(hik_cmps)
             rows = []
+            photos_by_event = {
+                (h['run_id'], h['photo_id'], h['sample_key']): h
+                for h in hik_rows if h.get('run_id') and h.get('photo_id') and h.get('sample_key')
+            }
             for c in hik_cmps:
-                our = [c.get("our_x"), c.get("our_y"), c.get("our_z")]
+                photo = photos_by_event.get((c.get('run_id'), c.get('photo_id'), c.get('sample_key')))
+                point = c.get('corner_no')
+                our = [None, None, None]
+                if (photo and photo.get('corner_no') == point and photo.get('photo_path')
+                        and c.get('photo_path') and Path(c['photo_path']) == Path(photo['photo_path'])):
+                    point = displayed_corner(photo)
+                    name = f'P{point}'
+                    display = self.camera_workspace._bindings.get(name, {})
+                    if (display.get('photo_id'), display.get('sample_key')) == (photo['photo_id'], photo['sample_key']):
+                        xyz, _, _ = self.camera_workspace.hik_local_xyz(name)
+                    else:
+                        xyz = hik_db200_compare.verified_world_xyz(photo, self.camera_workspace.processor)
+                    stored = [c.get(f'our_{a}') for a in 'xyz']
+                    if xyz is not None and list(xyz) == stored:
+                        our = stored
                 site = [c.get("site_x"), c.get("site_y"), c.get("site_z")]
                 diff, norm = None, None
                 if all(v is not None for v in our + site):
                     diff = [round(our[i] - site[i], 3) for i in range(3)]
                     norm = round(sum(x * x for x in diff) ** 0.5, 3)
                 rows.append([serials.get(c.get("run_id")), c.get("run_id"),
-                             f'P{c.get("corner_no")}' if c.get("corner_no") else "---",
+                             f'P{point}' if point else "---",
                              Path(c.get("photo_path") or "").name or "---",
                              our, site, diff, norm])
             self._fill_table(self.tb_hik_compare, rows)

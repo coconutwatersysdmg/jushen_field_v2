@@ -12,6 +12,54 @@ def read_image(path):
     return image
 
 
+def load_hik_batch_xyz(capture, rgb_size, intrinsics):
+    """Read a field HALCON XYZ TIFF and verify its scale and pixel registration."""
+    import cv2
+
+    xyz_path = capture.get('xyz_map_path')
+    if not xyz_path or Path(xyz_path).suffix.lower() not in ('.tif', '.tiff'):
+        raise ValueError('缺少同拍 XYZ 浮点 TIFF')
+    if not capture.get('depth_path'):
+        raise ValueError('缺少同拍 Depth，无法核实 XYZ 的毫米尺度')
+
+    # The TIFF stores (X, Y, Z) in its three file channels. OpenCV decodes
+    # color TIFFs in reverse channel order. Preserve signed floating-point data.
+    bgr = read_image(xyz_path)
+    if bgr.dtype != np.float32 or bgr.ndim != 3 or bgr.shape[2] != 3:
+        raise ValueError('XYZ TIFF 需要三个浮点坐标通道')
+    xyz = bgr[:, :, ::-1]
+    height, width = xyz.shape[:2]
+    depth = read_image(capture['depth_path'])
+    if (list(rgb_size) != [width, height] or depth.shape != (height, width)
+            or depth.dtype != np.uint16):
+        raise ValueError('强度图、三通道 XYZ 与 16 位 Depth 的网格不一致')
+
+    # Inspect independent samples from across the shot. A matching array size
+    # alone cannot distinguish camera/world coordinates or prove millimetres.
+    ys = np.arange(0, height, max(1, height // 64))
+    xs = np.arange(0, width, max(1, width // 64))
+    u, v = np.meshgrid(xs, ys)
+    points = xyz[v, u]
+    raw = depth[v, u]
+    valid = np.isfinite(points).all(axis=2) & (points[:, :, 2] > 0) & (raw > 0)
+    points = points[valid].astype(float)
+    pixels = np.column_stack((u[valid], v[valid]))
+    if len(points) < 6 or np.linalg.matrix_rank(pixels - pixels.mean(axis=0)) < 2:
+        raise ValueError('同拍有效 XYZ/Depth 样本不足，无法核实配准和单位')
+    # Field HIBAG LSLProfileCoordZUnit is 0.025 mm/count. This export must
+    # independently agree with the capture's Depth before it can use that unit.
+    if np.quantile(np.abs(points[:, 2] - raw[valid] * 0.025), 0.95) > 0.05:
+        raise ValueError('XYZ 的 Z 与同拍 Depth 毫米尺度不符')
+    k = np.array([[intrinsics['fx'], 0., intrinsics['cx']],
+                  [0., intrinsics['fy'], intrinsics['cy']], [0., 0., 1.]])
+    dist = np.asarray(intrinsics.get('distortion', []), dtype=float)
+    uv, _ = cv2.projectPoints(points, np.zeros(3), np.zeros(3), k, dist if dist.size else None)
+    residual = np.linalg.norm(uv.reshape(-1, 2) - pixels, axis=1)
+    if not np.isfinite(residual).all() or np.quantile(residual, 0.95) > 1.:
+        raise ValueError('XYZ 经本机 RGB 标定回投后与原图像素不符')
+    return xyz
+
+
 def scan_capture_folder(folder):
     folder=Path(folder).expanduser().resolve(strict=True)
     files={p.stem.casefold():p for p in folder.iterdir() if p.is_file()}

@@ -102,9 +102,13 @@ def _camera_view(channel):
     alias = 'h' if hik else 'p'
     columns = _identity(alias, 'h.source_captured_at' if hik else 'p.pick_source_captured_at')
     if hik:
+        # Same legacy ordered pairs as hik_display_corner; explicit/manual points retain their IDs.
+        physical_corner = ("CASE WHEN h.match_status='按顺序匹配' AND NULLIF(h.sample_key,'') IS NOT NULL "
+                           "AND ((h.shot_no=3 AND h.corner_no=2) OR (h.shot_no=4 AND h.corner_no=1)) "
+                           "THEN 3-h.corner_no ELSE h.corner_no END")
         columns += [('照片编号','h.photo_id','海康照片内部编号'),
                     ('拍摄序号','h.shot_no','本车海康实拍次序，平板 1 至 4、高低板 1 至 6；旧数据未知时为空'),
-                    ('角点号','h.corner_no','实际物理点号 P1 至 P8，计划不拍的点没有照片行')]
+                    ('角点号',physical_corner,'实际物理点号 P1 至 P8，平板第三拍为 P1、第四拍为 P2')]
     else:
         columns += [('托盘编号','p.pallet_id','托盘作业内部编号'),
                     ('托盘序号','p.round_no','本车托盘顺序，从 1 起'),

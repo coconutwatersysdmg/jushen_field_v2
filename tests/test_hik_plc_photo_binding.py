@@ -83,7 +83,7 @@ class HikPlcPhotoBindingTests(unittest.TestCase):
         return keys, str(n) + '|' + ';'.join(groups), paths
 
     def test_shape_and_order_use_plc_run_even_after_screen_changes(self):
-        for n, points in ((4, [3,4,2,1]), (6, [7,8,4,3,1,2])):
+        for n, points in ((4, [3,4,1,2]), (6, [7,8,4,3,1,2])):
             with self.subTest(n=n), TemporaryDirectory() as temp:
                 self.db.tables.clear()
                 self.db.corner_rows.clear()

@@ -2,6 +2,7 @@
 import json
 import threading
 from queue import Queue
+from services.hik_corner_groups import hik_display_corner
 
 
 def field_step_status(run, board, radar, photos, pallets, reference):
@@ -25,9 +26,10 @@ def field_step_status(run, board, radar, photos, pallets, reference):
 
 
 class FieldWorkflowResults:
-    def __init__(self, db, log):
+    def __init__(self, db, log, *, hik_world_xyz=None):
         self.db = db
         self.log = log
+        self.hik_world_xyz = hik_world_xyz
         self._queue = Queue()
         self._closing = threading.Event()
         self._lock = threading.Lock()
@@ -83,9 +85,23 @@ class FieldWorkflowResults:
                     self.db.save_field_result(run, None, 'RADAR', 'S2-雷达测量',
                                               FlowEngine.radar_payload(radar, corners))
         if device in (None, 'hik'):
-            for point, row in self._latest('hik_photo', 'corner_no', 'photo_id', run, number).items():
+            from services.hik_db200_compare import bind_result
+            for row in self._latest('hik_photo', 'corner_no', 'photo_id', run, number).values():
                 if (row.get('pose_status') == 'completed' and row.get('world_coordinate_frame') == 'world'
                         and row.get('photo_path') and FlowEngine._world_ready(row)):
+                    if self.hik_world_xyz is not None:
+                        xyz = self.hik_world_xyz(row)
+                        if xyz is None:
+                            continue
+                        if row.get('sample_key'):
+                            outcome = bind_result(self.db, photo_id=row['photo_id'], our_xyz=xyz, expected_photo=row)
+                            if outcome.get('superseded'):
+                                continue
+                            if outcome.get('error'):
+                                if outcome.get('retryable'):
+                                    raise RuntimeError(outcome['error'])
+                                self.log(f"[海康比对] 照片 {row['photo_id']} 待核对：{outcome['error']}")
+                    point = hik_display_corner(row)
                     self.db.save_field_result(run, None, 'VISION_CORNER', f'S4-S5-角点{point}',
                                               FlowEngine.corner_payload(point, row))
         if device in (None, 'mech'):

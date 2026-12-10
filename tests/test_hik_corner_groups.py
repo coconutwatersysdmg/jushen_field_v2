@@ -10,8 +10,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
-from services.hik_corner_groups import (build_capture_meta, collect_groups,
-                                        group_captures, kind_of, stamp_of)
+from services.hik_corner_groups import (build_capture_meta, collect_groups, compatible_capture_plan,
+                                        group_captures, hik_display_corner, kind_of, stamp_of)
 from algorithm_modules.truck_corner_yolo_module.capture_io import load_xyz_map_json
 import lidar_monitor
 
@@ -24,6 +24,30 @@ def _stamp(offset_s: int) -> str:
 
 
 class HikCornerGroupTests(unittest.TestCase):
+    def test_original_flat_bindings_display_at_correct_points_without_changing_rows(self):
+        for shot, old_point, physical_point in ((3, 2, 1), (4, 1, 2)):
+            row = dict(shot_no=shot, corner_no=old_point, sample_key=f'key-{shot}',
+                       match_status='按顺序匹配', photo_path=f'original-{shot}.tiff')
+            original = row.copy()
+            self.assertEqual(hik_display_corner(row), physical_point)
+            self.assertEqual(row, original)
+            self.assertEqual(hik_display_corner(dict(row, corner_no=physical_point)), physical_point)
+            self.assertEqual(hik_display_corner(dict(row, match_status='人工登记')), old_point)
+            self.assertEqual(hik_display_corner(dict(row, sample_key=None)), old_point)
+        for shot, point in enumerate((7, 8, 4, 3, 1, 2), 1):
+            row = dict(shot_no=shot, corner_no=point, sample_key=f'high-low-{shot}', match_status='按顺序匹配')
+            self.assertEqual(hik_display_corner(row), point)
+
+    def test_saved_shot_plan_is_checked_against_current_board_type(self):
+        current_flat = (3, 4, 1, 2)
+        old_flat = [3, 4, 2, 1]
+        stepped = (7, 8, 4, 3, 1, 2)
+        self.assertTrue(compatible_capture_plan(old_flat, current_flat))
+        self.assertTrue(compatible_capture_plan(list(current_flat), current_flat))
+        self.assertTrue(compatible_capture_plan(list(stepped), stepped))
+        self.assertFalse(compatible_capture_plan(old_flat, stepped))
+        self.assertFalse(compatible_capture_plan([4, 3, 1, 2], current_flat))
+
     def test_kind_of_prefers_folder_so_depth_png_is_not_intensity(self):
         self.assertEqual(kind_of(r'20261209/Depth/a_20261209_111506_063.png'), 'depth')
         self.assertEqual(kind_of(r'20261209/intensity/a_20261209_111506_219.png'), 'intensity')

@@ -8,6 +8,44 @@ from services.camera_capture_store import CameraCaptureStore
 
 
 class WorldTests(unittest.TestCase):
+    def test_field_xyz_tiff_uses_its_own_pixel_and_decodes_only_the_raw_plc_rotation(self):
+        import cv2
+
+        with TemporaryDirectory() as directory:
+            folder = Path(directory)
+            profile = json.loads(DEFAULT_PROFILE.read_text(encoding='utf-8'))
+            profile['rgb_intrinsics'] = dict(fx=100., fy=100., cx=10., cy=10., distortion=[])
+            calibration = folder / 'camera.json'
+            calibration.write_text(json.dumps(profile), encoding='utf-8')
+            geometry = HikWorldGeometry(calibration)
+            v, u = np.mgrid[:20, :20]
+            xyz = np.stack(((u-10)*10., (v-10)*10., np.full_like(u, 1000)), axis=-1).astype('float32')
+            xyz_path, depth_path = folder / 'xyz.tiff', folder / 'depth.tiff'
+            def write_tiff(path, grid):
+                ok, encoded = cv2.imencode('.tiff', grid, [cv2.IMWRITE_TIFF_COMPRESSION, 1])
+                self.assertTrue(ok)
+                path.write_bytes(encoded.tobytes())
+            write_tiff(xyz_path, np.ascontiguousarray(xyz[:, :, ::-1]))
+            write_tiff(depth_path, np.full((20,20), 40000, dtype='uint16'))
+            detection = dict(pixel_xy=[5.,14.], image_size_px=[20,20])
+            meta = dict(source_kind='hik_vehicle_batch', xyz_map_path=str(xyz_path), depth_path=str(depth_path),
+                        pointcloud_path=str(folder / 'still_copying.ply'))
+            record = dict(capture_x=123., capture_y=234., capture_z=345., capture_r=1090.,
+                          capture_meta_json=json.dumps(meta))
+            result = geometry.convert(detection, record)
+            self.assertTrue(result['world_ready'], result)
+            camera = [-50., 40., 1000.]
+            np.testing.assert_allclose(result['camera_xyz_mm'], camera, atol=1.e-5)
+            np.testing.assert_allclose(result['world_xyz_mm'], geometry.camera_to_world(camera, [123,234,345,90]))
+            self.assertEqual(record['capture_r'], 1090.)
+            override = dict(meta, actual_robot_pose={'T_world_tool': np.eye(4).tolist()})
+            explicit = geometry.convert(detection, dict(record, capture_meta_json=override))
+            np.testing.assert_allclose(explicit['world_xyz_mm'], geometry.camera_to_world(camera, [0,0,0,0]))
+            write_tiff(depth_path, np.full((20,20), 20000, dtype='uint16'))
+            rejected = geometry.convert(detection, record)
+            self.assertFalse(rejected['world_ready'])
+            self.assertIn('尺度', rejected['message'])
+
     def test_supplied_mfa_inverse_direction_and_actual_pose_composition(self):
         geometry=HikWorldGeometry();profile=geometry.profile()
         self.assertEqual(profile['source_name'],'第二组.mfa')

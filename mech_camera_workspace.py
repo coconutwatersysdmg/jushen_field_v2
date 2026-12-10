@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (QFrame, QGridLayout, QLabel,
     QScrollArea, QVBoxLayout, QHBoxLayout, QPushButton, QComboBox, QWidget)
 
 from services.camera_pose_runtime import image_signature
+from services.hole_full_detector import WEIGHTS as PICK_WEIGHTS, configured_model_name
 from services.pallet_positions import pallet_number,pallet_slot,pallet_position,monitoring_edge
 
 
@@ -163,7 +164,9 @@ class MechCameraWorkspace(QObject):
             page.previewRequested.connect(self.previewRequested);page.previewEnded.connect(self.end_preview)
             page.simulationRequested.connect(self.simulationRequested);page.pause_button.clicked.connect(self.toggle_simulation_pause)
             self.pages[phase]=page
-            page.model_label.setText('识别模型：holes.pt' if phase=='pick' else '识别模型：direct.pt · 横向估算(mm)')
+            page.model_label.setText(f'配置模型：{configured_model_name()}' if phase=='pick' else '识别模型：direct.pt · 横向估算(mm)')
+            if phase == 'pick':
+                page.model_label.setToolTip(str(PICK_WEIGHTS))
             page.run_button.clicked.connect(lambda checked=False,p=phase:self.run_preview_algorithm(p))
             page.material.currentIndexChanged.connect(lambda index,p=phase:self._material_changed(p))
 
@@ -411,6 +414,7 @@ class MechCameraWorkspace(QObject):
         return job
 
     def sync(self,rows,scope,*,default_count=3):
+        self.pages['pick'].model_label.setText(f'配置模型：{configured_model_name()}')
         old_live_scope=self._live_sync[1]
         if not self.field_mode and old_live_scope is not None and old_live_scope!=scope and hasattr(self.processor,'cancel_mech_waiting'):
             self.processor.cancel_mech_waiting(scope=old_live_scope)

@@ -1,5 +1,6 @@
 """Separate Hik corner-photo board and Mech-Mind image gallery."""
 from pathlib import Path
+from math import isfinite
 import json
 import time
 import uuid
@@ -11,7 +12,19 @@ from PySide6.QtWidgets import QDialog,QGridLayout,QLabel,QVBoxLayout,QWidget
 from mech_camera_workspace import MechCameraWorkspace
 from lidar_view_overlays import board_kind
 from services.camera_pose_runtime import CameraImageProcessor,image_signature,point_name
+from services.hik_corner_groups import FLAT_SHOTS, STEPPED_SHOTS, hik_display_corner
 from services.hik_image_preview import HikImagePreview
+
+
+def _world_xyz(values):
+    if not isinstance(values, (list, tuple)) or len(values) != 3:
+        return None
+    try:
+        if all(value is not None and isfinite(float(value)) for value in values):
+            return values
+    except (TypeError, ValueError, OverflowError):
+        pass
+    return None
 
 
 class CornerImageView(QWidget):
@@ -202,6 +215,84 @@ class CameraWorkspace(QObject):
     def current_path(self):
         return self.current_record.get('photo_path','') if self.device=='hik' else self.mech.current_path
 
+    def hik_local_xyz(self, name):
+        """Get this photo's local XYZ, or a status while the world point is unavailable."""
+        record = self._bindings.get(name, {})
+        if not record.get('photo_path'):
+            return None, '', ''
+        job = self._jobs.get(name)
+        payload = self._results.get(name) or {}
+        if not job or (payload.get('job') or {}).get('token') != job['token']:
+            payload = {}
+        world = payload.get('world_result') or {}
+        if world.get('world_ready') and not payload.get('error'):
+            xyz = _world_xyz(world.get('world_xyz_mm'))
+            if xyz is not None:
+                return xyz, '', ''
+
+        # sync normally creates the job. History can be viewed before its worker
+        # is scheduled, so validate a saved result against the same source inputs.
+        if job:
+            signature = job['signature']
+            model = job.get('model_signature')
+            calibration = job.get('geometry_signature')
+        else:
+            try:
+                signature = image_signature(record['photo_path'])
+            except OSError:
+                return None, '原图不可读', record['photo_path']
+            bound_signature = record.get('capture_image_signature') or record.get('pose_image_signature')
+            if bound_signature and bound_signature != signature:
+                return None, '原图已变更', record['photo_path']
+            model = self.processor.model_signature
+            calibration = None
+            if record.get('world_calibration_signature') and hasattr(self.processor, 'geometry_signature'):
+                try:
+                    calibration = self.processor.geometry_signature(record)
+                except (OSError, ValueError, KeyError, TypeError) as exc:
+                    return None, '标定待核对', str(exc)
+        if (signature and model and calibration
+                and record.get('pose_image_signature') == signature
+                and record.get('pose_model_signature') == model
+                and record.get('world_calibration_signature') == calibration):
+            if record.get('world_coordinate_frame') == 'world':
+                xyz = _world_xyz([record.get(f'result_{axis}') for axis in 'xyz'])
+                if xyz is not None:
+                    return xyz, '', ''
+            saved = record.get('world_result_json')
+            if isinstance(saved, str):
+                try:
+                    saved = json.loads(saved)
+                except ValueError:
+                    saved = None
+            if isinstance(saved, dict):
+                if saved.get('coordinate_frame') == 'world' and saved.get('world_ready'):
+                    xyz = _world_xyz(saved.get('world_xyz_mm'))
+                    if xyz is not None:
+                        return xyz, '', ''
+                if not payload:
+                    world = saved
+            if not payload and not world and record.get('pose_status') == 'not_detected':
+                world = {'status': 'not_detected'}
+
+        if payload.get('error'):
+            return None, '图像处理失败', str(payload['error'])
+        if world.get('status') == 'not_detected':
+            return None, '未检测到角点', '本机识别未找到可换算三维坐标的角点像素。'
+        if world:
+            reason = str(world.get('message') or '等待同次拍摄的深度或有序点云。')
+            short = {
+                'geometry_required': '等待配套深度或点云',
+                'rgb_geometry_registration_required': '缺少图像配准',
+                'metric_depth_required': '缺少测量深度',
+                'geometry_unit_required': '深度单位待确认',
+            }.get(world.get('status'))
+            if not short:
+                first_line = reason.splitlines()[0]
+                short = first_line if len(first_line) <= 18 else first_line[:17] + '…'
+            return None, short, reason
+        return None, '等待本机计算', '图像已关联，正在等待本机角点识别和三维换算。'
+
     def set_device(self,device):
         if device not in ('hik','mech'):raise ValueError('Unknown camera device')
         if device!=self._device:
@@ -261,7 +352,9 @@ class CameraWorkspace(QObject):
         if previous and previous['identity'] == identity:
             return previous
         token=uuid.uuid4().hex
-        job=dict(device='hik',point_id=name,path=str(path.resolve()),signature=signature,
+        # Preserve the stored point for capture/result identity checks, even if a
+        # historical flat-bed shot is displayed on its corrected physical corner.
+        job=dict(device='hik',point_id=point_name(record['corner_no']),display_point=name,path=str(path.resolve()),signature=signature,
                  token=token,identity=identity,record=record,model_signature=self.processor.model_signature,geometry_signature=geometry_signature)
         if pre_ok:
             job['cached_prediction']=pre['prediction']
@@ -347,7 +440,7 @@ class CameraWorkspace(QObject):
         if kind!=self._kind:self._kind=kind;self._arrange()
         latest={}
         for row in sorted(selected,key=lambda value:value.get('photo_id') or 0):
-            name=point_name(row.get('corner_no'))
+            name=point_name(row.get('corner_no') if self._kind == 'high_low' else hik_display_corner(row))
             if name and row.get('photo_path') and (self._kind=='high_low' or int(name[1:])<=4):latest[name]=dict(row)
         self._bindings=latest
         for name in self.cards:
@@ -390,9 +483,10 @@ class CameraWorkspace(QObject):
                     self.cards[name].state.setText('计划不拍')
         bound={str(Path(row['photo_path']).resolve()) for row in hik_rows if row.get('photo_path')}
         unbound=self._received_hik-bound
-        self.hik_status.setText('图像已更新，等待本次拍照记录' if conflicts else '已收到图像，等待对应角点编号' if unbound else
-            ('高低板 · 实拍 P7 → P8 → P4 → P3 → P1 → P2，P5/P6 计划不拍'
-             if self._kind == 'high_low' else '平板 · 实拍 P3 → P4 → P2 → P1'))
+        stepped = self._kind == 'high_low'
+        shot_order = ' → '.join(f'P{point}' for point in (STEPPED_SHOTS if stepped else FLAT_SHOTS))
+        shot_label = f'高低板 · 实拍 {shot_order}，P5/P6 计划不拍' if stepped else f'平板 · 实拍 {shot_order}'
+        self.hik_status.setText('图像已更新，等待本次拍照记录' if conflicts else '已收到图像，等待对应角点编号' if unbound else shot_label)
         if strict_scope and not board_result:
             self.hik_status.setText('')
         self.mech.sync(pallet_rows,scope if mech_run_id is None else mech_run_id,default_count=pallet_count)
@@ -435,7 +529,7 @@ class CameraWorkspace(QObject):
         if job['device']=='mech':
             self.mech.on_processed(payload,image)
             return
-        name=job['point_id']
+        name=job.get('display_point', job['point_id'])
         if self._jobs.get(name,{}).get('token')!=job['token']:return
         self._results[name]=payload
         prediction=payload.get('prediction') or {};best=next(iter(prediction.get('detections') or []),{})
@@ -446,6 +540,7 @@ class CameraWorkspace(QObject):
         world=payload.get('world_result') or {}
         self.cards[name].view.setToolTip(payload.get('error') or world.get('message') or '双击放大二维图像')
         if name==self._selected_point:self.selectionChanged.emit('hik',job['path'],dict(job['record']))
+        elif self.device == 'hik':self.contextChanged.emit('hik')
 
     def shutdown(self):
         self._preview.shutdown()

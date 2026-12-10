@@ -28,8 +28,27 @@ IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff"}
 DEFAULT_GAP_S = 10.0
 
 # Physical point numbers on the existing board diagram, in camera travel order.
-FLAT_SHOTS = (3, 4, 2, 1)
+FLAT_SHOTS = (3, 4, 1, 2)
 STEPPED_SHOTS = (7, 8, 4, 3, 1, 2)
+_OLD_FLAT_SHOTS = (3, 4, 2, 1)
+
+
+def hik_display_corner(row: dict):
+    """Translate only the two identifiable old flat-board batch records."""
+    corner = row.get('corner_no')
+    shot = row.get('shot_no')
+    if (row.get('sample_key') and row.get('match_status') == '按顺序匹配'
+            and shot in (3, 4) and corner == _OLD_FLAT_SHOTS[shot - 1]):
+        return FLAT_SHOTS[shot - 1]
+    return corner
+
+
+def compatible_capture_plan(saved, current) -> bool:
+    """A receipt may resume only for its original board type and point numbering."""
+    saved = tuple(saved)
+    if current == FLAT_SHOTS:
+        return saved in (FLAT_SHOTS, _OLD_FLAT_SHOTS)
+    return current == STEPPED_SHOTS and saved == STEPPED_SHOTS
 
 
 def parse_group_receipt(body: str, stage_root: Path) -> list[dict]:

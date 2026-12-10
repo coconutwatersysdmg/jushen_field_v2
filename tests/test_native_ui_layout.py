@@ -201,7 +201,7 @@ class NativeLayoutTests(unittest.TestCase):
             self.assertEqual(dialog.return_value.showNormal.call_count, 2)
 
     def test_hik_signals_batch_register_corners_with_db200_pose(self):
-        """信号齐→单次拉取落地→按到达顺序配 P1..P4，坐标取 DB200。"""
+        """四个平板信号到齐后，按现场顺序登记照片及各自拍照时的 DB200 坐标。"""
         import ui as ui_module
         from datetime import datetime, timedelta
 
@@ -242,7 +242,7 @@ class NativeLayoutTests(unittest.TestCase):
                     window._on_hik_group_ready('4|' + body)
         rows = self.db.tables['hik_photo']
         self.assertEqual(len(rows), 4)
-        self.assertEqual([row['corner_no'] for row in rows], [3, 4, 2, 1])
+        self.assertEqual([row['corner_no'] for row in rows], [3, 4, 1, 2])
         self.assertEqual([row['sample_key'] for row in rows], keys)
         self.assertAlmostEqual(rows[0]['capture_x'], 1001.0)
         self.assertAlmostEqual(rows[0]['site_result_x'], 4001.0)
@@ -269,7 +269,7 @@ class NativeLayoutTests(unittest.TestCase):
         self.db.tables['plc_db200_radar_send'] = [
             dict(vehicle_cycle_id=7, 高低板车标志=1), dict(vehicle_cycle_id=8, 高低板车标志=0)]
         self.assertEqual(window._hik_plan(7), (7,8,4,3,1,2))
-        self.assertEqual(window._hik_plan(8), (3,4,2,1))
+        self.assertEqual(window._hik_plan(8), (3,4,1,2))
         self.assertEqual(window._hik_plan(9), ())
 
     def test_automatic_and_demo_have_separate_pages_and_ram_clouds(self):
