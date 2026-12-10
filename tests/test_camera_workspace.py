@@ -128,6 +128,33 @@ class CameraTests(unittest.TestCase):
             result=runtime.process(dict(path=row['photo_path'],signature=image_signature(row['photo_path']),device='mech'))
             self.assertEqual(result['rgb'].shape,(100,60,3));self.assertFalse(result['prediction'])
 
+    def test_live_pick_shows_its_photo_before_inference_and_keeps_it_on_failure(self):
+        with TemporaryDirectory() as folder:
+            path = self.images(folder, 1)[0]['photo_path']
+            row = dict(run_id=9, pallet_id=81, round_no=1, _pick_event_key='fork-A',
+                       pick_photo_path=path, pick_image_signature=image_signature(path))
+            processor = Processor()
+            workspace = CameraWorkspace(processor=processor)
+            try:
+                workspace.sync([], [row], run_id=9, strict_scope=True)
+                card = workspace.mech.pages['pick'].cards[1].image
+                deadline = time.monotonic() + 5
+                while card.image.isNull() and time.monotonic() < deadline:
+                    self.app.processEvents()
+                    time.sleep(.01)
+                self.assertEqual((card.image.width(), card.image.height()), (60, 100))
+                self.assertEqual(card.image.pixelColor(0, 0).rgb(), QColor('gray').rgb())
+                job, = processor.jobs
+                workspace._on_processed(dict(job=job, rgb=None, error='识别失败'))
+                self.assertFalse(card.image.isNull())
+                self.assertEqual(card.image.pixelColor(0, 0).rgb(), QColor('gray').rgb())
+
+                workspace.sync([], [], run_id=10, strict_scope=True)
+                workspace._on_processed(dict(job=job, rgb=np.ones((4, 4, 3), dtype=np.uint8)))
+                self.assertTrue(card.image.isNull())
+            finally:
+                workspace.shutdown()
+
     def test_runtime_reuses_detector_and_valid_cached_predictions(self):
         with TemporaryDirectory() as folder:
             row=self.images(folder,1)[0];runtime=CameraPoseRuntime();calls=[]

@@ -3,12 +3,13 @@ from pathlib import Path
 import uuid,json
 
 from math import isfinite
-from PySide6.QtCore import QObject, Qt, Signal, QSize, QRectF, QEvent, QTimer
+from PySide6.QtCore import QObject, Qt, Signal, Slot, QSize, QRectF, QEvent, QTimer
 from PySide6.QtGui import QImage, QColor, QPainter, QFontMetricsF
 from PySide6.QtWidgets import (QFrame, QGridLayout, QLabel,
     QScrollArea, QVBoxLayout, QHBoxLayout, QPushButton, QComboBox, QWidget)
 
 from services.camera_pose_runtime import image_signature
+from services.hik_image_preview import CameraImagePreview, read_mech_preview
 from services.hole_full_detector import WEIGHTS as PICK_WEIGHTS, configured_model_name
 from services.pallet_positions import pallet_number,pallet_slot,pallet_position,monitoring_edge
 
@@ -28,6 +29,9 @@ class PalletPhotoCard(QFrame):
         layout=QVBoxLayout(self);layout.setContentsMargins(0,0,0,0);layout.setSpacing(0)
         self.setAccessibleName(pallet_position(number))
         self.image=image_view_factory();self.image.max_image_size=None;self.image.caption_space=0
+        self.preview_key = None
+        self.original_image = QImage()
+        self.preview_error = ''
         self.image.selected.connect(lambda:self.selected.emit(self.number));layout.addWidget(self.image,1)
         self.state=QLabel('',self);self.state.hide()
         self.transfer = QLabel(self)
@@ -43,6 +47,9 @@ class PalletPhotoCard(QFrame):
         self.setStyleSheet(f'QFrame#palletPhotoCard {{background:transparent;border:1px solid {color};border-radius:5px;}}')
 
     def clear(self):
+        self.preview_key = None
+        self.original_image = QImage()
+        self.preview_error = ''
         self.image.set_image(QImage());self.image.source_path=None;self.image.source_signature=None;self.state.setText('');self.state.setToolTip('')
         self.set_transfer('', '')
 
@@ -142,6 +149,9 @@ class MechCameraWorkspace(QObject):
         self._preview_generation={'pick':0,'place':0}
         self._simulation_events=None;self._simulation_index=0;self._simulation_waiting=None;self._simulation_paused=False
         self.submit_job = submit_job or processor.submit
+        self._pick_images = CameraImagePreview(self, read_mech_preview)
+        self._pick_images.ready.connect(self._on_pick_preview)
+        self._pick_images.failed.connect(self._on_pick_preview_failed)
         self.field_mode = False
         self.manual_capture_enabled = False
         self._simulation_timer=QTimer(self);self._simulation_timer.setSingleShot(True);self._simulation_timer.setInterval(700)
@@ -307,6 +317,7 @@ class MechCameraWorkspace(QObject):
 
     def shutdown(self):
         self._simulation_timer.stop();self._simulation_events=None;self._simulation_waiting=None
+        self._pick_images.shutdown()
         for page in self.pages.values():page.close()
 
     def _emit_selection(self):self.selectionChanged.emit(self.current_path,self.current_record)
@@ -389,6 +400,7 @@ class MechCameraWorkspace(QObject):
         phase,number=matches[0];self.set_phase(phase);self.select_round(number,ensure_visible=True);return True
 
     def reset_live_scope(self):
+        self._pick_images.clear()
         self._live_sync = ([], None, 1)
         self._scope = None
         self._records.clear()
@@ -423,6 +435,57 @@ class MechCameraWorkspace(QObject):
             except (ValueError,TypeError):pass
         return job
 
+    def _prepare_pick_preview(self, card, record, path, signature, prior):
+        owner = record.get('_pick_event_key') or (record.get('run_id'), record.get('pallet_id'), card.number)
+        key = (owner, str(path), signature)
+        if card.preview_key == key:
+            return
+        old_key, original = prior or (card.preview_key, card.original_image)
+        reusable = False
+        if old_key and old_key[0] == owner and not original.isNull():
+            try:
+                # Archiving a claimed RGB preserves its name, size and capture-file mtime.
+                reusable = old_key[2] == signature or (
+                    record.get('_pick_event_key') and Path(old_key[1]).name.casefold() == path.name.casefold()
+                    and image_signature(old_key[1], file_stat=path.stat()) == old_key[2])
+            except OSError:
+                pass
+        if not reusable:
+            card.clear()
+        card.preview_key = key
+        card.preview_error = ''
+        card.image.source_path = str(path)
+        card.image.source_signature = signature
+        if reusable:
+            card.original_image = original
+            card.image.set_image(original)
+        else:
+            self._pick_images.submit(str(card.number), key, path, signature)
+
+    @Slot(str, object, QImage)
+    def _on_pick_preview(self, name, key, image):
+        number = int(name)
+        card = self.pages['pick'].cards.get(number)
+        if not card or card.preview_key != key:
+            return
+        try:
+            if image_signature(key[1]) != key[2]:
+                return
+        except OSError:
+            return
+        card.original_image = image
+        card.preview_error = ''
+        # A fast detector can finish before the original preview arrives.
+        if card.image.image.isNull():
+            card.image.set_image(image)
+
+    @Slot(str, object, str)
+    def _on_pick_preview_failed(self, name, key, reason):
+        card = self.pages['pick'].cards.get(int(name))
+        if card and card.preview_key == key and card.image.image.isNull():
+            card.preview_error = reason
+            card.set_transfer('原图读取失败', reason)
+
     def sync(self,rows,scope,*,default_count=3):
         self.pages['pick'].model_label.setText(f'配置模型：{configured_model_name()}')
         old_live_scope=self._live_sync[1]
@@ -440,9 +503,10 @@ class MechCameraWorkspace(QObject):
             if self.awaiting_radar and isinstance(scope, int):
                 selected_event = self._records.get(self._selected_round, {}).get('_pick_event_key')
                 for number, record in self._records.items():
-                    view = self.pages['pick'].cards[number].image
-                    if view.source_signature and not view.image.isNull():
-                        pending_images[record['_pick_event_key']] = (view.source_signature, view.image)
+                    card = self.pages['pick'].cards[number]
+                    if card.preview_key and not card.original_image.isNull():
+                        pending_images[record['_pick_event_key']] = (card.preview_key, card.original_image)
+            self._pick_images.clear()
             if not self.field_mode and self._scope!=self._live_sync[1] and hasattr(self.processor,'cancel_mech_waiting'):
                 self.processor.cancel_mech_waiting(scope=self._scope)
             self._scope=scope;self._records={};self._jobs={};self._results={};self._selected_round=1
@@ -475,11 +539,29 @@ class MechCameraWorkspace(QObject):
                 if not raw:continue
                 path=Path(raw).resolve()
                 if not path.is_file():
-                    card.clear();card.state.setToolTip('照片文件不存在');continue
-                signature=image_signature(path);saved=record.get(phase+'_image_signature')
+                    card.clear()
+                    if self.field_mode and phase == 'pick':
+                        card.preview_error = '本机未找到已登记的照片文件'
+                    card.state.setToolTip('照片文件不存在')
+                    continue
+                try:
+                    signature = image_signature(path)
+                except OSError:
+                    card.clear()
+                    if self.field_mode and phase == 'pick':
+                        card.preview_error = '本机照片暂时无法读取'
+                    continue
+                saved=record.get(phase+'_image_signature')
                 if saved and saved!=signature:
-                    card.clear();card.state.setText('照片已更新，需核对采集记录');continue
+                    card.clear()
+                    if self.field_mode and phase == 'pick':
+                        card.preview_error = '照片已更新，需核对采集记录'
+                    card.state.setText('照片已更新，需核对采集记录')
+                    continue
                 active.add(key)
+                live_pick = self.field_mode and not self.preview_active and phase == 'pick'
+                if live_pick:
+                    self._prepare_pick_preview(card, record, path, signature, pending_images.get(record.get('_pick_event_key')))
                 run_algorithm=not self.preview_active or phase in self._preview_inference
                 if self.field_mode and phase == 'place' and not self.preview_active:
                     # A manually attached observation photo only needs decoding.
@@ -491,14 +573,20 @@ class MechCameraWorkspace(QObject):
                     job=self.build_job(record,phase,path,signature,None if self.awaiting_radar else scope,number,
                                        run_algorithm=run_algorithm,generation=generation,previous=self._jobs.get(key))
                 except (ValueError,OSError,TypeError) as exc:
-                    self._jobs.pop(key,None);self._results.pop(key,None);card.clear();card.image.setToolTip(str(exc));continue
+                    self._jobs.pop(key,None);self._results.pop(key,None)
+                    if live_pick:
+                        card.image.set_image(card.original_image)
+                    else:
+                        card.clear()
+                    card.image.setToolTip(str(exc))
+                    continue
                 if self._jobs.get(key,{}).get('identity') == job['identity']:continue
-                self._jobs[key]=job;self._results.pop(key,None);card.clear();card.state.setText('读取中')
-                prior = pending_images.get(record.get('_pick_event_key')) if phase == 'pick' else None
-                if prior and prior[0] == signature:
-                    card.image.source_path = str(path)
-                    card.image.source_signature = signature
-                    card.image.set_image(prior[1])
+                self._jobs[key]=job;self._results.pop(key,None)
+                if live_pick:
+                    card.image.set_image(card.original_image)
+                else:
+                    card.clear()
+                card.state.setText('读取中')
                 self.submit_job(job)
         for key in set(self._jobs)-active:
             self._jobs.pop(key,None);self._results.pop(key,None)
@@ -507,7 +595,10 @@ class MechCameraWorkspace(QObject):
                 if (phase,number) not in active and not records.get(number,{}).get(phase+'_photo_path'):card.clear()
                 if phase == 'pick':
                     record = records.get(number, {})
-                    card.set_transfer(record.get('_pick_transfer') or '', record.get('_pick_review_reason') or '')
+                    if card.preview_error and card.image.image.isNull():
+                        card.set_transfer('原图读取失败', card.preview_error)
+                    else:
+                        card.set_transfer(record.get('_pick_transfer') or '', record.get('_pick_review_reason') or '')
             page.live_button.setVisible(self.preview_active)
             page.run_button.setVisible(self.preview_active)
             page.notice.setText('现场样本预览 · 临时排位，不保存' if self.preview_active else
@@ -525,7 +616,12 @@ class MechCameraWorkspace(QObject):
         except OSError:unchanged=False
         if not unchanged:
             self._jobs.pop(key,None);self._results.pop(key,None)
-            card=self.pages[key[0]].cards[key[1]];card.clear();card.state.setText('照片已更新，需核对采集记录')
+            card=self.pages[key[0]].cards[key[1]]
+            card.clear()
+            if self.field_mode and key[0] == 'pick':
+                card.preview_error = '照片已更新，需核对采集记录'
+                card.set_transfer('原图读取失败', card.preview_error)
+            card.state.setText('照片已更新，需核对采集记录')
             self._finish_simulation_event(key)
             return
         from services.mech_field_samples import capture_context_signature
@@ -533,9 +629,17 @@ class MechCameraWorkspace(QObject):
         except (ValueError,OSError,TypeError):context=None
         if job.get('context_signature')!=context:
             self._jobs.pop(key,None);self._results.pop(key,None)
-            self.pages[key[0]].cards[key[1]].clear();self._finish_simulation_event(key);return
+            card = self.pages[key[0]].cards[key[1]]
+            if card.preview_key:
+                card.image.set_image(card.original_image)
+            else:
+                card.clear()
+            self._finish_simulation_event(key);return
         self._results[key]=payload
-        card=self.pages[key[0]].cards[key[1]];card.image.source_path=job['path'];card.image.source_signature=job['signature'];card.image.set_image(image)
+        card=self.pages[key[0]].cards[key[1]];card.image.source_path=job['path'];card.image.source_signature=job['signature']
+        if card.preview_key and not job.get('run_algorithm') and not image.isNull():
+            card.original_image = image
+        card.image.set_image(card.original_image if card.preview_key and image.isNull() else image)
         prediction=payload.get('prediction') or {}
         state={'success':'识别完成','review':'需复核','partial':'部分结果','failed':'未识别'}.get(prediction.get('status'),'')
         card.state.setText('读取失败' if payload.get('error') else state)

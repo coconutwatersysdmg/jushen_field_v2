@@ -12,8 +12,10 @@ from PySide6.QtCore import QObject, Signal
 IMAGE_SUFFIXES={'.jpg','.jpeg','.png','.bmp','.tif','.tiff'}
 
 
-def image_signature(path):
-    path=Path(path).resolve();stat=path.stat()
+def image_signature(path, *, file_stat=None):
+    """A file version at its recorded path. A preserved copy can supply its original stat data."""
+    path = Path(path).resolve()
+    stat = file_stat if file_stat is not None else path.stat()
     return hashlib.sha256(f'{path}|{stat.st_size}|{stat.st_mtime_ns}'.encode('utf-8')).hexdigest()
 
 

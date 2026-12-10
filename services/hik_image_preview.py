@@ -1,9 +1,9 @@
-"""Display a bound Hik intensity image independently of inference or calibration."""
+"""Decode a bound camera image independently of inference or calibration."""
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from PySide6.QtCore import QObject, Signal
-from PySide6.QtGui import QImage
+from PySide6.QtCore import QObject, Qt, Signal
+from PySide6.QtGui import QImage, QTransform
 
 from services.camera_pose_runtime import IMAGE_SUFFIXES, image_signature
 
@@ -56,12 +56,23 @@ def read_intensity_preview(path, signature):
     return QImage(pixels.data, w, h, pixels.strides[0], image_format).copy()
 
 
-class HikImagePreview(QObject):
-    ready = Signal(str, object, QImage)
+def read_mech_preview(path, signature):
+    image = read_intensity_preview(path, signature)
+    if image.width() > image.height():
+        image = image.transformed(QTransform().rotate(90))
+    if image.height() > 1000:
+        image = image.scaledToHeight(1000, Qt.TransformationMode.SmoothTransformation)
+    return image
 
-    def __init__(self, parent):
+
+class CameraImagePreview(QObject):
+    ready = Signal(str, object, QImage)
+    failed = Signal(str, object, str)
+
+    def __init__(self, parent, reader=read_intensity_preview):
         super().__init__(parent)
-        self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='hik-preview')
+        self._reader = reader
+        self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='camera-preview')
         self._pending = {}
 
     def submit(self, name, key, path, signature):
@@ -70,7 +81,7 @@ class HikImagePreview(QObject):
             previous.cancel()
         if Path(path).suffix.lower() not in IMAGE_SUFFIXES:
             return
-        future = self._pool.submit(read_intensity_preview, path, signature)
+        future = self._pool.submit(self._reader, path, signature)
         self._pending[name] = future
 
         def done(result):
@@ -78,11 +89,13 @@ class HikImagePreview(QObject):
                 return
             try:
                 image = result.result()
-            except Exception:
-                # A partial/unsupported source can still be retried on a new signature.
+            except Exception as exc:
+                self.failed.emit(name, key, str(exc))
                 return
             if not image.isNull():
                 self.ready.emit(name, key, image)
+            else:
+                self.failed.emit(name, key, '照片无法解码')
         future.add_done_callback(done)
 
     def clear(self):
@@ -93,3 +106,6 @@ class HikImagePreview(QObject):
     def shutdown(self):
         self.clear()
         self._pool.shutdown(wait=True, cancel_futures=True)
+
+
+HikImagePreview = CameraImagePreview

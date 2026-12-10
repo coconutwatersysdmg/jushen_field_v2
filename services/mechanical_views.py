@@ -97,6 +97,44 @@ def _radar_view():
             'FROM source_rows r LEFT JOIN vehicle_run v ON v.run_id=r.run_id')
 
 
+def _plc_radar_view():
+    columns = [
+        ('车次编号', 's.vehicle_cycle_id', '本次装车的内部 run_id，用于与本机雷达、海康结果按车次对照'),
+        ('日期', 'DATE(v.start_time)', '车次登记日期，跨午夜仍使用同一车次日期'),
+        ('流水号', 's.vehicle_serial', '原 PLC 雷达记录保存的 DBW304 流水号；待编号时为空'),
+        ('采集时间', 'COALESCE(s.radar_data_at,s.received_at)',
+         '本机首次观测到雷达拍照完成的时间；历史缺失时用本机入库时间，均非工控机拍照时间'),
+        ('信号编号', 's.sample_key', 'PLC 雷达 send 事件的唯一编号，可追溯原始行'),
+        ('PLC行号', 's.id', 'plc_db200_radar_send 的自增行号'),
+        ('板型', "CASE s.`高低板车标志` WHEN 1 THEN '高低板' WHEN 0 THEN '平板' END",
+         'PLC 给出的板型；其他值为空'),
+        ('有前挡板', 's.`有前挡板`', 'PLC 给出的前挡板标志，原值保留'),
+        ('有无垫木', 's.`有无垫木`', 'PLC 给出的垫木标志，原值保留'),
+    ]
+    for prefix, label, board in (('', '平板', 0), ('前车板', '前车板', 1), ('后车板', '后车板', 1)):
+        for title in ('长度', '宽度', '高度'):
+            source = title if not prefix else prefix + title
+            columns.append((label + title,
+                            f'CASE WHEN s.`高低板车标志`={board} THEN s.`{source}` END',
+                            f'PLC 雷达现场给出的{label}{title}，mm；本板型不适用时为空'))
+    for point in range(1, 9):
+        for axis in 'XYZ':
+            value = f's.`坐标{axis}{point}`'
+            if point > 4:
+                value = f'CASE WHEN s.`高低板车标志`=1 THEN {value} END'
+            columns.append((f'P{point}_{axis}', value,
+                            f'PLC 雷达现场给出的物理角点 P{point} 的 {axis}，mm；平板 P5 至 P8 为空'))
+    columns.extend([
+        ('偏转角度', 's.`偏转角度`', 'PLC 雷达现场给出的偏转角度原值'),
+        ('人工补偿AxE1', 's.`人工补偿AxE1`', 'PLC 雷达现场给出的人工补偿 AxE1 原值'),
+        ('人工补偿AxE2', 's.`人工补偿AxE2`', 'PLC 雷达现场给出的人工补偿 AxE2 原值'),
+        ('人工补偿Ay', 's.`人工补偿Ay`', 'PLC 雷达现场给出的人工补偿 Ay 原值'),
+        ('接收时间', 's.received_at', '本机保存这条 PLC 雷达 send 记录的时间'),
+    ])
+    return ('PLC 雷达现场给出的板型、尺寸和 P1 至 P8 角点，每条雷达 send 信号一行',
+            columns, 'FROM plc_db200_radar_send s LEFT JOIN vehicle_run v ON v.run_id=s.vehicle_cycle_id')
+
+
 def _camera_view(channel):
     hik = channel == 'hik'
     alias = 'h' if hik else 'p'
@@ -148,14 +186,20 @@ def _camera_view(channel):
     return (('海康每个实拍角点' if hik else '梅卡每个托盘的叉取拍摄')+'的 PLC 拍照位、现场与我方三维结果',columns,joins)
 
 
-VIEWS = {'v_radar_result':_radar_view(), 'v_hik_result':_camera_view('hik'), 'v_mech_pick_result':_camera_view('mech')}
+VIEWS = {
+    'v_radar_result': _radar_view(),
+    'v_radar_plc_result': _plc_radar_view(),
+    'v_hik_result': _camera_view('hik'),
+    'v_mech_pick_result': _camera_view('mech'),
+}
 
 
 def view_ddl(name):
     _, columns, joins = VIEWS[name]
     projection = ',\n'.join(f'    {expr} AS `{label}`' for label,expr,_ in columns)
-    channel = {'v_radar_result':'radar','v_hik_result':'hik','v_mech_pick_result':'mech'}[name]
-    return f'CREATE OR REPLACE SQL SECURITY INVOKER VIEW `{name}` AS\n{_source_files(channel)}SELECT\n{projection}\n{joins}'
+    channel = {'v_radar_result':'radar','v_hik_result':'hik','v_mech_pick_result':'mech'}.get(name)
+    source = _source_files(channel) if channel else ''
+    return f'CREATE OR REPLACE SQL SECURITY INVOKER VIEW `{name}` AS\n{source}SELECT\n{projection}\n{joins}'
 
 
 def install_views(db):

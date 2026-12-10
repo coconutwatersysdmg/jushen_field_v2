@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 from queue import Empty, Queue
+from stat import S_ISREG
 import subprocess
 import sys
 from threading import Event, Thread
@@ -10,12 +11,13 @@ from time import monotonic
 from datetime import datetime
 
 from services import mech_db200_compare
+from services.camera_pose_runtime import image_signature
 from services.mech_capture_store import MechCaptureStore, saved_prediction
 from services.mech_pick_queue import MechPickQueue
 from services.mech_pick_transfer import (archive_manual_preview, archive_state, mech_input_bundle,
                                         pick_stage, queue_mech_review, restore_review_files)
 from services.mech_source_index import scan_mech_index
-from services.vehicle_archive import archive_camera_capture
+from services.vehicle_archive import _load, _lock_dir, archive_camera_capture
 
 
 class PickConflict(ValueError):
@@ -316,6 +318,33 @@ class MechPickService:
         # restart, replay the fixed capture until its calculation has been saved.
         self._scheduled.add(key)
 
+    def _use_local_preview(self, row, job):
+        rgb = job.get('rgb')
+        if not rgb:
+            return
+        recorded = Path(row['pick_photo_path']) if row.get('pick_photo_path') else None
+        try:
+            if recorded and (not recorded.is_relative_to(self.root) or recorded.is_file()):
+                return
+            preview = pick_stage(self.stage, self.source, rgb) / rgb
+            info = preview.stat()
+            if not S_ISREG(info.st_mode) or not info.st_size:
+                return
+            if recorded:
+                # Verify this run's own archive path and the version saved at registration.
+                run = job['run_id']
+                if row.get('run_id') != run or row['round_no'] != job['pallet_seq']:
+                    return
+                directory = _load(_lock_dir(self.root) / '车辆' / f'{run}.json').get('directory')
+                if (not directory or recorded != self.root / directory / 'mech' / f"托盘{row['round_no']:02d}" / rgb
+                        or image_signature(recorded, file_stat=info) != row.get('pick_image_signature')):
+                    return
+            signature = image_signature(preview, file_stat=info)
+        except (OSError, ValueError):
+            return
+        row.update(pick_photo_path=str(preview), pick_image_signature=signature,
+                   pick_capture_meta_json='{}', _pick_preview_only=True)
+
     def display_rows(self, run_id, records):
         """Attach local transfer progress to this run's cards without creating business rows."""
         rows = {row['round_no']: dict(row) for row in records} if run_id is not None else {}
@@ -360,12 +389,7 @@ class MechPickService:
             row['_pick_source_rgb'] = job.get('rgb')
             if job.get('stamp') and not row.get('pick_captured_at'):
                 row['pick_captured_at'] = datetime.strptime(job['stamp'], '%Y%m%d_%H%M%S_%f')
-            if job.get('rgb') and not row.get('pick_photo_path'):
-                preview = pick_stage(self.stage, self.source, job['rgb']) / job['rgb']
-                if preview.is_file():
-                    row['pick_photo_path'] = str(preview)
-                    row['pick_capture_meta_json'] = '{}'
-                    row['_pick_preview_only'] = True
+            self._use_local_preview(row, job)
         for shot in self.queue.placements(run_id) if run_id is not None else ():
             number = shot['pallet_seq']
             row = rows.setdefault(number, dict(run_id=run_id, round_no=number))
