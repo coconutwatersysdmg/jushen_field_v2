@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -30,20 +31,45 @@ def _images(snapshot):
     return names
 
 
-def write_mech_index(source, stage, result, *, full, progress):
-    """Produce one complete directory inventory. An unreadable branch invalidates the pass."""
-    root = Path(source)
-    previous = {}
-    if not full:
+# 现场共享根目录形如 D:\深度学习图片采集\2026-12-10\相机目录\rgb_image_*.jpg。
+# 只认 YYYY-MM-DD 的日期文件夹；按目录名排序，不使用接收端时钟。
+_DATE_FOLDER = re.compile(r'^(\d{4})-(\d{2})-(\d{2})$')
+
+
+def _active_date_folder(root):
+    """返回按目录名排序的最新日期文件夹名；根目录不可读或没有日期目录时返回 None。"""
+    try:
+        entries = list(os.scandir(root))
+    except OSError:
+        return None
+    dates = []
+    for entry in entries:
+        if not entry.is_dir(follow_symlinks=False) or entry.is_symlink():
+            continue
+        match = _DATE_FOLDER.fullmatch(entry.name)
+        if not match:
+            continue
+        # 校验是合法日期，避免把类似 9999-99-99 的目录当成拍摄日期。
         try:
-            previous = _read_index(_cache_file(root, stage))['leaves']
-        except (FileNotFoundError, ValueError, KeyError, TypeError):
-            # The cache is only a listing accelerator; absence requires a complete read.
-            previous = {}
-    # Enumerate current and previous camera days every pass, even on servers with
-    # coarse directory timestamps. Date selection never uses the receiver's clock.
-    dates = sorted({day for leaf in previous.values() for day in leaf['days']})
-    active_days = set(dates[-2:])
+            from datetime import date
+            date(int(match[1]), int(match[2]), int(match[3]))
+        except ValueError:
+            continue
+        dates.append(entry.name)
+    # YYYY-MM-DD 定宽，字符串序即时间序。
+    return max(dates) if dates else None
+
+
+def write_mech_index(source, stage, result, *, full, progress):
+    """清点最新日期文件夹内的彩色图；历史日期与非日期目录一律不进。
+
+    现场共享根目录按拍摄日期分成 YYYY-MM-DD 文件夹，程序按目录名挑最新的一个，
+    只递归这一处。旧实现从根目录递归整棵树，几十上百个历史日期目录逐个 scandir，
+    现场因此一直停在“正在清点”。照片相对路径仍以日期文件夹打头，与旧实现一致，
+    绑定链路不受影响。日期选择只读目录名，不用接收端时钟。
+    """
+    root = Path(source)
+    day = _active_date_folder(root)
     leaves = {}
     branch_images = {}
     progress.stage = '正在清点梅卡彩色图'
@@ -51,14 +77,6 @@ def write_mech_index(source, stage, result, *, full, progress):
     def visit(folder, relative, directory_mtime=None):
         directory = relative.as_posix()
         progress.folder = str(folder)
-        cached = previous.get(directory)
-        if (cached is not None and cached['days'] and directory_mtime is not None
-                and cached['mtime'] == directory_mtime and active_days.isdisjoint(cached['days'])):
-            leaves[directory] = cached
-            progress.files += len(cached['images'])
-            progress.directories += 1
-            return
-
         children = []
         images = {}
         with os.scandir(folder) as entries:
@@ -95,7 +113,8 @@ def write_mech_index(source, stage, result, *, full, progress):
             leaves[directory] = dict(mtime=directory_mtime, days=sorted({s[:8] for s in images.values()}),
                                      images=images)
 
-    visit(root, Path('.'))
+    if day is not None:
+        visit(root / day, Path(day))
     snapshot = dict(branch_images=branch_images, leaves=leaves)
     with Path(result).open('w', encoding='utf-8') as stream:
         json.dump(snapshot, stream, ensure_ascii=False, separators=(',', ':'))
