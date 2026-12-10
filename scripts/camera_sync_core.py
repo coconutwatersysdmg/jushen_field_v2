@@ -754,6 +754,16 @@ def _hik_group_modules():
     return hik
 
 
+def _hik_tiff_converter():
+    """延迟导入 intensity TIFF→JPG 转换（依赖 cv2，失败不影响拉取主流程）。"""
+    import sys
+    root = Path(__file__).resolve().parents[1]
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+    from services import hik_tiff_converter
+    return hik_tiff_converter
+
+
 def _copy_one(source_file: Path, root: Path, dest: Path, sig=None) -> bool:
     """原子拷一个文件；本地已存在直接返回 True，失败返回 False。"""
     rel = str(source_file.relative_to(root))
@@ -872,11 +882,32 @@ def pull_latest_groups_hik(*, host: str, user: str, password: str, source: str,
         log("NOT_ENOUGH_GROUPS：快速三件套未能全部落地")
         return
 
+    # intensity TIFF → JPG（仿雷达 ITL→PCD）：落地即转，回执里改用 jpg 路径，
+    # 界面登记与算法读入就自动走 jpg，无需人工干预。只换编码、尺寸与像素位置不变，
+    # 且逐图与同组 Depth 核对尺寸，保证二维角点像素坐标能一一对应到深度图。
+    # 任何失败都回退到原 TIFF（算法本就支持 tiff），不挡主流程。
+    converted: dict[str, str] = {}
+    try:
+        converter = _hik_tiff_converter()
+        for group in selected:
+            for landed, jpg in converter.convert_group(group, root=root, dest=dest).items():
+                converted[landed] = str(Path(jpg).relative_to(dest))
+        if converted:
+            log(f'intensity TIFF→JPG 已转换 {len(converted)} 张（尺寸与 Depth 核对通过）')
+    except Exception as exc:
+        log(f'intensity TIFF→JPG 转换不可用，沿用原 TIFF：{type(exc).__name__}: {exc}')
+
     manifest = []
     for group in selected:
         # PLY 也带相对路径：后台落地后算法能找到；登记时若还没落地会按 Depth 降级。
-        paths = [str(Path(p).relative_to(root))
-                 for kind in ('intensity', 'depth', 'xyz', 'ply') for p in group[kind]]
+        paths = []
+        for kind in ('intensity', 'depth', 'xyz', 'ply'):
+            for p in group[kind]:
+                rel = str(Path(p).relative_to(root))
+                if kind == 'intensity':
+                    landed = str((dest / rel).resolve())
+                    rel = converted.get(landed, rel)
+                paths.append(rel)
         manifest.append(group['stamp'] + '|' + ','.join(paths))
     log('HIK_GROUPS_READY:' + str(len(selected)) + '|' + ';'.join(manifest))
 
