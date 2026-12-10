@@ -23,7 +23,7 @@ class OfflineReplayTests(unittest.TestCase):
         for target, value in [('ui.QQuickWidget', FakeQuick), ('lidar_workspace.LidarCloudView', FakeCloudView)]:
             self.enterContext(patch(target, value))
         for target in ('ui.Database', 'ui.create_gateway', 'ui.LidarMonitor', 'ui.subprocess.Popen',
-                       'camera_workspace.CameraImageProcessor'):
+                       'camera_workspace.CameraImageProcessor', 'services.mech_pick_service.MechPickService'):
             self.enterContext(patch(target, side_effect=AssertionError('离线回放访问了现场服务')))
         self.w = ui.MainWindow(replay_mode=True)
         self.addCleanup(self.w.close)

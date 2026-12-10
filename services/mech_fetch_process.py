@@ -8,7 +8,8 @@ from time import monotonic
 MECH_SCAN_TIMEOUT_SECONDS = 60
 
 
-def wait_for_mech_capture(process, pause_file, report, scan_deadline, *, cancel_event=None):
+def wait_for_mech_capture(process, pause_file, report, scan_deadline, *, cancel_event=None,
+                          index_progress=False):
     lines = SimpleQueue()
 
     def drain_stdout():
@@ -24,6 +25,7 @@ def wait_for_mech_capture(process, pause_file, report, scan_deadline, *, cancel_
 
     Thread(target=drain_stdout, name='mech-fetch-stdout', daemon=True).start()
     outcome = ('missing', '', '')
+    last_count = 0
     no_output = object()
     try:
         while True:
@@ -46,11 +48,20 @@ def wait_for_mech_capture(process, pause_file, report, scan_deadline, *, cancel_
                 continue
             if line is None:
                 return outcome
+            if index_progress and scan_deadline is not None and line.startswith('MECH_INDEX_PROGRESS:'):
+                count = line.removeprefix('MECH_INDEX_PROGRESS:')
+                if count.isdecimal() and int(count) > last_count:
+                    last_count = int(count)
+                    scan_deadline = monotonic() + MECH_SCAN_TIMEOUT_SECONDS
+                continue
             if line == 'MECH_SCAN_COMPLETE' and scan_deadline is not None:
                 # The child cannot select or copy any files until it receives this ACK.
                 process.stdin.write('CONTINUE\n')
                 process.stdin.flush()
                 scan_deadline = None
+                continue
+            if scan_deadline is None and line == 'MECH_INDEX_READY':
+                outcome = ('index_ready', '', '')
                 continue
             if scan_deadline is None and line.startswith('MECH_BASELINE_READY:'):
                 outcome = ('baseline_ready', line.removeprefix('MECH_BASELINE_READY:'), '')

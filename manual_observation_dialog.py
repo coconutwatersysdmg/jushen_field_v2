@@ -5,7 +5,7 @@ from PySide6.QtWidgets import (QComboBox, QDateTimeEdit, QDialog, QDialogButtonB
 
 
 class ManualObservationDialog(QDialog):
-    def __init__(self, store, runs, selected_run, pallet_no, parent=None):
+    def __init__(self, store, runs, selected_run, pallet_no, parent=None, *, photo_path=None):
         super().__init__(parent)
         self.store = store
         self.setWindowTitle('登记放置后监测')
@@ -16,10 +16,17 @@ class ManualObservationDialog(QDialog):
             label = f"流水号 {serial}" if serial is not None else '待流水号'
             self.run.addItem(f"{label} · 车次 {row['run_id']} · {row.get('start_time') or ''}", row['run_id'])
         current = self.run.findData(selected_run) if isinstance(selected_run, int) else -1
+        if photo_path and current < 0:
+            if not isinstance(selected_run, int) or selected_run < 1:
+                raise ValueError('已领取的放置照片缺少车次')
+            self.run.addItem(f'车次 {selected_run}', selected_run)
+            current = self.run.count() - 1
         if current >= 0:
             self.run.setCurrentIndex(current)
         self.pallet = QSpinBox()
-        self.pallet.setRange(1, 200)
+        if photo_path and (not isinstance(pallet_no, int) or pallet_no < 1):
+            raise ValueError('已领取的放置照片缺少托盘序号')
+        self.pallet.setRange(1, max(200, pallet_no or 1))
         self.pallet.setValue(pallet_no or 1)
         self.when = QDateTimeEdit(QDateTime.currentDateTime())
         self.when.setCalendarPopup(True)
@@ -32,6 +39,13 @@ class ManualObservationDialog(QDialog):
         self.photo.setReadOnly(True)
         choose = QPushButton('选择照片')
         choose.clicked.connect(self.choose_photo)
+        if photo_path:
+            self.run.setEnabled(False)
+            self.pallet.setReadOnly(True)
+            self.pallet.setEnabled(False)
+            self.photo.setText(str(photo_path))
+            self.photo.setToolTip(str(photo_path))
+            choose.hide()
         attachment = QHBoxLayout()
         attachment.addWidget(self.photo)
         attachment.addWidget(choose)
@@ -40,7 +54,7 @@ class ManualObservationDialog(QDialog):
         form.addRow('实际观测时间', self.when)
         form.addRow('记录人', self.operator)
         form.addRow('实测记录', self.note)
-        form.addRow('放置照片（选填）', attachment)
+        form.addRow('本托盘的动态监测照片' if photo_path else '动态监测照片（选填）', attachment)
         buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
         buttons.accepted.connect(self.save)
         buttons.rejected.connect(self.reject)

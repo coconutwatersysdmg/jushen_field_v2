@@ -355,7 +355,7 @@ def _finish_selection(cursor, state, store):
             store._save(_receipt_path(cursor, "unmatched", code), receipt)
         elif not receipt.get("reason"):
             for rel in receipt["files"]:
-                store._save(_owner_path(cursor, rel), {"kind": "automatic", "request": code})
+                store._save(_owner_path(cursor, rel), {"kind": receipt.get("kind", "automatic"), "request": code})
         state.pop("pending")
         store._save(cursor, state)
 
@@ -461,9 +461,62 @@ def reserve_manual_image(root, dest, source_image):
         _finish_selection(path, state, store)
         rel = str(Path(source_image).relative_to(root))
         owner = _owner_path(path, rel)
-        if owner.exists() and store._load(owner)["kind"] != "manual":
-            raise ValueError("该工控机照片已经被自动叉取事件领取")
+        if owner.exists():
+            if store._load(owner)["kind"] != "manual":
+                raise ValueError("该工控机照片已经被自动叉取事件领取")
+            return  # A preselected placement keeps its original request identity.
         store._save(owner, {"kind": "manual"})
+
+
+def mech_image_is_owned(root, dest, relative):
+    """Look up ownership using only the local receipt store."""
+    cursor = _cursor_path(root, dest)
+    return _owner_path(cursor, relative).is_file()
+
+
+def reserve_indexed_mech_image(root, dest, key, relative):
+    """Claim a fixed RGB identity. Manual, held or conflicting owners return False."""
+    return _reserve_indexed_image(root, dest, key, relative, "automatic")
+
+
+def reserve_indexed_mech_manual(root, dest, manual_key, relative):
+    """Fix one RGB identity to the selected manual observation before transferring it."""
+    return _reserve_indexed_image(root, dest, "manual/" + str(manual_key), relative, "manual")
+
+
+def _reserve_indexed_image(root, dest, key, relative, kind):
+    rel = Path(relative)
+    primary = RGB_STAMP.fullmatch(rel.name)
+    if rel.is_absolute() or rel.drive or '..' in rel.parts or not primary:
+        raise ValueError(f'无效的梅卡彩色图相对路径：{rel}')
+    cursor = _cursor_path(root, dest)
+    store = _archive_services()
+    code = hashlib.sha256(str(key).encode("utf-8")).hexdigest()
+    with store._lock(cursor.with_suffix(".lock")):
+        state = store._load(cursor) if cursor.exists() else {"seen_through": "", "primed": False}
+        _finish_selection(cursor, state, store)
+        owner = _owner_path(cursor, rel)
+        if owner.exists():
+            current = store._load(owner)
+            if current.get("kind") != kind or current.get("request") != code:
+                return False
+        previous = _receipt_path(cursor, "request", code)
+        if previous.exists():
+            receipt = store._load(previous)
+            if (receipt.get("reason") or receipt.get("kind", "automatic") != kind
+                    or [Path(item) for item in receipt.get("files", [])] != [rel]):
+                return False
+            if not owner.exists():
+                store._save(owner, {"kind": kind, "request": code})
+            return True
+        if primary[1] <= state.get("seen_through", ""):
+            # Legacy quarantines recorded paths in a per-request manifest rather
+            # than the owner index. A restored old file must stay in review.
+            for manifest in (cursor.with_suffix("") / "unmatched").glob("*/*.json"):
+                if any(Path(item) == rel for item in store._load(manifest)["files"]):
+                    return False
+        _commit_selection(cursor, state, store, code, {"files": [str(rel)], "kind": kind})
+        return True
 
 
 def reserved_files(root, dest, request_id):

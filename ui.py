@@ -7,7 +7,6 @@ import os
 import subprocess
 import sys
 import threading
-from collections import deque
 from datetime import datetime
 from math import isfinite
 from pathlib import Path
@@ -27,7 +26,7 @@ from PySide6.QtWidgets import (
 
 from twin.theme import twin_clear_color
 from twin.twin_bridge import TwinBridge
-from config import (CAMERA_HIK_SHARE, CAMERA_MECH_SHARE, CAMERA_SHARE_PASSWORD, CAMERA_SHARE_USER, RECEIVE_ROOT,
+from config import (CAMERA_HIK_SHARE, CAMERA_MECH_SHARE, CAMERA_SHARE_PASSWORD, CAMERA_SHARE_USER, DATA_ROOT, RECEIVE_ROOT,
                     DEFAULT_CORNER_COUNT, DEFAULT_PALLET_COUNT, DEFAULT_VEHICLE_COUNT,
                     MODE_LABEL, MONITOR_IMAGE_DIRS)
 from db200 import FieldDB200, create_gateway
@@ -51,7 +50,6 @@ from services.hik_corner_groups import (FLAT_SHOTS, STEPPED_SHOTS, build_capture
                                         capture_time, parse_group_receipt)
 from services.camera_pose_runtime import image_signature
 from services.mech_capture_store import MechCaptureStore
-from services.mech_fetch_process import MECH_SCAN_TIMEOUT_SECONDS, wait_for_mech_capture
 from services import mech_db200_compare
 from services import hik_db200_compare, radar_db200_compare
 from mech_camera_workspace import PoseCoordinatesGrid,pallet_position
@@ -150,7 +148,7 @@ def _point_cell(text: str) -> QTableWidgetItem:
 
 class MainWindow(QMainWindow):
     # 接收器和取图进程只向界面线程投递带监听批次号的事件。
-    mechFetchOutcome = Signal(int, str, str, str, str)
+    mechPickRegistered = Signal(int, str, int, int, str)
     fieldEvent = Signal(int, str, object, object)
     hikFetchOutcome = Signal(int, str, str, str)
 
@@ -199,13 +197,9 @@ class MainWindow(QMainWindow):
         self._latest_auto_result = {}; self._latest_auto_path = ""
         self._latest_manual_result = {}; self._latest_manual_path = ""
         self._display_lidar_result = {}
-        # 梅卡独立信号通道：和雷达、海康各走各的队列与执行池，互不等待。
-        self._mech_queue: deque[tuple[str, str]] = deque()
+        self._mech_picks = None
+        # Older installations may have fully copied four-file receipts to register.
         self._mech_active_key: str | None = None
-        self._mech_active_received: str = ""
-        self._mech_fetch_process = None
-        self._mech_fetch_ambiguous = False
-        self._mech_unsaved_reviews: dict[str, str] = {}
         self._mech_ready_group: tuple[str, str] | None = None
         self._mech_pending: dict[int, tuple[str, str]] = {}  # pallet_id -> (sample_key, photo_path)
         self._mech_display_cache = None
@@ -434,6 +428,12 @@ class MainWindow(QMainWindow):
         self.camera_workspace.precomputeDone.connect(lambda msg:self._log(f'[相机] {msg}'))
         self.camera_workspace.mech.previewRequested.connect(self._choose_mech_samples)
         self.camera_workspace.mech.observation_button.clicked.connect(self._record_manual_observation)
+        self.camera_workspace.mech.manual_capture_enabled = bool(self.field_receiver and not self.replay_mode)
+        self.camera_workspace.mech.manualCaptureRequested.connect(self._manual_capture_request)
+        if self.field_receiver and not self.replay_mode:
+            pick_list = QPushButton('叉取照片名单')
+            self.camera_workspace.mech.pages['pick'].actions.addWidget(pick_list)
+            pick_list.clicked.connect(self._show_mech_pick_list)
         self.camera_workspace.mech.simulationRequested.connect(self.start_mech_demo)
         self.center_overlay.addWidget(self.camera_workspace.hik_page)
         self.center_overlay.addWidget(self.camera_workspace.mech.pages['pick'])
@@ -650,7 +650,7 @@ class MainWindow(QMainWindow):
         self.monitor.cameraImageReady.connect(self._on_camera_ready)
         self.btn_compare.clicked.connect(self._on_mech_relink)
         self.btn_radar_link.clicked.connect(self._on_radar_relink)
-        self.mechFetchOutcome.connect(self._on_mech_fetch_outcome)
+        self.mechPickRegistered.connect(self._on_mech_pick_registered)
         self.fieldEvent.connect(self._dispatch_field_event)
         self.hikFetchOutcome.connect(self._on_hik_fetch_outcome)
         self.monitor.monitorLog.connect(self._log)
@@ -699,6 +699,7 @@ class MainWindow(QMainWindow):
         if self.field_receiver and self._field_listening:
             self._stop()
         if self._field_stopping and (self.field_receiver.stop() is False or
+                                     (self._mech_picks and self._mech_picks.busy()) or
                                      any(p.poll() is None for p in self._capture_processes)):
             event.ignore()
             QTimer.singleShot(250, self.close)
@@ -756,6 +757,12 @@ class MainWindow(QMainWindow):
             return
         if area in ('vehicle_end', 'vehicle_unconfirmed'):
             self._pending_radar_event = None
+            if self._mech_picks:
+                if area == 'vehicle_unconfirmed':
+                    self._mech_picks.queue.vehicle_unconfirmed()
+                else:
+                    self._mech_picks.queue.vehicle_end()
+                self._mech_picks.wake(full=True)
             self._set_field_vehicle(None)
             if area == 'vehicle_unconfirmed':
                 self._log('[PLC] 重连后尚待确认车次，等待雷达拍照完成和有效流水号')
@@ -798,7 +805,11 @@ class MainWindow(QMainWindow):
         row = rows[0]
         self.field_session_radar_key = row.get('sample_key')
         board = {0: 'flat', 1: 'high_low'}.get(row.get('高低板车标志'))
-        self._set_field_vehicle(int(row['vehicle_cycle_id']), row['vehicle_serial'], board)
+        run_id = int(row['vehicle_cycle_id'])
+        if self._mech_picks and self.field_session_run_id != run_id:
+            self._mech_picks.queue.vehicle_start(run_id)
+            self._mech_picks.wake(full=True)
+        self._set_field_vehicle(run_id, row['vehicle_serial'], board)
         if area != 'resume' and not self.replay_mode:
             self.monitor.on_plc_radar_signal(key, received_at)
 
@@ -1054,6 +1065,8 @@ class MainWindow(QMainWindow):
             receiver.on_vehicle_unconfirmed = lambda at: self.fieldEvent.emit(generation, 'vehicle_unconfirmed', None, at)
             receiver.on_vehicle_resume = lambda serial, at: self.fieldEvent.emit(generation, 'resume', serial, at)
             try:
+                if not self.replay_mode:
+                    self._field_pick_service().start(generation)
                 if not self._field_monitor_started:
                     self.monitor.start()
                     self._field_monitor_started = True
@@ -1093,6 +1106,8 @@ class MainWindow(QMainWindow):
             self._field_generation += 1
             self._pending_radar_event = None
             self._field_stopping = True
+            if self._mech_picks:
+                self._mech_picks.stop()
             self._set_field_vehicle(None)
             self._remember_interrupted_captures()
             for process, pause_file in list(self._capture_processes.items()):
@@ -1103,10 +1118,8 @@ class MainWindow(QMainWindow):
             self._hik_signals.clear()
             self._hik_active_batch = self._hik_run_id = None
             self._hik_batch_busy = self._hik_conflicted = False
-            self._mech_queue.clear()
             self._mech_active_key = self._mech_ready_group = None
-            self._mech_fetch_ambiguous = False
-            self._hik_fetch_process = self._mech_fetch_process = None
+            self._hik_fetch_process = None
             if hasattr(self.monitor, 'suspend_field'):
                 self.monitor.suspend_field()
             self._finish_field_stop()
@@ -1122,7 +1135,7 @@ class MainWindow(QMainWindow):
                 if process.poll() is not None:
                     marker.unlink(missing_ok=True)
                     del self._capture_processes[process]
-            if receiver_busy or self._capture_processes:
+            if receiver_busy or self._capture_processes or (self._mech_picks and self._mech_picks.busy()):
                 QTimer.singleShot(100, self._finish_field_stop)
             else:
                 self._field_stopping = False
@@ -1239,6 +1252,8 @@ class MainWindow(QMainWindow):
         pallet_rows = self._display_rows('pallet_task', order='pallet_id') if pallet_rows is None else pallet_rows
         if self.field_receiver:
             board = {} if self._display_board is None else {'is_high_low_board': self._display_board == 'high_low'}
+            if self._mech_picks and self._display_run_id is not None:
+                pallet_rows = self._mech_picks.display_rows(self._display_run_id, pallet_rows)
             self.camera_workspace.sync(hik_rows, pallet_rows, run_id=self._display_run_id,
                 board_result=board, strict_scope=True, pallet_count=1)
             return
@@ -1271,6 +1286,38 @@ class MainWindow(QMainWindow):
         self._on_camera_ready(row[phase+'_photo_path'],'mech',mech_selection=(row['run_id'],phase,row['round_no']))
         return row['pallet_id']
 
+    def _field_pick_service(self):
+        if self._mech_picks is None:
+            from services.mech_pick_service import MechPickService
+            from services.vehicle_archive import _source_root
+            self._mech_picks = MechPickService(self.db, _source_root('mech', None), MONITOR_IMAGE_DIRS[1],
+                DATA_ROOT, self.monitor.monitorLog.emit, self.mechPickRegistered.emit)
+        return self._mech_picks
+
+    def _show_mech_pick_list(self):
+        from mech_pick_list_dialog import MechPickListDialog
+        dialog = MechPickListDialog(self.db, self._field_pick_service().queue, self._display_run_id, self)
+        dialog.exec()
+        dialog.deleteLater()
+
+    def _manual_capture_request(self, action, run, number):
+        if (not self._field_listening or not self._mech_picks or self.replay_mode
+                or run != self._display_run_id):
+            return
+        queue = self._mech_picks.queue
+        try:
+            if action == 'arm':
+                queue.arm_place(run, number)
+            elif action == 'cancel':
+                item = next((item for item in queue.placements(run) if item['pallet_seq'] == number
+                             and item['state'] in ('preflight', 'armed')), None)
+                if item:
+                    queue.cancel_place(item['key'])
+            self._mech_picks.wake(full=True)
+            self._refresh_camera_gallery()
+        except (OSError, ValueError, RuntimeError) as exc:
+            QMessageBox.information(self, '动态监测拍照', str(exc))
+
     def _record_manual_observation(self):
         if self.replay_mode:
             return
@@ -1280,9 +1327,19 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, '人工监测', '请先登记车次')
             return
         mech = self.camera_workspace.mech
+        manual = None
+        if self._mech_picks and isinstance(mech._scope, int):
+            manual = next((item for item in reversed(self._mech_picks.queue.placements(mech._scope))
+                           if item['pallet_seq'] == mech._selected_round and item['state'] == 'available'), None)
         dialog = ManualObservationDialog(self.mech_store, runs, mech._scope,
-                                         mech._selected_round, self)
+            mech._selected_round, self, photo_path=manual['local_path'] if manual else None)
         if dialog.exec():
+            if self._mech_picks and dialog.photo.text():
+                attached = Path(dialog.photo.text()).resolve()
+                for item in self._mech_picks.queue.placements(dialog.run.currentData()):
+                    if (item['state'] == 'available' and item['pallet_seq'] == dialog.pallet.value()
+                            and item.get('local_path') and Path(item['local_path']).resolve() == attached):
+                        self._mech_picks.queue.place_complete(item['key'])
             self.refresh()
             self._log('[梅卡] 放置后人工监测记录已保存')
 
@@ -1439,9 +1496,9 @@ class MainWindow(QMainWindow):
         elif device == 'mech' and key == self._mech_active_key:
             detail = f'（{reason}）' if reason else ''
             self._log(f'[梅卡] 信号 {key[:8]} 已结束取图，待匹配{detail}')
-            self._mech_active_key = self._mech_fetch_process = self._mech_ready_group = None
-            self._mech_fetch_ambiguous = False
-            self._pump_mech_signal()
+            if self._interrupted_captures:
+                self._interrupted_captures.mark_mech_review(key, reason or '旧照片回执归属冲突')
+            self._mech_active_key = self._mech_ready_group = None
 
     def _start_hik_group_fetch(self, count: int) -> None:
         """用本批信号触发取图，请求回执固定候选文件，数量或归属有歧义时待核对。"""
@@ -1519,8 +1576,6 @@ class MainWindow(QMainWindow):
     def _remember_interrupted_captures(self):
         if not self._interrupted_captures:
             return
-        if self._mech_unsaved_reviews:
-            self._hold_mech_signals()
         pending = []
         batch = self._hik_active_batch
         if batch:
@@ -1531,15 +1586,9 @@ class MainWindow(QMainWindow):
         if self._hik_signals:
             pending.append(('hik', self._hik_signals[0]['sample_key'], dict(
                 run=self._hik_run_id, signals=[r['sample_key'] for r in self._hik_signals], plan=[], review=True)))
-        if self._mech_active_key:
-            pending.append(('mech', self._mech_active_key, dict(review=self._mech_fetch_ambiguous)))
-        pending.extend(('mech', key, dict(review=True)) for key, _ in self._mech_queue)
         for device, key, data in pending:
             try:
-                if device == 'mech' and data['review']:
-                    self._interrupted_captures.mark_mech_review(key, '叉取信号重叠或停止时仍在排队')
-                else:
-                    self._interrupted_captures.retain(device, key, **data)
+                self._interrupted_captures.retain(device, key, **data)
             except (OSError, ValueError) as exc:
                 self._log(f'[归档] 记录中断采集 {key} 待核对：{exc}')
 
@@ -1562,10 +1611,16 @@ class MainWindow(QMainWindow):
                     continue
                 if receipt['review']:
                     reason = receipt.get('reason', '采集组未确认')
+                    if device == 'mech' and self._mech_picks:
+                        signal = mech_db200_compare.fetch_signal(self.db, key)
+                        if signal and signal.get('vehicle_cycle_id') and signal.get('pallet_seq'):
+                            self._mech_picks.queue.import_review(key, signal['vehicle_cycle_id'],
+                                signal['pallet_seq'], reason)
                     self._log(f'[归档] {device} 事件 {key} 待匹配（{reason}）')
                     continue
                 dest = MONITOR_IMAGE_DIRS[0 if device == 'hik' else 1]
-                if not reserved_files(_source_root(device, None), dest, key):
+                files = reserved_files(_source_root(device, None), dest, key)
+                if not files:
                     self._log(f'[归档] 停止时 {device} 事件 {key} 未选定采集组，已保留待核对')
                     continue
                 if device == 'hik' and not self._hik_active_batch:
@@ -1580,9 +1635,8 @@ class MainWindow(QMainWindow):
                     self._hik_conflicted = False
                     self._hik_fetch_retries = 0
                     self._start_hik_group_fetch(len(plan))
-                elif device == 'mech' and not self._mech_active_key:
-                    self._mech_active_key = key
-                    self._start_mech_group_fetch()
+                elif device == 'mech':
+                    self._import_interrupted_pick(key, files)
             except (OSError, ValueError, KeyError) as exc:
                 self._log(f'[归档] 中断事件 {key} 待核对：{exc}')
 
@@ -1674,170 +1728,41 @@ class MainWindow(QMainWindow):
         self._on_camera_ready(path, 'hik', run_id=run)
 
     # ------------------------------------------------------- 梅卡信号通道
-    def _hold_mech_signals(self, keys=(), reason='') -> bool:
-        """Keep uncertain picks out of later automatic assignments, including after restart."""
-        from scripts.camera_sync_core import hold_mech_requests
-        from services.vehicle_archive import _source_root
-
-        self._mech_unsaved_reviews.update(dict.fromkeys(keys, reason))
-        try:
-            if self._mech_unsaved_reviews:
-                hold_mech_requests(_source_root('mech', None), MONITOR_IMAGE_DIRS[1],
-                                   self._mech_unsaved_reviews)
-                for key, why in list(self._mech_unsaved_reviews.items()):
-                    self._interrupted_captures.mark_mech_review(key, why)
-                    del self._mech_unsaved_reviews[key]
-            return True
-        except (OSError, ValueError) as exc:
-            self._log(f'[梅卡] 待匹配记录保存失败，恢复写入前暂停自动配图：{exc}')
-            return False
-
-    def _queue_mech_signal(self, sample_key, received_at) -> None:
-        """叉取信号入队（界面线程）；只管梅卡，不挡雷达和海康。"""
+    def _queue_mech_signal(self, sample_key, received_at):
         key = str(sample_key)
-        if self._mech_active_key == key or any(k == key for k, _ in self._mech_queue):
-            return
-        if self._camera_receipts:
-            try:
-                if self._interrupted_captures.mech_interruption(key).get('review'):
-                    self._log(f'[梅卡] 信号 {key[:8]} 已保留待匹配，忽略重复通知')
-                    return
-            except (OSError, ValueError) as exc:
-                self._log(f'[梅卡] 无法读取信号 {key[:8]} 的待匹配记录：{exc}')
-                self._hold_mech_signals((key,), '待匹配记录读取失败')
-                return
-        registering = any(k == self._mech_active_key for k, _ in self._mech_pending.values())
-        if self._mech_active_key and not self._mech_ready_group and not registering:
-            # The camera supplies a latest group, with no PLC key. Once two
-            # triggers overlap, the returned photo cannot identify either one.
-            self._log(f'[梅卡] 信号 {self._mech_active_key[:8]} / {key[:8]} 取图重叠，照片待匹配')
-            if self._camera_receipts:
-                self._hold_mech_signals((self._mech_active_key, key), '叉取信号重叠')
-            self._mech_fetch_ambiguous = self._mech_fetch_process is not None
-            if not self._mech_fetch_ambiguous:
-                self._mech_active_key = None
-            return
-        if self._mech_queue:
-            waiting, _ = self._mech_queue.popleft()
-            self._log(f'[梅卡] 信号 {waiting[:8]} / {key[:8]} 均未取得照片，待匹配')
-            if self._camera_receipts:
-                self._hold_mech_signals((waiting, key), '多个叉取信号尚未取得照片')
-            return
-        self._mech_queue.append((key, str(received_at)))
-        self._log(f'[梅卡] PLC 信号 {key[:8]} 已登记，等待拉取照片（队列 {len(self._mech_queue)}）')
-        self._pump_mech_signal()
-
-    def _pump_mech_signal(self) -> None:
-        if not self.field_receiver or self._mech_active_key is not None or not self._mech_queue:
-            return
-        key, received = self._mech_queue.popleft()
-        self._mech_active_key = key
-        self._mech_active_received = received
-        self._mech_wait_logged = False
-        self._start_mech_group_fetch()
-
-    def _start_mech_group_fetch(self) -> None:
-        """信号触发一次最新照片组拉取；常驻同步在现场模式下已停掉。"""
-        key = self._mech_active_key
-        if not key or self._mech_fetch_process is not None:
-            return
-        if self._mech_unsaved_reviews and not self._hold_mech_signals():
-            self._mech_unsaved_reviews.setdefault(key, '待匹配记录尚未保存')
-            self._mech_active_key = None
-            self._pump_mech_signal()
-            return
-        script = Path(__file__).resolve().parent / 'scripts' / 'camera_sync_mech.py'
-        if not script.is_file():
-            self._log(f'[梅卡] 同步脚本缺失：{script}')
-            self._mech_active_key = None
-            self._pump_mech_signal()
-            return
-        env = os.environ.copy()
-        pause_file = Path(gettempdir()) / ('jushen-mech-' + uuid4().hex + '.stop')
-        env['JUSHEN_CAPTURE_PAUSE_FILE'] = str(pause_file)
-        env['JUSHEN_MECH_SCAN_ACK'] = '1'
-        env['PYTHONIOENCODING'] = 'utf-8'
-        if CAMERA_SHARE_PASSWORD:
-            env.setdefault('MECH_SMB_PASSWORD', CAMERA_SHARE_PASSWORD)
-        command = [sys.executable, '-u', str(script), '--latest-group', '--request-id', key,
-                   '--dest', str(MONITOR_IMAGE_DIRS[1])]
-        if CAMERA_MECH_SHARE:
-            command += ['--source', CAMERA_MECH_SHARE]
-        if CAMERA_SHARE_USER:
-            command += ['--user', CAMERA_SHARE_USER]
         try:
-            process = subprocess.Popen(
-                command, cwd=str(script.parent.parent), env=env,
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, encoding='utf-8', errors='replace', bufsize=1,
-                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+            signal = mech_db200_compare.fetch_signal(self.db, key)
+            if not signal or not signal.get('vehicle_cycle_id') or not signal.get('pallet_seq'):
+                raise ValueError('原始叉取记录尚无车次或托盘号')
+            run, number = int(signal['vehicle_cycle_id']), int(signal['pallet_seq'])
+            self._mech_picks.queue.submit(key, run, number)
+            self._mech_picks.wake()
+            self._log(f'[梅卡] 流程 {run} 第 {number} 托已记入叉取照片名单（{key[:8]}）')
         except Exception as exc:
-            self._log(f'[梅卡] 拉取进程启动失败：{exc}')
-            self._mech_active_key = None
-            self._pump_mech_signal()
-            return
-        self._track_capture_process(process, pause_file)
-        self._mech_fetch_process = process
-        generation = self._field_generation
-        scan_deadline = monotonic() + MECH_SCAN_TIMEOUT_SECONDS
+            # A PLC row without a known owner must not leave its photo available for the next pick.
+            self._mech_picks.queue.scan_gap()
+            self._interrupted_captures.mark_mech_review(key, str(exc))
+            self._log(f'[梅卡] 信号 {key[:8]} 已保留待核对：{exc}')
 
-        def read_log():
-            outcome, stamp, paths = wait_for_mech_capture(
-                process, pause_file, lambda line: self.monitor.monitorLog.emit('[梅卡共享] ' + line),
-                scan_deadline)
-            self.mechFetchOutcome.emit(generation, key, outcome, stamp, paths)
+    def _on_mech_pick_registered(self, generation, key, run, number, path):
+        if generation != self._field_generation or not self._field_listening:
+            return
+        self._on_camera_ready(path, 'mech', mech_selection=(run, 'pick', number))
+        self._mech_picks.scheduled(key)
 
-        threading.Thread(target=read_log, name='mech-group-fetch', daemon=True).start()
-
-    def _on_mech_fetch_outcome(self, generation, key, outcome, stamp, paths):
-        if generation != self._field_generation or key != self._mech_active_key:
+    def _import_interrupted_pick(self, key, files):
+        from services.mech_field_samples import STAMP
+        if len(files) != 1 or not (match := STAMP.fullmatch(Path(files[0]).stem)):
+            raise ValueError('旧回执中没有唯一的原始彩色图')
+        signal = mech_db200_compare.fetch_signal(self.db, key)
+        if not signal or not signal.get('vehicle_cycle_id') or not signal.get('pallet_seq'):
+            raise ValueError('旧回执对应的车次或托盘号不全')
+        restored = self._mech_picks.queue.import_claim(key, int(signal['vehicle_cycle_id']),
+            int(signal['pallet_seq']), Path(files[0]).as_posix(), match.group(1))
+        if not restored:
+            self._interrupted_captures.mark_mech_review(key, '旧回执照片归属待核对')
             return
-        if outcome == 'ready':
-            self._on_mech_group_ready(key, stamp, paths)
-        elif outcome == 'scan_timeout':
-            reason = f'共享目录访问或扫描超过 {MECH_SCAN_TIMEOUT_SECONDS} 秒'
-            self._hold_mech_signals((key,), reason)
-            self._capture_ambiguous('mech', key, reason)
-        elif outcome == 'ambiguous':
-            if self._camera_receipts:
-                self._hold_mech_signals((key,), '工控机照片与叉取事件未能唯一对应')
-            self._capture_ambiguous('mech', key)
-        else:
-            self._on_mech_fetch_failed(key)
-
-    def _on_mech_fetch_failed(self, key: str) -> None:
-        if self._mech_active_key != key:
-            return
-        self._mech_fetch_process = None
-        if self._mech_fetch_ambiguous:
-            self._mech_fetch_ambiguous = False
-            self._mech_active_key = None
-            self._pump_mech_signal()
-            return
-        QTimer.singleShot(3000, lambda: self._retry_mech_fetch(key))
-
-    def _retry_mech_fetch(self, key: str) -> None:
-        if (self._mech_active_key != key or self._mech_ready_group is not None
-                or any(signal_key == key for signal_key, _ in self._mech_pending.values())):
-            return
-        self._log(f'[梅卡] 信号 {self._mech_active_key[:8]} 尚未拉到新照片组，重试')
-        self._start_mech_group_fetch()
-
-    def _on_mech_group_ready(self, key: str, stamp: str, paths: str) -> None:
-        if self._mech_active_key != key:
-            return
-        if self._mech_fetch_ambiguous:
-            self._on_mech_fetch_failed(key)
-            return
-        self._mech_fetch_process = None
-        if self._camera_receipts:
-            try:
-                self._camera_receipts.retain('mech', key, stamp=stamp, paths=paths)
-            except (ValueError, OSError) as exc:
-                self._log(f'[梅卡] 保存拉取回执失败：{exc}')
-                return
-        self._mech_ready_group = (stamp, paths)
-        self._try_register_mech_group()
+        self._interrupted_captures.complete('mech', key)
 
     def _restore_camera_receipts(self):
         """Replay committed source selections only; never fetch today's newest for an old PLC key."""
@@ -1876,7 +1801,6 @@ class MainWindow(QMainWindow):
             self._log(f'[梅卡] {stamp} 拉取结果里没有 rgb 照片，跳过本组')
             self._mech_ready_group = None
             self._mech_active_key = None
-            self._pump_mech_signal()
             return
         photo = Path(MONITOR_IMAGE_DIRS[1]) / rgb
         if not photo.is_file():
@@ -1909,7 +1833,6 @@ class MainWindow(QMainWindow):
                     if self._camera_receipts:
                         self._camera_receipts.complete('mech', key)
                     self._mech_ready_group = self._mech_active_key = None
-                    self._pump_mech_signal()
                     return
                 # A crash after storing the pallet but before binding the compare row
                 # can safely resume the same run and pallet with the original receipt.
@@ -1949,6 +1872,8 @@ class MainWindow(QMainWindow):
             except Exception as exc:
                 stats = dict(error=f'{type(exc).__name__}: {exc}')
             if stats.get('inserted') or stats.get('updated') or stats.get('skipped'):
+                if self._mech_picks:
+                    self._mech_picks.queue.complete(key)
                 if self._camera_receipts:
                     self._camera_receipts.complete('mech', key)
                     self._interrupted_captures.complete('mech', key)
@@ -1957,7 +1882,6 @@ class MainWindow(QMainWindow):
                 self._mech_display_cache = None
                 if self._mech_active_key == key:
                     self._mech_active_key = None
-                    self._pump_mech_signal()
                 if stats.get('inserted'):
                     self._log(f'[DB200比对] 信号 {key[:8]} ↔ 托盘 {pallet_id} 已写入对比表')
             elif stats.get('error') and not self._mech_wait_logged:
@@ -1965,7 +1889,7 @@ class MainWindow(QMainWindow):
                 self._log(f'[DB200比对] {stats["error"]}')
 
     def _on_mech_relink(self) -> None:
-        """Retry the active fetch; an old unbound signal has no known camera group."""
+        """Wake the inventory and retain every existing claim on a retry."""
         if not self.field_receiver or not self._field_listening or self.replay_mode:
             self._log('[梅卡] 重新拉取仅在现场 DB200 模式下可用')
             return
@@ -1973,10 +1897,8 @@ class MainWindow(QMainWindow):
             self._try_register_mech_group()
         elif self._mech_pending:
             self._try_bind_mech_pending()
-        elif self._mech_active_key and not self._mech_fetch_process:
-            self._retry_mech_fetch(self._mech_active_key)
-        else:
-            self._log('[梅卡] 正在拉取照片' if self._mech_fetch_process else '[梅卡] 等待新的叉取信号')
+        self._mech_picks.wake(full=True)
+        self._log('[梅卡] 已请求重新清点彩色图，已认领任务按原文件续拷')
 
     def _on_radar_relink(self) -> None:
         """最新 ITL 只允许分配给当前仍在装车的雷达周期。"""
@@ -2012,6 +1934,11 @@ class MainWindow(QMainWindow):
     def _plc_signal_for_pick_photo(self, record, path):
         if record.get('_sample_preview') or self.camera_workspace.mech.preview_active:
             return None, '样本预览'
+        if record.get('_pick_event_key') and record.get('run_id') == self._display_run_id:
+            signal = mech_db200_compare.fetch_signal(self.db, record['_pick_event_key'])
+            if signal and (signal.get('vehicle_cycle_id'), signal.get('pallet_seq')) == (
+                    record['run_id'], record['round_no']):
+                return signal, record['_pick_transfer']
         if not path or not record.get('pallet_id') or not record.get('pick_photo_path'):
             return None, '待匹配'
         photo = Path(path).resolve()
@@ -2092,7 +2019,7 @@ class MainWindow(QMainWindow):
             if output.get('error'):status='处理失败'
             elapsed=output.get('elapsed_s')
             elapsed_text=f'{float(elapsed):.2f} 秒' if elapsed is not None else '---'
-            position=pallet_position(workspace.mech._selected_round) if record.get('pallet_id') or workspace.mech.preview_active or not self.field_receiver else None
+            position=pallet_position(workspace.mech._selected_round) if record.get('pallet_id') or record.get('_pick_event_key') or workspace.mech.preview_active or not self.field_receiver else None
             capture=[record.get(f'{phase}_capture_{axis}') for axis in 'xyzr']
             captured_at=record.get(phase+'_captured_at')
             if phase == 'place' and self.field_receiver and not workspace.mech.preview_active:
@@ -2124,6 +2051,8 @@ class MainWindow(QMainWindow):
                 pairs += [['识别模型','holes.pt','---'],['识别状态',status,'---'],
                     ['处理耗时',elapsed_text,'---'],['三维状态',world.get('message'),'---'],
                     ['复核说明',output.get('error') or prediction.get('failure_reason') or '---','---']]
+                if record.get('_pick_transfer'):
+                    pairs.append(['采集进度', record['_pick_transfer'], record.get('_pick_review_reason') or ''])
                 spans=(0,1,3,4,5)
             else:
                 monitoring_status={'ready':'候选估算完成','not_ready':'参考深度不可用'}.get(world.get('status'),'---')

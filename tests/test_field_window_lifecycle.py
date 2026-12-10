@@ -53,6 +53,10 @@ class FieldWindowLifecycleTests(unittest.TestCase):
         monitor = FakeMonitor()
         triggered = []
         monitor.on_plc_radar_signal = lambda key, when: triggered.append(key)
+        picks = self.enterContext(patch('services.mech_pick_service.MechPickService')).return_value
+        picks.busy.return_value = False
+        picks.display_rows.side_effect = lambda run, rows: rows
+        picks.queue.placements.return_value = []
         for target, replacement in [('ui.RECEIVE_ROOT', Path(root)), ('ui.Database', lambda: db),
                                     ('ui.create_gateway', lambda _: reader), ('ui.LidarMonitor', lambda *a: monitor),
                                     ('ui.QQuickWidget', FakeQuick), ('lidar_workspace.LidarCloudView', FakeCloudView),

@@ -124,7 +124,8 @@ class LidarMonitor(QObject):
     def start(self) -> None:
         if self.radar_signal_mode:
             from services.vehicle_archive import ArchiveWorker
-            self._archive_worker = ArchiveWorker(self.db, log=self.monitorLog.emit)
+            self._archive_worker = ArchiveWorker(self.db, log=self.monitorLog.emit,
+                                                 prime_mech=not self.mech_signal_mode)
             self._archive_worker.start()
             self._radar_archive.start()
         # 启动时只考虑最新既有点云；其余历史文件留给手动选择。
@@ -363,7 +364,7 @@ class LidarMonitor(QObject):
         if not self.mech_signal_mode:
             tasks.append(("mech", CAMERA_MECH_SHARE, MONITOR_IMAGE_DIRS[1]))
         else:
-            self.monitorLog.emit('[梅卡] 常驻照片轮询已关闭，等待 PLC 叉取信号触发拉取')
+            self.monitorLog.emit('[梅卡] 正在清点彩色图；按 PLC 叉取事件认领，后台分批复制')
         env = os.environ.copy()
         env["PYTHONIOENCODING"] = "utf-8"          # 子进程中文日志不乱码
         if CAMERA_SHARE_PASSWORD:

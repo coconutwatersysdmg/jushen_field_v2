@@ -24,6 +24,12 @@ class PalletPhotoCard(QFrame):
         self.image=image_view_factory();self.image.max_image_size=None;self.image.caption_space=0
         self.image.selected.connect(lambda:self.selected.emit(self.number));layout.addWidget(self.image,1)
         self.state=QLabel('',self);self.state.hide()
+        self.transfer = QLabel(self)
+        self.transfer.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.transfer.setWordWrap(True)
+        self.transfer.setObjectName('mutedLabel')
+        self.transfer.hide()
+        layout.addWidget(self.transfer)
         self.set_selected(False)
 
     def set_selected(self,selected):
@@ -32,6 +38,12 @@ class PalletPhotoCard(QFrame):
 
     def clear(self):
         self.image.set_image(QImage());self.image.source_path=None;self.image.source_signature=None;self.state.setText('');self.state.setToolTip('')
+        self.set_transfer('', '')
+
+    def set_transfer(self, status, reason):
+        self.transfer.setText(f'{status} · {reason}' if reason else status)
+        self.transfer.setToolTip(reason or status)
+        self.transfer.setVisible(bool(status))
 
 
 class PalletStagePage(QWidget):
@@ -112,6 +124,7 @@ class MechCameraWorkspace(QObject):
     phaseChanged=Signal(str)
     previewRequested=Signal()
     simulationRequested=Signal()
+    manualCaptureRequested = Signal(str, int, int)
 
     def __init__(self,processor,image_view_factory,parent=None,*,submit_job=None):
         super().__init__(parent);self.processor=processor
@@ -124,6 +137,7 @@ class MechCameraWorkspace(QObject):
         self._simulation_events=None;self._simulation_index=0;self._simulation_waiting=None;self._simulation_paused=False
         self.submit_job = submit_job or processor.submit
         self.field_mode = False
+        self.manual_capture_enabled = False
         self._simulation_timer=QTimer(self);self._simulation_timer.setSingleShot(True);self._simulation_timer.setInterval(700)
         self._simulation_timer.timeout.connect(self.advance_simulation)
         self.pages={}
@@ -132,6 +146,20 @@ class MechCameraWorkspace(QObject):
             if phase == 'place':
                 self.observation_button = QPushButton('登记人工监测')
                 page.actions.insertWidget(1, self.observation_button)
+                self.manual_capture_bar = QWidget()
+                controls = QHBoxLayout(self.manual_capture_bar)
+                controls.setContentsMargins(0, 0, 0, 0)
+                self.arm_manual_button = QPushButton('准备拍动态监测照片')
+                self.cancel_manual_button = QPushButton('取消本次拍摄')
+                self.arm_manual_button.clicked.connect(lambda: self._manual_action('arm'))
+                self.cancel_manual_button.clicked.connect(lambda: self._manual_action('cancel'))
+                self.manual_guidance = QLabel()
+                self.manual_guidance.setWordWrap(True)
+                controls.addWidget(self.arm_manual_button)
+                controls.addWidget(self.cancel_manual_button)
+                controls.addWidget(self.manual_guidance, 1)
+                page.layout().insertWidget(1, self.manual_capture_bar)
+                self.manual_capture_bar.hide()
             page.previewRequested.connect(self.previewRequested);page.previewEnded.connect(self.end_preview)
             page.simulationRequested.connect(self.simulationRequested);page.pause_button.clicked.connect(self.toggle_simulation_pause)
             self.pages[phase]=page
@@ -291,7 +319,51 @@ class MechCameraWorkspace(QObject):
             for key,card in page.cards.items():card.set_selected(key==number)
         if ensure_visible:
             page=self.pages[self.phase];page.scroll.ensureWidgetVisible(page.cards[number],10,10)
+        self._update_manual_controls()
         self._emit_selection()
+
+    def _manual_action(self, action):
+        if (self.manual_capture_enabled and self.field_mode and not self.preview_active
+                and self.phase == 'place' and isinstance(self._scope, int)):
+            self.manualCaptureRequested.emit(action, self._scope, self._selected_round)
+
+    def _update_manual_controls(self):
+        live = self.manual_capture_enabled and self.field_mode and not self.preview_active
+        self.manual_capture_bar.setVisible(live)
+        if not self.manual_capture_enabled:
+            return
+        record = self._records.get(self._selected_round, {})
+        state = record.get('_manual_capture_state')
+        another = next((n for n, r in self._records.items() if n != self._selected_round
+                        and r.get('_manual_capture_state') in ('preflight', 'armed')), None)
+        truck = isinstance(self._scope, int) and live
+        saved = bool(record.get('manual_recorded_at') or state == 'complete')
+        self.arm_manual_button.setEnabled(truck and not saved and another is None
+                                          and state in (None, '', 'cancelled', 'review'))
+        self.cancel_manual_button.setEnabled(truck and state in ('preflight', 'armed'))
+        transferable = state != 'available' or bool(record.get('_manual_capture_path'))
+        self.observation_button.setEnabled(not self.preview_active and not saved and transferable
+                                           and state not in ('preflight', 'armed', 'preview'))
+        if not live:
+            return
+        instructions = {
+            'preflight': '等待目录清点完成后再拍',
+            'armed': '可以手动拍摄本托盘的动态监测照片',
+            'preview': '已为本托留图，正在拷贝',
+            'available': '照片已到，点击“登记人工监测”填写记录',
+            'review': '待核对 · ' + (record.get('_manual_capture_reason') or '照片归属未确认'),
+            'cancelled': '本次拍摄已取消',
+        }
+        if not truck:
+            message = '等待 PLC 确认车次'
+        elif saved:
+            message = '人工监测已登记'
+        elif another is not None and state not in instructions:
+            message = f'第 {another} 托正在准备或等待拍摄'
+        else:
+            message = instructions.get(state, '拍摄前请点“准备拍动态监测照片”')
+        prefix = f'第 {self._selected_round} 托 · ' if truck else ''
+        self.manual_guidance.setText(prefix + message)
 
     def receive_image(self,path):self._received.add(str(Path(path).resolve()))
 
@@ -313,6 +385,7 @@ class MechCameraWorkspace(QObject):
         self._received.clear()
         self._selected_round = 1
         self.end_preview()
+        self._update_manual_controls()
         for page in self.pages.values():
             for card in page.cards.values():
                 card.clear()
@@ -352,7 +425,12 @@ class MechCameraWorkspace(QObject):
         records={}
         for row in sorted(rows,key=lambda r:r.get('pallet_id') or 0):
             number=pallet_number(row.get('round_no'))
-            if (self.preview_active or row.get('run_id')==scope) and number is not None:records[number]=dict(row)
+            if (self.preview_active or row.get('run_id')==scope) and number is not None:
+                record = dict(row)
+                if record.get('_manual_capture_state') == 'available' and not record.get('place_photo_path'):
+                    record['place_photo_path'] = record.get('_manual_capture_path')
+                    record['place_capture_meta_json'] = '{}'
+                records[number] = record
         self._records=records
         count=max(24,pallet_number(default_count) or 1,max(records,default=0))
         for page in self.pages.values():page.set_count(count)
@@ -375,6 +453,8 @@ class MechCameraWorkspace(QObject):
                 if self.field_mode and phase == 'place' and not self.preview_active:
                     # A manually attached observation photo only needs decoding.
                     run_algorithm = False
+                if phase == 'pick' and record.get('_pick_preview_only'):
+                    run_algorithm = False
                 try:
                     generation=self._preview_generation[phase] if self.preview_active else 0
                     job=self.build_job(record,phase,path,signature,scope,number,run_algorithm=run_algorithm,generation=generation,previous=self._jobs.get(key))
@@ -388,6 +468,9 @@ class MechCameraWorkspace(QObject):
         for phase,page in self.pages.items():
             for number,card in page.cards.items():
                 if (phase,number) not in active and not records.get(number,{}).get(phase+'_photo_path'):card.clear()
+                if phase == 'pick':
+                    record = records.get(number, {})
+                    card.set_transfer(record.get('_pick_transfer') or '', record.get('_pick_review_reason') or '')
             page.live_button.setVisible(self.preview_active)
             page.run_button.setVisible(self.preview_active)
             page.notice.setText('现场样本预览 · 临时排位，不保存' if self.preview_active else

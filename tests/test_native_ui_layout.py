@@ -161,18 +161,25 @@ class NativeLayoutTests(unittest.TestCase):
     def test_field_receiver_waits_for_start_and_stops_at_operator_request(self):
         import ui
         receiver = ui.FieldDB200(self.db, endpoint="127.0.0.1", protocol="s7")
+        picks = self.enterContext(patch('services.mech_pick_service.MechPickService')).return_value
+        picks.busy.return_value = False
+        picks.display_rows.side_effect = lambda run, rows: rows
+        picks.queue.placements.return_value = []
         with patch.object(ui, "create_gateway", return_value=receiver), patch.object(receiver, "start") as start:
             window = self.window()
             start.assert_not_called()
+            picks.start.assert_not_called()
             self.assertEqual(window.plc_status.text(), "未监听")
             self.assertEqual(window.lb_field_serial.text(), "")
             self.assertTrue(window.btn_pause.isHidden())
-            with patch.object(window, '_restore_camera_receipts'), patch.object(receiver, 'stop', return_value=True):
+            with patch.object(window, '_restore_camera_receipts'), patch.object(window, '_resume_interrupted_captures'), patch.object(receiver, 'stop', return_value=True):
                 window.btn_start.click()
                 start.assert_called_once()
+                picks.start.assert_called_once_with(window._field_generation)
                 old_callback = receiver.on_signal
                 self.assertTrue(window._field_listening)
                 window.btn_stop.click()
+                picks.stop.assert_called_once()
                 self.assertFalse(window._field_listening)
                 old_callback('雷达数据send', 'old', 'yesterday')
                 self.assertIsNone(window.field_session_run_id)

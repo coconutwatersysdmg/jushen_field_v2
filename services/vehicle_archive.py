@@ -27,6 +27,8 @@ SOURCE_DEFAULTS = {
 }
 SECOND_STAMP = re.compile(r"(?<!\d)\d{8}_\d{6}(?!\d)")
 MECH_STAMP = re.compile(r"(?<!\d)\d{8}_\d{6}_\d{3}(?!\d)")
+MECH_CAMERA_DIR = re.compile(r"^(.+?)-(?:color|depth|flange_pose|EyeInHand-.+)$", re.I)
+DATE_DIR = re.compile(r"^\d{4}[-_]?\d{2}[-_]?\d{2}$")
 
 
 def _digest(text):
@@ -199,9 +201,32 @@ def _capture_scope(primary, device):
     return (kind.parent if kind else directory), ""
 
 
+def archived_mech_photo(photo, root=None):
+    """Resolve a local primary back to its original job, also before a serial is assigned."""
+    root = Path(DATA_ROOT if root is None else root).resolve()
+    selected = Path(photo).resolve()
+    if not selected.is_relative_to(root):
+        return None
+    for path in (_lock_dir(root) / "采集").glob("*.json"):
+        job = _load(path)
+        if job["device"] != "mech":
+            continue
+        local_stage = Path(job["stage"])
+        # A manual import can have a remote stage. Inspect only local archive paths here.
+        staged = local_stage / job["primary"]
+        if staged.is_relative_to(root) and staged == selected:
+            return job
+        index = _lock_dir(root) / "车辆" / f'{job["run_id"]}.json'
+        if index.is_file():
+            archived = root / _load(index)["directory"] / job["folder"] / job["primary"]
+            if archived == selected:
+                return job
+    return None
+
+
 def archive_camera_capture(db, *, run_id, device, event_key, stamp, files, stage_root,
                            source_root=None, corner_no=None, pallet_seq=None, phase="pick",
-                           exclusive_source=False, root=None):
+                           exclusive_source=False, shared_source=False, root=None):
     """Bind a selected source group before publishing its paths to inference."""
     root = Path(DATA_ROOT if root is None else root).resolve()
     if device not in ("hik", "mech"):
@@ -226,25 +251,16 @@ def archive_camera_capture(db, *, run_id, device, event_key, stamp, files, stage
         if phase == "place":
             folder = folder / "放置后监测"
     scope, camera = _capture_scope(primary, device)
-    if device == "mech" and camera:
+    if device == "mech" and camera and not shared_source:
         for cal in _safe_join(stage, scope).glob(camera + "-EyeInHand-*"):
             rels.extend(p.relative_to(stage) for p in cal.glob("*") if p.is_file() and p.suffix.lower() in (".json", ".txt"))
     key = _digest(f"{device}|{str(source / primary).casefold()}")
     jobs = _lock_dir(root) / "采集"
     if phase == "place":
-        # An operator can select the archived copy (including an early pick whose
-        # business row still points into the inbox). Recognise its durable owner.
         selected = _safe_join(stage, primary)
-        if selected.is_relative_to(root) and not selected.is_relative_to(root / "_接收"):
-            for previous in jobs.glob("*.json"):
-                other = _load(previous)
-                if other["phase"] != "pick":
-                    continue
-                index = _lock_dir(root) / "车辆" / f'{other["run_id"]}.json'
-                if index.exists():
-                    location = _safe_join(root, _load(index)["directory"]) / other["folder"] / other["primary"]
-                    if location.resolve() == selected:
-                        raise ValueError("选中的文件已经属于自动叉取")
+        previous = archived_mech_photo(selected, root)
+        if previous and (previous["phase"], previous["run_id"], previous["pallet_seq"]) != ("place", int(run_id), int(pallet_seq)):
+            raise ValueError("选中照片已经属于叉取或其他托盘")
     path = jobs / (key + ".json")
     run = archive_run_dir(db, run_id, root)
     with _lock(jobs / (key + ".lock")):
@@ -258,6 +274,8 @@ def archive_camera_capture(db, *, run_id, device, event_key, stamp, files, stage
                    scope=scope.as_posix(), camera=camera, exclusive=bool(exclusive_source),
                    folder=folder.as_posix())
         job.setdefault("use_inbox_paths", run is None)
+        if shared_source:
+            job["shared_source"] = True
         job["inputs"] = sorted(set(old.get("inputs", ())) | {r.as_posix() for r in rels})
         if phase == "place":
             from scripts.camera_sync_core import reserve_manual_image
@@ -283,17 +301,21 @@ def _capture_time(name):
     return datetime.strptime(match[0], "%Y%m%d_%H%M%S_%f" if len(match[0]) > 15 else "%Y%m%d_%H%M%S")
 
 
-def _scan(folder, directories):
+def _scan(folder, directories, day=None):
     """Propagate access errors: a partly enumerated directory cannot be complete."""
     with os.scandir(folder) as entries:
         for entry in entries:
             if entry.name.startswith(("~$", ".fetch-", ".archive-", ".write-")) or entry.name.endswith(".part"):
                 continue
-            if entry.is_symlink() or getattr(os.path, "isjunction", lambda p: False)(entry.path):
+            if entry.is_symlink():
                 continue
             if entry.is_dir(follow_symlinks=False):
+                if day and DATE_DIR.fullmatch(entry.name) and re.sub(r"[-_]", "", entry.name) != day:
+                    continue
+                if getattr(os.path, "isjunction", lambda p: False)(entry.path):
+                    continue
                 directories.append(Path(entry.path))
-                yield from _scan(entry.path, directories)
+                yield from _scan(entry.path, directories, day)
             elif entry.is_file(follow_symlinks=False):
                 yield Path(entry.path)
 
@@ -320,21 +342,26 @@ def _discover(job, listings):
             round_dir = source.joinpath(*parts[:i+1])
             if parent_is_date or named or (stamp and stamp in part):
                 break
-    if round_dir:
+    if round_dir and not job.get("shared_source"):
         scope = round_dir
     if job["exclusive"]:
         scope = source
-    key = str(scope)
+    primary = Path(job["primary"])
+    day = None
+    if job.get("shared_source"):
+        # Limit scans of channel/date trees to the date actually containing the RGB.
+        date = next((d for d in reversed(primary.parent.parts) if DATE_DIR.fullmatch(d)), None)
+        day = re.sub(r"[-_]", "", date) if date else None
+    key = (str(scope), day) if day else str(scope)
     if key not in listings:
         directories = []
-        listings[key] = list(_scan(scope, directories)), directories
+        listings[key] = list(_scan(scope, directories, day)), directories
     files, directories = listings[key]
-    primary = Path(job["primary"])
     # A directory explicitly named for a shot is a whole capture tree (including
     # arbitrary un-stamped vendor files). In daily/shared directories only members
     # carrying this shot identifier and its applicable calibration belong to it.
     dedicated = False
-    if round_dir:
+    if round_dir and not job.get("shared_source"):
         primaries = [p for p in files if (p.name.lower().startswith("rgb_image_") if job["device"] == "mech"
                                            else p.parent.name.casefold() == "intensity")]
         dedicated = len(primaries) == 1 and primaries[0].relative_to(source) == primary
@@ -345,10 +372,25 @@ def _discover(job, listings):
         files = [p for p in files if p.is_relative_to(group_root)]
     if job["device"] == "mech":
         members, unresolved = set(), set()
+        calibration_dirs = {Path(item).parent for item in job.get("inputs", ())
+                            if Path(item).name in ("intri_param.json", "extri_param.json")}
+        if job.get("shared_source") and not calibration_dirs and job["phase"] in ("place", "unmatched"):
+            possible_cal = [p.relative_to(source) for p in directories if p.parent == group_root
+                            and "-eyeinhand-" in p.name.casefold()
+                            and (not job["camera"] or p.name.casefold().startswith(job["camera"].casefold() + "-eyeinhand-"))]
+            if len(possible_cal) == 1:
+                calibration_dirs.update(possible_cal)
         for path in files:
             rel = path.relative_to(source)
-            in_cal = any(part.startswith(job["camera"] + "-EyeInHand-") for part in rel.parts)
-            if (stamp and stamp in str(rel)) or (job["camera"] and in_cal):
+            if job.get("shared_source"):
+                in_cal = any(folder in rel.parents for folder in calibration_dirs)
+                cameras = [m[1].casefold() for folder in rel.parts[:-1]
+                           if (m := MECH_CAMERA_DIR.fullmatch(folder))]
+                if job["camera"] and any(c != job["camera"].casefold() for c in cameras):
+                    continue
+            else:
+                in_cal = job["camera"] and any(part.startswith(job["camera"] + "-EyeInHand-") for part in rel.parts)
+            if stamp in MECH_STAMP.findall(str(rel)) or in_cal:
                 members.add(rel.as_posix())
             elif not MECH_STAMP.search(rel.as_posix()) and not any("-EyeInHand-" in s for s in rel.parts):
                 unresolved.add(rel.as_posix())
@@ -382,11 +424,12 @@ def _discover(job, listings):
 
 class ArchiveWorker:
     """Complete source-relative groups off the UI thread and replay interrupted jobs."""
-    def __init__(self, db, *, log=print, root=None, interval=10):
+    def __init__(self, db, *, log=print, root=None, interval=10, prime_mech=True):
         self.db = db
         self.root = Path(DATA_ROOT if root is None else root).resolve()
         self.log = log
         self.interval = interval
+        self.prime_mech = prime_mech
         self._stop = threading.Event()
         self._enabled = threading.Event()
         self._enabled.set()
@@ -415,6 +458,8 @@ class ArchiveWorker:
         self._prime_cancel = threading.Event()
         self._prime_threads = [thread for thread in self._prime_threads if thread.is_alive()]
         for device, stage in (("hik", CAMERA_HIK_DIR), ("mech", CAMERA_MECH_DIR)):
+            if device == "mech" and not self.prime_mech:
+                continue
             source = _source_root(device, None)
             session = uuid4().hex if device == "mech" else None
             mark_prime_pending(source, stage, session=session)
@@ -523,14 +568,13 @@ class ArchiveWorker:
                 break
             source = _source_root(device, None)
             cursor = self.root / "_接收" / device / ".source-cursor" / (_digest(str(source).casefold()) + ".json")
-            if cursor.is_file():
-                for recorded in (cursor.with_suffix("") / "unmatched").glob("*/*.json"):
-                    if not self._active():
-                        return
-                    try:
-                        self._quarantine_receipt(source, device, recorded.stem, _load(recorded), listings, force)
-                    except Exception as exc:
-                        self.log(f"[待核对] {device} {recorded.stem[:8]} 将重试：{exc}")
+            for recorded in (cursor.with_suffix("") / "unmatched").glob("*/*.json"):
+                if not self._active():
+                    return
+                try:
+                    self._quarantine_receipt(source, device, recorded.stem, _load(recorded), listings, force)
+                except Exception as exc:
+                    self.log(f"[待核对] {device} {recorded.stem[:8]} 将重试：{exc}")
         now = time.monotonic()
         for path in sorted((_lock_dir(self.root) / "车辆").glob("*.json"),
                            key=lambda item: int(item.stem), reverse=True):
@@ -582,7 +626,8 @@ class ArchiveWorker:
             match = MECH_STAMP.search(primary.name) or SECOND_STAMP.search(primary.name)
             if match:
                 job = dict(source=str(source), scope=scope.as_posix(), primary=primary.as_posix(),
-                           device=device, phase="unmatched", stamp=match[0], camera=camera, exclusive=False)
+                           device=device, phase="unmatched", stamp=match[0], camera=camera, exclusive=False,
+                           shared_source=receipt.get("shared_source", False))
                 try:
                     members, others, _ = _discover(job, listings)
                     files.update(members | others)
@@ -645,6 +690,8 @@ class ArchiveWorker:
                 if item in unresolved:
                     if previous.get(item) == signature:
                         archive_file(remote, _safe_join(quarantine, item), refresh=True)
+                    else:
+                        pending.add(item)
                     continue
                 if item not in job["inputs"]:
                     if previous.get(item) != signature:
@@ -657,9 +704,12 @@ class ArchiveWorker:
                         continue
                     archive_file(remote, local)
                 elif previous.get(item) != signature and remote != local:
+                    # A fixed calibration name may be updated for later captures.
+                    # A shared-day pick already has its own verified calibration snapshot.
                     local_info = local.stat()
                     if [local_info.st_size, local_info.st_mtime_ns] != signature:
-                        if local_info.st_size != info.st_size or _file_digest(remote) != _file_digest(local):
+                        fixed_cal = job.get("shared_source") and local.name in ("intri_param.json", "extri_param.json")
+                        if not fixed_cal and (local_info.st_size != info.st_size or _file_digest(remote) != _file_digest(local)):
                             raise ValueError(f"源文件在计算用照片落地后发生变化，需核对 {item}")
             if item in unresolved:
                 continue
@@ -677,7 +727,7 @@ class ArchiveWorker:
             if item in archived:
                 times.setdefault(item, now.isoformat(timespec="milliseconds"))
                 f["archived_at"] = datetime.fromisoformat(times[item])
-        stable = (online and not pending and not unresolved and len(archived) == len(wanted)
+        stable = (online and not pending and (not unresolved or job.get("shared_source")) and len(archived) == len(wanted)
                   and bool(archived) and archived == prior)
         status = "complete" if stable else "copying" if run else "queued"
         save_sql = getattr(self.db, "sync_capture_archive", None)
