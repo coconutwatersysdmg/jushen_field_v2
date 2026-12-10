@@ -436,8 +436,11 @@ class MechPickQueue:
                         reason = '照片落在目录清点、断线或换车的边界'
                     elif src['run_id'] is None:
                         reason = '车间空档期的照片'
-                    elif debt:
-                        reason = '此前尚有未辨认的叉取或人工照片'
+                    # An unresolved earlier debt is local bookkeeping only. It must
+                    # not poison every new shutter into review, otherwise a single
+                    # failed pick cascades debt onto every following pallet. Debt is
+                    # still consumed by _pay_one below and still blocks a manual
+                    # shooting window via _outstanding(); only the chain is cut.
                     new_capture = False
                     for ident, rgb, stamp, anchor in new:
                         owned = mech_image_is_owned(self.source, self.stage, rgb)
