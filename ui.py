@@ -51,6 +51,7 @@ from services.hik_corner_groups import (FLAT_SHOTS, STEPPED_SHOTS, build_capture
                                         capture_time, parse_group_receipt)
 from services.camera_pose_runtime import image_signature
 from services.mech_capture_store import MechCaptureStore
+from services.mech_fetch_process import MECH_SCAN_TIMEOUT_SECONDS, wait_for_mech_capture
 from services import mech_db200_compare
 from services import hik_db200_compare, radar_db200_compare
 from mech_camera_workspace import PoseCoordinatesGrid,pallet_position
@@ -204,6 +205,7 @@ class MainWindow(QMainWindow):
         self._mech_active_received: str = ""
         self._mech_fetch_process = None
         self._mech_fetch_ambiguous = False
+        self._mech_unsaved_reviews: dict[str, str] = {}
         self._mech_ready_group: tuple[str, str] | None = None
         self._mech_pending: dict[int, tuple[str, str]] = {}  # pallet_id -> (sample_key, photo_path)
         self._mech_display_cache = None
@@ -1430,12 +1432,13 @@ class MainWindow(QMainWindow):
         if self._hik_signals:
             self._hik_batch_timer.start()
 
-    def _capture_ambiguous(self, device, key):
+    def _capture_ambiguous(self, device, key, reason=''):
         if device == 'hik' and self._hik_active_batch and key == self._hik_active_batch[1][0]['sample_key']:
             self._log('[海康] 工控机有多种配对可能，整批保留待核对')
             self._finish_hik_batch()
         elif device == 'mech' and key == self._mech_active_key:
-            self._log(f'[梅卡] 信号 {key[:8]} 的采集组待核对')
+            detail = f'（{reason}）' if reason else ''
+            self._log(f'[梅卡] 信号 {key[:8]} 已结束取图，待匹配{detail}')
             self._mech_active_key = self._mech_fetch_process = self._mech_ready_group = None
             self._mech_fetch_ambiguous = False
             self._pump_mech_signal()
@@ -1516,6 +1519,8 @@ class MainWindow(QMainWindow):
     def _remember_interrupted_captures(self):
         if not self._interrupted_captures:
             return
+        if self._mech_unsaved_reviews:
+            self._hold_mech_signals()
         pending = []
         batch = self._hik_active_batch
         if batch:
@@ -1531,7 +1536,10 @@ class MainWindow(QMainWindow):
         pending.extend(('mech', key, dict(review=True)) for key, _ in self._mech_queue)
         for device, key, data in pending:
             try:
-                self._interrupted_captures.retain(device, key, **data)
+                if device == 'mech' and data['review']:
+                    self._interrupted_captures.mark_mech_review(key, '叉取信号重叠或停止时仍在排队')
+                else:
+                    self._interrupted_captures.retain(device, key, **data)
             except (OSError, ValueError) as exc:
                 self._log(f'[归档] 记录中断采集 {key} 待核对：{exc}')
 
@@ -1552,10 +1560,13 @@ class MainWindow(QMainWindow):
                 elif self.db.fetch('mech_db200_compare', where='plc_sample_key=%s', params=(key,), limit=1):
                     self._interrupted_captures.complete(device, key)
                     continue
+                if receipt['review']:
+                    reason = receipt.get('reason', '采集组未确认')
+                    self._log(f'[归档] {device} 事件 {key} 待匹配（{reason}）')
+                    continue
                 dest = MONITOR_IMAGE_DIRS[0 if device == 'hik' else 1]
-                files = reserved_files(_source_root(device, None), dest, key)
-                if receipt['review'] or not files:
-                    self._log(f'[归档] 停止时 {device} 事件 {key} 的采集组未确认，已保留待核对')
+                if not reserved_files(_source_root(device, None), dest, key):
+                    self._log(f'[归档] 停止时 {device} 事件 {key} 未选定采集组，已保留待核对')
                     continue
                 if device == 'hik' and not self._hik_active_batch:
                     run = receipt['run']
@@ -1663,16 +1674,45 @@ class MainWindow(QMainWindow):
         self._on_camera_ready(path, 'hik', run_id=run)
 
     # ------------------------------------------------------- 梅卡信号通道
+    def _hold_mech_signals(self, keys=(), reason='') -> bool:
+        """Keep uncertain picks out of later automatic assignments, including after restart."""
+        from scripts.camera_sync_core import hold_mech_requests
+        from services.vehicle_archive import _source_root
+
+        self._mech_unsaved_reviews.update(dict.fromkeys(keys, reason))
+        try:
+            if self._mech_unsaved_reviews:
+                hold_mech_requests(_source_root('mech', None), MONITOR_IMAGE_DIRS[1],
+                                   self._mech_unsaved_reviews)
+                for key, why in list(self._mech_unsaved_reviews.items()):
+                    self._interrupted_captures.mark_mech_review(key, why)
+                    del self._mech_unsaved_reviews[key]
+            return True
+        except (OSError, ValueError) as exc:
+            self._log(f'[梅卡] 待匹配记录保存失败，恢复写入前暂停自动配图：{exc}')
+            return False
+
     def _queue_mech_signal(self, sample_key, received_at) -> None:
         """叉取信号入队（界面线程）；只管梅卡，不挡雷达和海康。"""
         key = str(sample_key)
         if self._mech_active_key == key or any(k == key for k, _ in self._mech_queue):
             return
+        if self._camera_receipts:
+            try:
+                if self._interrupted_captures.mech_interruption(key).get('review'):
+                    self._log(f'[梅卡] 信号 {key[:8]} 已保留待匹配，忽略重复通知')
+                    return
+            except (OSError, ValueError) as exc:
+                self._log(f'[梅卡] 无法读取信号 {key[:8]} 的待匹配记录：{exc}')
+                self._hold_mech_signals((key,), '待匹配记录读取失败')
+                return
         registering = any(k == self._mech_active_key for k, _ in self._mech_pending.values())
         if self._mech_active_key and not self._mech_ready_group and not registering:
             # The camera supplies a latest group, with no PLC key. Once two
             # triggers overlap, the returned photo cannot identify either one.
             self._log(f'[梅卡] 信号 {self._mech_active_key[:8]} / {key[:8]} 取图重叠，照片待匹配')
+            if self._camera_receipts:
+                self._hold_mech_signals((self._mech_active_key, key), '叉取信号重叠')
             self._mech_fetch_ambiguous = self._mech_fetch_process is not None
             if not self._mech_fetch_ambiguous:
                 self._mech_active_key = None
@@ -1680,6 +1720,8 @@ class MainWindow(QMainWindow):
         if self._mech_queue:
             waiting, _ = self._mech_queue.popleft()
             self._log(f'[梅卡] 信号 {waiting[:8]} / {key[:8]} 均未取得照片，待匹配')
+            if self._camera_receipts:
+                self._hold_mech_signals((waiting, key), '多个叉取信号尚未取得照片')
             return
         self._mech_queue.append((key, str(received_at)))
         self._log(f'[梅卡] PLC 信号 {key[:8]} 已登记，等待拉取照片（队列 {len(self._mech_queue)}）')
@@ -1699,6 +1741,11 @@ class MainWindow(QMainWindow):
         key = self._mech_active_key
         if not key or self._mech_fetch_process is not None:
             return
+        if self._mech_unsaved_reviews and not self._hold_mech_signals():
+            self._mech_unsaved_reviews.setdefault(key, '待匹配记录尚未保存')
+            self._mech_active_key = None
+            self._pump_mech_signal()
+            return
         script = Path(__file__).resolve().parent / 'scripts' / 'camera_sync_mech.py'
         if not script.is_file():
             self._log(f'[梅卡] 同步脚本缺失：{script}')
@@ -1708,6 +1755,7 @@ class MainWindow(QMainWindow):
         env = os.environ.copy()
         pause_file = Path(gettempdir()) / ('jushen-mech-' + uuid4().hex + '.stop')
         env['JUSHEN_CAPTURE_PAUSE_FILE'] = str(pause_file)
+        env['JUSHEN_MECH_SCAN_ACK'] = '1'
         env['PYTHONIOENCODING'] = 'utf-8'
         if CAMERA_SHARE_PASSWORD:
             env.setdefault('MECH_SMB_PASSWORD', CAMERA_SHARE_PASSWORD)
@@ -1720,7 +1768,7 @@ class MainWindow(QMainWindow):
         try:
             process = subprocess.Popen(
                 command, cwd=str(script.parent.parent), env=env,
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=True, encoding='utf-8', errors='replace', bufsize=1,
                 creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         except Exception as exc:
@@ -1731,33 +1779,13 @@ class MainWindow(QMainWindow):
         self._track_capture_process(process, pause_file)
         self._mech_fetch_process = process
         generation = self._field_generation
+        scan_deadline = monotonic() + MECH_SCAN_TIMEOUT_SECONDS
 
         def read_log():
-            ready = False
-            try:
-                for line in process.stdout:
-                    text = line.rstrip()
-                    self.monitor.monitorLog.emit('[梅卡共享] ' + text)
-                    if 'GROUP_READY:' in text:
-                        body = text.split('GROUP_READY:', 1)[1]
-                        stamp, _, paths = body.partition('|')
-                        self.mechFetchOutcome.emit(generation, key, 'ready', stamp.strip(), paths.strip())
-                        ready = True
-                    elif 'AMBIGUOUS_CAPTURE:' in text:
-                        self.mechFetchOutcome.emit(generation, key, 'ambiguous', '', '')
-                        ready = True
-                    elif 'NO_NEW_GROUP' in text:
-                        self.mechFetchOutcome.emit(generation, key, 'missing', '', '')
-                        ready = True
-            except Exception as exc:
-                self.monitor.monitorLog.emit(f'[梅卡共享] 日志读取异常：{exc}')
-            finally:
-                try:
-                    process.stdout.close()
-                except Exception:
-                    pass
-                if not ready:
-                    self.mechFetchOutcome.emit(generation, key, 'missing', '', '')
+            outcome, stamp, paths = wait_for_mech_capture(
+                process, pause_file, lambda line: self.monitor.monitorLog.emit('[梅卡共享] ' + line),
+                scan_deadline)
+            self.mechFetchOutcome.emit(generation, key, outcome, stamp, paths)
 
         threading.Thread(target=read_log, name='mech-group-fetch', daemon=True).start()
 
@@ -1766,7 +1794,13 @@ class MainWindow(QMainWindow):
             return
         if outcome == 'ready':
             self._on_mech_group_ready(key, stamp, paths)
+        elif outcome == 'scan_timeout':
+            reason = f'共享目录访问或扫描超过 {MECH_SCAN_TIMEOUT_SECONDS} 秒'
+            self._hold_mech_signals((key,), reason)
+            self._capture_ambiguous('mech', key, reason)
         elif outcome == 'ambiguous':
+            if self._camera_receipts:
+                self._hold_mech_signals((key,), '工控机照片与叉取事件未能唯一对应')
             self._capture_ambiguous('mech', key)
         else:
             self._on_mech_fetch_failed(key)
@@ -1822,6 +1856,8 @@ class MainWindow(QMainWindow):
                     self._hik_active_batch = (run, signals, tuple(receipt['plan']))
                     self._on_hik_group_ready(receipt['body'])
                 elif receipt['device'] == 'mech':
+                    if self._interrupted_captures.mech_interruption(key).get('review'):
+                        continue
                     if self._mech_active_key:
                         continue
                     self._mech_active_key = key

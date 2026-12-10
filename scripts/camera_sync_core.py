@@ -17,6 +17,8 @@ import hashlib
 import shutil
 import socket
 import subprocess
+import sys
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -226,44 +228,101 @@ def watch(*, host: str, user: str, password: str, source: str, dest: Path,
 RGB_STAMP = re.compile(r'^rgb_image_(\d{8}_\d{6}_\d{3})\.(?:jpg|jpeg|png|bmp)$', re.I)
 
 
-def _all_files(root: Path, *, strict: bool = False) -> list[Path]:
+class MechScanProgress:
+    """Report the last entered directory even while a Windows share call is blocked."""
+    def __init__(self, root, label, report):
+        self.folder = str(root)
+        self.label = label
+        self.report = report
+        self.directories = self.files = 0
+        self.stage = "正在打开共享目录"
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._heartbeat, name="mech-scan-progress", daemon=True)
+
+    def __enter__(self):
+        self.started = time.monotonic()
+        self.write(self.stage)
+        self._thread.start()
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        self._stop.set()
+        self._thread.join()
+        if exc is not None:
+            self.write("访问中断")
+
+    def write(self, stage):
+        elapsed = time.monotonic() - self.started
+        self.report(f"{self.label} {stage} {self.folder}，已扫完 {self.directories} 个目录，"
+                    f"已发现 {self.files} 个文件，耗时 {elapsed:.1f} 秒")
+
+    def _heartbeat(self):
+        while not self._stop.wait(5):
+            self.write(self.stage)
+
+
+def scan_acknowledged():
+    if os.environ.get("JUSHEN_MECH_SCAN_ACK") != "1":
+        return True
+    # The supervisor owns the deadline. Wait before selection, copying or publication.
+    print("MECH_SCAN_COMPLETE", flush=True)
+    return sys.stdin.readline().rstrip("\r\n") == "CONTINUE"
+
+
+def _all_files(root: Path, *, strict: bool = False, progress=None) -> list[Path]:
     """一次 scandir 递归列全，避免对每个文件单独发 SMB 请求。"""
     found: list[Path] = []
+    is_junction = getattr(os.path, "isjunction", None)
 
     def walk(folder: str) -> None:
+        if progress:
+            progress.folder = folder
+        dirs: list[str] = []
+        first_file = len(found)
         try:
             with os.scandir(folder) as it:
-                entries = list(it)
+                for entry in it:
+                    if entry.name.startswith(('$', '.', '~$')):
+                        continue
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_dir():
+                            if is_junction is None or not is_junction(entry.path):
+                                dirs.append(entry.path)
+                        else:
+                            found.append(Path(entry.path))
+                            if progress:
+                                progress.files = len(found)
+                    except OSError:
+                        if strict:
+                            raise
+            if progress:
+                progress.directories += 1
         except OSError as exc:
             if strict:
                 raise
+            del found[first_file:]
+            if progress:
+                progress.files = len(found)
             log(f"列目录失败：{exc}")
             return
-        dirs: list[str] = []
-        for entry in entries:
-            name = entry.name
-            if name.startswith(('$', '.', '~$')):
-                continue
-            try:
-                if entry.is_symlink() or getattr(os.path, "isjunction", lambda p: False)(entry.path):
-                    continue
-                if entry.is_dir():
-                    dirs.append(entry.path)
-                else:
-                    found.append(Path(entry.path))
-            except OSError:
-                if strict:
-                    raise
-                continue
         for folder in dirs:
             walk(folder)
 
+    if progress:
+        progress.stage = "正在枚举目录"
+        progress.folder = str(root)
+        progress.directories = progress.files = 0
+        progress.write(progress.stage)
     walk(str(root))
+    if progress:
+        progress.write("目录枚举完成，最后访问")
+        progress.stage = "正在整理扫描结果，最后访问"
     return found
 
 
 def _archive_services():
-    import sys
     project = str(Path(__file__).resolve().parents[1])
     if project not in sys.path:
         sys.path.insert(0, project)
@@ -301,6 +360,35 @@ def _finish_selection(cursor, state, store):
         store._save(cursor, state)
 
 
+def _commit_selection(cursor, state, store, code, receipt):
+    state["pending"] = {"code": code, "receipt": receipt}
+    store._save(cursor, state)
+    _finish_selection(cursor, state, store)
+
+
+def hold_mech_requests(root, dest, keys):
+    """Account for missed shutters locally before a later PLC request can claim their RGBs."""
+    cursor = _cursor_path(root, dest)
+    store = _archive_services()
+    with store._lock(cursor.with_suffix(".lock")):
+        state = store._load(cursor) if cursor.exists() else {"seen_through": "", "primed": False}
+        _finish_selection(cursor, state, store)
+        for key in keys:
+            code = hashlib.sha256(str(key).encode("utf-8")).hexdigest()
+            previous = _receipt_path(cursor, "request", code)
+            if previous.is_file():
+                receipt = store._load(previous)
+                if not receipt.get("reason"):
+                    # The scan already reserved this image. Preserve it for review
+                    # without counting another missing shutter or replaying the bind.
+                    receipt.update(reason="已选照片的叉取事件需核对", quarantine=True)
+                    _commit_selection(cursor, state, store, code, receipt)
+                continue
+            state["mech_missing_groups"] = state.get("mech_missing_groups", 0) + 1
+            receipt = {"files": [], "mech_hold": True, "reason": "叉取信号未取得可确认的照片组，待匹配"}
+            _commit_selection(cursor, state, store, code, receipt)
+
+
 def _primary_images(files, device):
     for path in files:
         if device == "mech":
@@ -313,7 +401,7 @@ def _primary_images(files, device):
                 yield m[0], path
 
 
-def mark_prime_pending(root, dest):
+def mark_prime_pending(root, dest, *, session=None):
     """Suspend new auto-matches while a new field session accounts for downtime."""
     path = _cursor_path(root, dest)
     store = _archive_services()
@@ -321,26 +409,47 @@ def mark_prime_pending(root, dest):
         state = store._load(path) if path.exists() else {"seen_through": ""}
         _finish_selection(path, state, store)
         state["primed"] = False
+        if session is not None:
+            state["prime_session"] = session
+        else:
+            state.pop("prime_session", None)
+        # The next successful baseline covers the previous listening session.
+        # Receipts stay terminal. New missed shutters during priming accrue separately.
+        state.pop("mech_missing_groups", None)
         store._save(path, state)
+
+
+def source_baseline_stamp(root, device, *, progress=None):
+    root = Path(root)
+    if not root.is_dir():
+        raise FileNotFoundError(root)
+    files = _all_files(root, strict=True, progress=progress)
+    return max((s for s, _ in _primary_images(files, device)), default="")
+
+
+def commit_source_baseline(root, dest, high, *, cancelled=None, session=None):
+    path = _cursor_path(root, dest)
+    store = _archive_services()
+    with store._lock(path.with_suffix(".lock")):
+        if cancelled is not None and cancelled.is_set():
+            return False
+        state = store._load(path) if path.is_file() else {"seen_through": ""}
+        if state.get("prime_session") != session:
+            return False
+        _finish_selection(path, state, store)
+        state.update(primed=True, seen_through=max(high, state["seen_through"]))
+        store._save(path, state)
+        return True
 
 
 def prime_source(root, dest, device, *, cancelled=None):
     """Record what's already on the share before enabling new automatic matches."""
-    root = Path(root)
     path = _cursor_path(root, dest)
-    store = _archive_services()
-    if path.is_file() and store._load(path).get("primed", True):
+    state = _archive_services()._load(path) if path.is_file() else {"primed": False}
+    if state.get("primed", True):
         return
-    if not root.is_dir():
-        raise FileNotFoundError(root)
-    high = max((s for s, _ in _primary_images(_all_files(root, strict=True), device)), default="")
-    with store._lock(path.with_suffix(".lock")):
-        if cancelled is not None and cancelled.is_set():
-            return
-        state = store._load(path) if path.is_file() else {"seen_through": ""}
-        _finish_selection(path, state, store)
-        state.update(primed=True, seen_through=max(high, state["seen_through"]))
-        store._save(path, state)
+    high = source_baseline_stamp(root, device)
+    commit_source_baseline(root, dest, high, cancelled=cancelled, session=state.get("prime_session"))
 
 
 def reserve_manual_image(root, dest, source_image):
@@ -388,24 +497,38 @@ def _select_request(root, dest, request_id, items, count, *, accept_since=None):
         _finish_selection(path, state, store)
         items = sorted(items, key=lambda pair: pair[0])
         previous = _receipt_path(path, "request", code)
-        if previous.is_file():
-            receipt = store._load(previous)
-        else:
-            baseline_ready = state.get("primed", False)
+        receipt = store._load(previous) if previous.is_file() else None
+        held = bool(receipt and receipt.get("mech_hold"))
+        baseline_ready = state.get("primed", False)
+        missing_groups = state.get("mech_missing_groups", 0)
+        # A shutter may have been put on hold while its scan was in flight.
+        # Its finished inventory can account for missed groups, but can never bind to this key.
+        if receipt is None or (held and baseline_ready and missing_groups):
             fresh = [(s, p) for s, p in items if s > state["seen_through"] and
                      (not accept_since or s >= accept_since) and not _owner_path(path, p.relative_to(root)).is_file()]
-            if not fresh or (baseline_ready and len(fresh) < count):
+            if not fresh or (baseline_ready and len(fresh) < count) or (missing_groups and not baseline_ready):
+                if held:
+                    log("AMBIGUOUS_CAPTURE:" + receipt["reason"])
+                    return []
                 if not baseline_ready:
                     store._save(path, state)
                 return None
             receipt = {"files": [str(p.relative_to(root)) for s, p in fresh]}
-            if not baseline_ready or len(fresh) != count:
+            if missing_groups:
+                # With no camera-side PLC key, even a single new image may belong to an older pallet.
+                # Keep this entire batch for review, then count distinct shutters at this boundary.
+                observed = len({stamp for stamp, _ in fresh})
+                expected = missing_groups if held else missing_groups + 1
+                remaining = max(0, expected - observed)
+                state["mech_missing_groups"] = remaining
+                receipt["reason"] = (f"待匹配的叉取信号共 {expected} 次，本次扫描发现 {observed} 个新拍摄时刻，"
+                                     f"本批照片待匹配，仍缺 {remaining} 组")
+                receipt["quarantine"] = True
+            elif not baseline_ready or len(fresh) != count:
                 receipt["reason"] = "源目录尚无启动基线" if not baseline_ready else f"期望 {count} 组，观察到 {len(fresh)} 组"
                 receipt["quarantine"] = baseline_ready
             state["seen_through"] = fresh[-1][0]
-            state["pending"] = {"code": code, "receipt": receipt}
-            store._save(path, state)
-            _finish_selection(path, state, store)
+            _commit_selection(path, state, store, code, receipt)
         if "reason" in receipt:
             log("AMBIGUOUS_CAPTURE:" + receipt["reason"])
             return []
@@ -423,16 +546,18 @@ def pull_latest_group(*, host: str, user: str, password: str, source: str,
     root = Path(source)
     dest = Path(dest)
     dest.mkdir(parents=True, exist_ok=True)
-    if not auth(host, user, password, source):
-        log("认证没通过，已停止拉取。")
-        raise SystemExit(1)
-    if not root.is_dir():
-        log(f"源目录打不开：{source}")
-        raise SystemExit(1)
-
-    if _capture_paused():
+    with MechScanProgress(root, "梅卡叉取", log) as progress:
+        if not auth(host, user, password, source):
+            log("认证没通过，已停止拉取。")
+            raise SystemExit(1)
+        if not root.is_dir():
+            log(f"源目录打不开：{source}")
+            raise SystemExit(1)
+        if _capture_paused():
+            return
+        files = _all_files(root, strict=bool(request_id), progress=progress)
+    if not scan_acknowledged():
         return
-    files = _all_files(root, strict=bool(request_id))
     local = _all_files(dest) if dest.is_dir() and not request_id else []
     latest_local = max((m.group(1) for p in local for m in (RGB_STAMP.fullmatch(p.name),) if m),
                        default='')

@@ -12,7 +12,8 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from camera_sync_core import log, pull_latest_group, watch  # noqa: E402
+from camera_sync_core import (MechScanProgress, auth, log, pull_latest_group,  # noqa: E402
+                              scan_acknowledged, source_baseline_stamp, watch)
 
 HOST = "10.11.207.111"
 USER = "MECH MIND"
@@ -22,6 +23,27 @@ DEST = str(Path(os.getenv("JUSHEN_DATA_ROOT") or (Path.home() / "Desktop" / "jus
 INTERVAL = 1.0
 STABLE_S = 1.0
 HOURS = 2.0             # 只拷最近 2 小时修改过的；0=拷全部历史（现场别设 0）
+
+
+def report_baseline(source, user, password):
+    # This process only reads the share. The archive worker publishes the result
+    # after checking the listening session under the local cursor lock.
+    with MechScanProgress(source, "梅卡启动基线", log) as progress:
+        try:
+            stamp = source_baseline_stamp(source, "mech", progress=progress)
+        except OSError:
+            if not source.startswith("\\\\"):
+                raise
+            progress.write("访问失败")
+            progress.folder = source
+            progress.stage = "正在重新认证并打开共享目录"
+            progress.write(progress.stage)
+            server = source.lstrip("\\").split("\\")[0]
+            if not auth(server, user, password, source):
+                raise OSError("共享目录尚未就绪")
+            stamp = source_baseline_stamp(source, "mech", progress=progress)
+    if scan_acknowledged():
+        print("MECH_BASELINE_READY:" + stamp, flush=True)
 
 
 def main() -> None:
@@ -37,7 +59,9 @@ def main() -> None:
     p.add_argument("--hours", type=float, default=HOURS,
                    help="只拷最近 N 小时修改的文件；0=拷全部历史")
     p.add_argument("--once", type=int, help="只跑 N 轮（调试用）")
-    p.add_argument("--latest-group", action="store_true",
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--prime", action="store_true", help="读取共享目录中的最新拍摄时间以建立启动基线")
+    mode.add_argument("--latest-group", action="store_true",
                    help="PLC 信号触发模式：只拉最新一组完整照片后退出")
     args = p.parse_args()
     since = None
@@ -45,6 +69,9 @@ def main() -> None:
         from datetime import datetime
         since = datetime.fromisoformat(args.since).strftime("%Y%m%d_%H%M%S")
     try:
+        if args.prime:
+            report_baseline(args.source, args.user, args.password)
+            return
         if args.latest_group:
             pull_latest_group(host=HOST, user=args.user, password=args.password,
                               source=args.source, dest=Path(args.dest), stable_s=args.stable,

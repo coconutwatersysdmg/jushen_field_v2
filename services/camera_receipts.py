@@ -26,6 +26,22 @@ class CameraReceipts:
     def complete(self, device, key):
         self._path(device, key).unlink(missing_ok=True)
 
+    def mech_interruption(self, key):
+        try:
+            receipt = json.loads(self._path('mech', key).read_text(encoding='utf8'))
+        except FileNotFoundError:
+            return {}
+        if not isinstance(receipt, dict) or (receipt.get('device'), receipt.get('key')) != ('mech', key):
+            raise ValueError('梅卡待匹配回执与 PLC 事件不符')
+        return receipt
+
+    def mark_mech_review(self, key, reason):
+        """Promote an interrupted pick to manual review, even if previously resumable."""
+        receipt = self.mech_interruption(key)
+        if not receipt.get('review') or receipt.get('reason') != reason:
+            receipt.update(device='mech', key=key, review=True, reason=reason)
+            _save(self._path('mech', key), receipt)
+
     def pending(self):
         for path in sorted(self.folder.glob('*.json')):
             try:

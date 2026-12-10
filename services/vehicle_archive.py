@@ -6,6 +6,8 @@ import json
 import os
 import re
 import shutil
+import subprocess
+import sys
 import threading
 import time
 from contextlib import contextmanager
@@ -414,8 +416,9 @@ class ArchiveWorker:
         self._prime_threads = [thread for thread in self._prime_threads if thread.is_alive()]
         for device, stage in (("hik", CAMERA_HIK_DIR), ("mech", CAMERA_MECH_DIR)):
             source = _source_root(device, None)
-            mark_prime_pending(source, stage)
-            thread = threading.Thread(target=self._prime_source, args=(device, source, stage, self._prime_cancel),
+            session = uuid4().hex if device == "mech" else None
+            mark_prime_pending(source, stage, session=session)
+            thread = threading.Thread(target=self._prime_source, args=(device, source, stage, self._prime_cancel, session),
                                       name=f"archive-baseline-{device}", daemon=True)
             self._prime_threads.append(thread)
             thread.start()
@@ -425,32 +428,64 @@ class ArchiveWorker:
         self._stop.set()
         self._prime_cancel.set()
         self._enabled.set()
+        # On application exit, allow the supervisor to terminate its SMB scan child.
+        deadline = time.monotonic() + 1
+        for thread in self._prime_threads:
+            if thread.name == "archive-baseline-mech" and thread.is_alive():
+                thread.join(max(0, deadline - time.monotonic()))
 
     def _active(self):
         return self._enabled.is_set() and not self._stop.is_set()
 
-    def _prime_source(self, device, source, stage, cancelled):
+    def _prime_mech(self, source, stage, cancelled, session):
+        from scripts.camera_sync_core import commit_source_baseline
+        from services.mech_fetch_process import MECH_SCAN_TIMEOUT_SECONDS, wait_for_mech_capture
+
+        script = Path(__file__).resolve().parents[1] / "scripts" / "camera_sync_mech.py"
+        command = [sys.executable, "-u", str(script), "--prime", "--source", str(source)]
+        if CAMERA_SHARE_USER:
+            command += ["--user", CAMERA_SHARE_USER]
+        env = os.environ.copy()
+        env.update(JUSHEN_MECH_SCAN_ACK="1", PYTHONIOENCODING="utf-8")
+        if CAMERA_SHARE_PASSWORD:
+            env.setdefault("MECH_SMB_PASSWORD", CAMERA_SHARE_PASSWORD)
+        deadline = time.monotonic() + MECH_SCAN_TIMEOUT_SECONDS
+        process = subprocess.Popen(command, cwd=str(script.parent.parent), env=env,
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                   text=True, encoding="utf-8", errors="replace", bufsize=1,
+                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        outcome, stamp, _ = wait_for_mech_capture(
+            process, None, lambda line: self.log("[归档] " + line), deadline, cancel_event=cancelled)
+        if cancelled.is_set() or outcome == "cancelled":
+            return False
+        if outcome == "scan_timeout":
+            raise TimeoutError(f"启动基线扫描超过 {MECH_SCAN_TIMEOUT_SECONDS} 秒")
+        if outcome != "baseline_ready":
+            raise OSError("启动基线扫描未返回结果")
+        return commit_source_baseline(source, stage, stamp, cancelled=cancelled, session=session)
+
+    def _prime_source(self, device, source, stage, cancelled, session):
         from scripts.camera_sync_core import auth, prime_source
-        if device == "hik":
-            from scripts import camera_sync_hik as driver
-        else:
-            from scripts import camera_sync_mech as driver
-        user = CAMERA_SHARE_USER or driver.USER
-        password = os.getenv("HIK_SMB_PASSWORD" if device == "hik" else "MECH_SMB_PASSWORD",
-                             CAMERA_SHARE_PASSWORD or driver.PASSWORD)
         while not cancelled.is_set():
             try:
-                try:
-                    prime_source(source, stage, device, cancelled=cancelled)
-                except OSError:
-                    if cancelled.is_set():
+                if device == "mech":
+                    if not self._prime_mech(source, stage, cancelled, session):
                         return
-                    if not str(source).startswith("\\\\"):
-                        raise
-                    server = str(source).lstrip("\\").split("\\")[0]
-                    if not auth(server, user, password, str(source)):
-                        raise OSError("共享目录尚未就绪")
-                    prime_source(source, stage, device, cancelled=cancelled)
+                else:
+                    try:
+                        prime_source(source, stage, device, cancelled=cancelled)
+                    except OSError:
+                        if cancelled.is_set():
+                            return
+                        if not str(source).startswith("\\\\"):
+                            raise
+                        from scripts import camera_sync_hik as driver
+                        user = CAMERA_SHARE_USER or driver.USER
+                        password = os.getenv("HIK_SMB_PASSWORD", CAMERA_SHARE_PASSWORD or driver.PASSWORD)
+                        server = str(source).lstrip("\\").split("\\")[0]
+                        if not auth(server, user, password, str(source)):
+                            raise OSError("共享目录尚未就绪")
+                        prime_source(source, stage, device, cancelled=cancelled)
                 if not cancelled.is_set():
                     self.log(f"[归档] {device} 已登记启动时的源文件基线")
                 return
