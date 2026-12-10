@@ -98,4 +98,11 @@ CAMERA_HIK_SHARE = os.getenv("JUSHEN_HIK_SHARE", "").strip()
 CAMERA_MECH_SHARE = os.getenv("JUSHEN_MECH_SHARE", "").strip()
 CAMERA_SHARE_USER = os.getenv("JUSHEN_CAMERA_SHARE_USER", "").strip()
 CAMERA_SHARE_PASSWORD = os.getenv("JUSHEN_CAMERA_SHARE_PASSWORD", "").strip()
+# 海康工控机 SMB 密码：写在这里随项目迁移，本机 main.py 与现场 bat 都读同一份。
+# 所有海康链路（归档基线 / 信号触发取图）都走 HIK_SMB_PASSWORD 环境变量，这里给出项目内默认值，
+# 子进程 copy 父进程环境即可继承，不必在多个脚本里各写一遍。
+# 覆盖优先级：系统环境变量 HIK_SMB_PASSWORD > JUSHEN_HIK_PASSWORD > 下面的默认值。
+# 注意：梅卡密码是另一套（camera_sync_mech.py 默认 123456），不要共用，否则会把梅卡连错工控机。
+CAMERA_HIK_PASSWORD = os.getenv("JUSHEN_HIK_PASSWORD", "Operation666").strip()
+os.environ.setdefault("HIK_SMB_PASSWORD", CAMERA_HIK_PASSWORD)
 CAMERA_SYNC_INTERVAL_S = float(os.getenv("JUSHEN_CAMERA_SYNC_INTERVAL", "5"))
