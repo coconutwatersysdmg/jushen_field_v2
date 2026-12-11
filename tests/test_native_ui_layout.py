@@ -683,4 +683,66 @@ class NativeLayoutTests(unittest.TestCase):
         self.assertEqual(window._display_lidar_result['processing_status'],'queued')
 
 
+class RadarCompensationDisplayTests(NativeLayoutTests):
+    def _row(self, window, label):
+        for i in range(window.tb_radar.rowCount()):
+            item = window.tb_radar.item(i, 0)
+            if item and item.text() == label:
+                return i
+        self.fail(f'对比表缺少字段：{label}')
+
+    def _window_with_signal_mode(self):
+        window = self.window()
+        window.field_receiver = object()
+        window._display_radar_signal = {}
+        window.field_session_radar_key = None
+        return window
+
+    def test_compensation_comes_from_matching_run_id_not_latest(self):
+        self.db.tables['radar_measure'] = [dict(
+            measure_id=1, run_id=7, source_mode='automatic', processing_status='completed',
+            corners_json='[]', algorithm_result_json='{}')]
+        self.db.tables['plc_db200_radar_send'] = [
+            dict(vehicle_cycle_id=8, sample_key='new', 人工补偿AxE1=999,
+                 人工补偿AxE2=999, 人工补偿Ay=999),
+            dict(vehicle_cycle_id=7, sample_key='s7', 人工补偿AxE1=60,
+                 人工补偿AxE2=45, 人工补偿Ay=-5),
+        ]
+        window = self._window_with_signal_mode()
+        window._refresh_context_comparisons({}, [], {})
+        for label, expected in (('补偿 AxE1', '60'), ('补偿 AxE2', '45'), ('补偿 Ay', '-5')):
+            row = self._row(window, label)
+            self.assertEqual(window.tb_radar.item(row, 1).text(), expected)
+            self.assertEqual(window.tb_radar.item(row, 2).text(), expected)
+
+    def test_empty_plc_signal_does_not_wipe_reference_compensation(self):
+        self.db.tables['radar_measure'] = [dict(
+            measure_id=2, run_id=None, source_mode='automatic', processing_status='completed',
+            corners_json='[]', algorithm_result_json='{}',
+            reference_result_json=json.dumps({'manual_compensation': {'AxE1': 11, 'AxE2': 22, 'Ay': -3}}))]
+        window = self._window_with_signal_mode()
+        window._refresh_context_comparisons({}, [], {})
+        for label, expected in (('补偿 AxE1', '11'), ('补偿 AxE2', '22'), ('补偿 Ay', '-3')):
+            row = self._row(window, label)
+            self.assertEqual(window.tb_radar.item(row, 1).text(), expected)
+            self.assertEqual(window.tb_radar.item(row, 2).text(), expected)
+
+    def test_ambiguous_run_id_compensation_stays_hidden(self):
+        self.db.tables['radar_measure'] = [dict(
+            measure_id=3, run_id=7, source_mode='automatic', processing_status='completed',
+            corners_json='[]', algorithm_result_json='{}')]
+        self.db.tables['plc_db200_radar_send'] = [
+            dict(vehicle_cycle_id=7, sample_key='a', 人工补偿AxE1=60,
+                 人工补偿AxE2=45, 人工补偿Ay=-5),
+            dict(vehicle_cycle_id=7, sample_key='b', 人工补偿AxE1=1,
+                 人工补偿AxE2=2, 人工补偿Ay=3),
+        ]
+        window = self._window_with_signal_mode()
+        window._refresh_context_comparisons({}, [], {})
+        for label in ('补偿 AxE1', '补偿 AxE2', '补偿 Ay'):
+            row = self._row(window, label)
+            self.assertEqual(window.tb_radar.item(row, 1).text(), '---')
+            self.assertEqual(window.tb_radar.item(row, 2).text(), '---')
+
+
 if __name__ == '__main__': unittest.main()

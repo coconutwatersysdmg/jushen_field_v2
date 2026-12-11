@@ -26,7 +26,8 @@ from PySide6.QtWidgets import (
 
 from twin.theme import twin_clear_color
 from twin.twin_bridge import TwinBridge
-from config import (CAMERA_HIK_SHARE, CAMERA_MECH_SHARE, CAMERA_SHARE_PASSWORD, CAMERA_SHARE_USER, DATA_ROOT, RECEIVE_ROOT,
+from config import (CAMERA_HIK_SHARE, CAMERA_HIK_USER, CAMERA_HIK_PASSWORD,
+                    CAMERA_MECH_SHARE, DATA_ROOT, RECEIVE_ROOT,
                     DEFAULT_CORNER_COUNT, DEFAULT_PALLET_COUNT, DEFAULT_VEHICLE_COUNT,
                     MODE_LABEL, MONITOR_IMAGE_DIRS)
 from db200 import FieldDB200, create_gateway
@@ -1537,14 +1538,15 @@ class MainWindow(QMainWindow):
         pause_file = Path(gettempdir()) / ('jushen-hik-' + uuid4().hex + '.stop')
         env['JUSHEN_CAPTURE_PAUSE_FILE'] = str(pause_file)
         env['PYTHONIOENCODING'] = 'utf-8'
-        if CAMERA_SHARE_PASSWORD:
-            env.setdefault('HIK_SMB_PASSWORD', CAMERA_SHARE_PASSWORD)
+        # 海康只用自己的账号，不碰梅卡那套凭据。
+        env['HIK_SMB_PASSWORD'] = CAMERA_HIK_PASSWORD
+        env.pop('MECH_SMB_PASSWORD', None)
         command = [sys.executable, '-u', str(script), '--latest-groups', str(count), '--request-id', request_id,
                    '--dest', str(MONITOR_IMAGE_DIRS[0])]
         if CAMERA_HIK_SHARE:
             command += ['--source', CAMERA_HIK_SHARE]
-        if CAMERA_SHARE_USER:
-            command += ['--user', CAMERA_SHARE_USER]
+        if CAMERA_HIK_USER:
+            command += ['--user', CAMERA_HIK_USER]
         try:
             process = subprocess.Popen(
                 command, cwd=str(script.parent.parent), env=env,
@@ -2270,16 +2272,31 @@ class MainWindow(QMainWindow):
                 if len(matches) == 1 and matches[0].get('vehicle_cycle_id') == self._display_run_id and matches[0].get('sample_key') == key:
                     self._display_radar_signal = matches[0]
             signal = self._display_radar_signal
-            normalized = {name: signal.get(raw) for name, raw in (
-                ('high_low_board_flag', '高低板车标志'), ('has_front_baffle', '有前挡板'),
-                ('has_dunnage', '有无垫木'), ('length', '长度'), ('width', '宽度'), ('height', '高度'),
-                ('front_board_length', '前车板长度'), ('front_board_width', '前车板宽度'), ('front_board_height', '前车板高度'),
-                ('rear_board_length', '后车板长度'), ('rear_board_width', '后车板宽度'), ('rear_board_height', '后车板高度'),
-                ('deflection_angle', '偏转角度'), ('comp_axe1', '人工补偿AxE1'), ('comp_axe2', '人工补偿AxE2'), ('comp_ay','人工补偿Ay'))}
             if signal:
+                # 只在确实匹配到本车 PLC 信号时覆盖现场列；空信号不得把已有值清成 ---。
+                normalized.update({name: signal.get(raw) for name, raw in (
+                    ('high_low_board_flag', '高低板车标志'), ('has_front_baffle', '有前挡板'),
+                    ('has_dunnage', '有无垫木'), ('length', '长度'), ('width', '宽度'), ('height', '高度'),
+                    ('front_board_length', '前车板长度'), ('front_board_width', '前车板宽度'), ('front_board_height', '前车板高度'),
+                    ('rear_board_length', '后车板长度'), ('rear_board_width', '后车板宽度'), ('rear_board_height', '后车板高度'),
+                    ('deflection_angle', '偏转角度'), ('comp_axe1', '人工补偿AxE1'), ('comp_axe2', '人工补偿AxE2'), ('comp_ay','人工补偿Ay'))})
                 point_count = 8 if signal.get('高低板车标志') else 4
                 reference.update(source='PLC DB200', scan_time=signal.get('received_at'),
                     corner_points_xyz_mm=[radar_db200_compare.site_point(signal, n) for n in range(1, point_count + 1)])
+        # 补偿值兜底：按当前记录的 run_id 精确关联 PLC 雷达快照；不按时间、不取最新、不猜测。
+        if automatic and any(normalized.get(key) is None for key in ('comp_axe1', 'comp_axe2', 'comp_ay')):
+            run_id = r.get('run_id')
+            if run_id is not None:
+                try:
+                    matches = self.db.fetch('plc_db200_radar_send', where='vehicle_cycle_id=%s',
+                                            params=(run_id,), limit=2)
+                except Exception:
+                    matches = []
+                if len(matches) == 1:
+                    for name, raw in (('comp_axe1', '人工补偿AxE1'), ('comp_axe2', '人工补偿AxE2'),
+                                      ('comp_ay', '人工补偿Ay')):
+                        if normalized.get(name) is None:
+                            normalized[name] = matches[0].get(raw)
         states = {'queued': '等待处理', 'running': '正在计算', 'completed': '已完成',
                   'partial': '需复核', 'failed': '失败', 'preempted': '已中断，自动任务优先'}
         missing = '---'
@@ -2296,6 +2313,10 @@ class MainWindow(QMainWindow):
                 if values.get('high_low_board_flag')==0 or not any(values.get(key) is not None for key in keys):keys=('length','width','height')
             return dims([values.get(key) for key in keys],'---')
         stored_result = _json_value(r.get('algorithm_result_json'), {})
+        # 本软件列也展示本车收到的补偿值；只改显示，不写回算法记录、不冒充算法计算结果。
+        for _key in ('comp_axe1', 'comp_axe2', 'comp_ay'):
+            if r.get(_key) is None and normalized.get(_key) is not None:
+                r[_key] = normalized[_key]
         pairs = [
             ['雷达角点坐标', '', ''],
             ['板型', kind(r.get('high_low_board_flag'), missing), kind(normalized.get('high_low_board_flag'), '---')],

@@ -41,6 +41,20 @@ class MechDateScanTests(unittest.TestCase):
             })
             self.assertFalse(any('2026-12-08' in k for k in images))
 
+    def test_current_day_folder_wins_when_present(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _touch_photo(root / '2026-12-10' / 'CAM-color', '20261210_090000_001')
+            _touch_photo(root / '2026-12-11' / 'CAM-color', '20261211_080000_001')
+            self.assertEqual(_active_date_folder(str(root)), '2026-12-11')
+
+            result = root / 'inventory.json'
+            write_mech_index(str(root), str(root), result, full=True, progress=_Progress())
+            images = _images(json.loads(result.read_text(encoding='utf-8')))
+            self.assertEqual(images, {
+                '2026-12-11/CAM-color/rgb_image_20261211_080000_001.jpg': '20261211_080000_001',
+            })
+
     def test_non_date_and_payload_dirs_are_skipped(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

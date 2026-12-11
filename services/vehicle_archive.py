@@ -16,8 +16,9 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from uuid import uuid4
 
-from config import (CAMERA_HIK_DIR, CAMERA_HIK_SHARE, CAMERA_MECH_DIR, CAMERA_MECH_SHARE,
-                    CAMERA_SHARE_PASSWORD, CAMERA_SHARE_USER, DATA_ROOT)
+from config import (CAMERA_HIK_DIR, CAMERA_HIK_SHARE, CAMERA_HIK_USER, CAMERA_HIK_PASSWORD,
+                    CAMERA_MECH_DIR, CAMERA_MECH_SHARE, CAMERA_MECH_USER, CAMERA_MECH_PASSWORD,
+                    DATA_ROOT)
 
 
 LOCAL_ZONE = timezone(timedelta(hours=8))
@@ -488,12 +489,12 @@ class ArchiveWorker:
 
         script = Path(__file__).resolve().parents[1] / "scripts" / "camera_sync_mech.py"
         command = [sys.executable, "-u", str(script), "--prime", "--source", str(source)]
-        if CAMERA_SHARE_USER:
-            command += ["--user", CAMERA_SHARE_USER]
+        if CAMERA_MECH_USER:
+            command += ["--user", CAMERA_MECH_USER]
         env = os.environ.copy()
         env.update(JUSHEN_MECH_SCAN_ACK="1", PYTHONIOENCODING="utf-8")
-        if CAMERA_SHARE_PASSWORD:
-            env.setdefault("MECH_SMB_PASSWORD", CAMERA_SHARE_PASSWORD)
+        env["MECH_SMB_PASSWORD"] = CAMERA_MECH_PASSWORD
+        env.pop("HIK_SMB_PASSWORD", None)
         deadline = time.monotonic() + MECH_SCAN_TIMEOUT_SECONDS
         process = subprocess.Popen(command, cwd=str(script.parent.parent), env=env,
                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -525,8 +526,8 @@ class ArchiveWorker:
                         if not str(source).startswith("\\\\"):
                             raise
                         from scripts import camera_sync_hik as driver
-                        user = CAMERA_SHARE_USER or driver.USER
-                        password = os.getenv("HIK_SMB_PASSWORD", CAMERA_SHARE_PASSWORD or driver.PASSWORD)
+                        user = CAMERA_HIK_USER or driver.USER
+                        password = os.getenv("HIK_SMB_PASSWORD", CAMERA_HIK_PASSWORD or driver.PASSWORD)
                         server = str(source).lstrip("\\").split("\\")[0]
                         if not auth(server, user, password, str(source)):
                             raise OSError("共享目录尚未就绪")

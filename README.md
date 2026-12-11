@@ -39,7 +39,7 @@
 - 手动拍动态监测照片时，在“货物动态监测”选中托盘，点“准备拍动态监测照片”。看到“可以手动拍摄”后再拍。照片到达后点“登记人工监测”填写实测记录。拍摄窗口与叉取信号重叠或文件归属不清时，记录保留待核对。
 - 三张只读视图 `v_radar_result`、`v_hik_result`、`v_mech_pick_result` 提供机械结果及设备采集时间。实体表与字段的说明可用 MySQL 的 `SHOW FULL COLUMNS` 查看；视图及其列的说明在 `result_view_dictionary`。可直接执行[查看表与字段说明](db/查看表与字段说明.sql)中的只读查询。缺少可靠设备时间时，采集时间为空。
 - `capture_archive` 可按车次查看采集组；`capture_archive_file` 记录每组文件的工控机相对路径、归档相对路径与拷回时间。车目录的 `车次记录.json` 提供现场查阅摘要。
-- 现场账号密码：梅卡 `MECH MIND/123456` 已写入脚本；海康 Administrator 密码从环境变量 `HIK_SMB_PASSWORD` 或 config 的 `JUSHEN_CAMERA_SHARE_PASSWORD` 传入，不写死进仓库。config 的 `JUSHEN_HIK_SHARE` / `JUSHEN_MECH_SHARE` 可覆盖脚本里的默认共享路径。
+- 现场账号密码：三台工控机各用各的，**没有全局共享账号**。海康 `Administrator` / 环境变量 `HIK_SMB_PASSWORD`（默认 `Operation666`），梅卡 `MECH MIND` / `MECH_SMB_PASSWORD`（默认 `123456`），雷达 `Administrator` / `RADAR_SMB_PASSWORD`（默认 `123456`）；用户名还可用 `JUSHEN_HIK_SMB_USER` / `JUSHEN_MECH_SMB_USER` / `JUSHEN_RADAR_SMB_USER` 覆盖。海康的密码绝不会传给梅卡进程。config 的 `JUSHEN_HIK_SHARE` / `JUSHEN_MECH_SHARE` 可覆盖脚本里的默认共享路径。
 
 ### 现场监听与三页数据
 

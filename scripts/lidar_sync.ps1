@@ -19,6 +19,8 @@ $OutputEncoding = [Console]::OutputEncoding
 $RadarIP = "10.11.207.112"
 $RadarUser = "Administrator"
 $RadarPass = "123456"
+if ($env:RADAR_SMB_USER) { $RadarUser = $env:RADAR_SMB_USER }
+if ($env:RADAR_SMB_PASSWORD) { $RadarPass = $env:RADAR_SMB_PASSWORD }
 if (-not $RemoteShare) {
     $RemoteShare = "\\$RadarIP\D$\IN\点云显示1\点云显示(1)\wave"
 }

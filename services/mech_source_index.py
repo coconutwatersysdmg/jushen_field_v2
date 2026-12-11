@@ -122,7 +122,7 @@ def write_mech_index(source, stage, result, *, full, progress):
 
 def scan_mech_index(source, stage, cancel_event, report, *, full=False):
     """Return {relative RGB path: camera timestamp} or raise without publishing a partial pass."""
-    from config import CAMERA_SHARE_PASSWORD, CAMERA_SHARE_USER
+    from config import CAMERA_MECH_PASSWORD, CAMERA_MECH_USER
 
     if cancel_event.is_set():
         raise InterruptedError('已停止监听')
@@ -131,8 +131,9 @@ def scan_mech_index(source, stage, cancel_event, report, *, full=False):
     script = Path(__file__).resolve().parents[1] / 'scripts' / 'camera_sync_mech.py'
     env = os.environ.copy()
     env.update(JUSHEN_MECH_SCAN_ACK='1', PYTHONIOENCODING='utf-8')
-    if CAMERA_SHARE_PASSWORD:
-        env.setdefault('MECH_SMB_PASSWORD', CAMERA_SHARE_PASSWORD)
+    # 梅卡只用自己的账号，绝不能被海康的全局配置覆盖。
+    env['MECH_SMB_PASSWORD'] = CAMERA_MECH_PASSWORD
+    env.pop('HIK_SMB_PASSWORD', None)
 
     with TemporaryDirectory(dir=cache.parent, prefix='scan-') as folder:
         result = Path(folder) / 'inventory.json'
@@ -140,8 +141,8 @@ def scan_mech_index(source, stage, cancel_event, report, *, full=False):
                    '--dest', str(stage), '--index-result', str(result)]
         if full:
             command.append('--index-full')
-        if CAMERA_SHARE_USER:
-            command.extend(('--user', CAMERA_SHARE_USER))
+        if CAMERA_MECH_USER:
+            command.extend(('--user', CAMERA_MECH_USER))
         deadline = monotonic() + MECH_SCAN_TIMEOUT_SECONDS
         process = subprocess.Popen(command, cwd=script.parent.parent, env=env, stdin=subprocess.PIPE,
                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,

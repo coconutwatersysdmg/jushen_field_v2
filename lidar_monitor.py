@@ -18,8 +18,9 @@ from typing import Any
 
 from PySide6.QtCore import QObject, QTimer, Signal
 
-from config import (CAMERA_HIK_SHARE, CAMERA_MECH_SHARE,
-                    CAMERA_SHARE_PASSWORD, CAMERA_SHARE_USER, CAMERA_SYNC_INTERVAL_S,
+from config import (CAMERA_HIK_SHARE, CAMERA_HIK_USER, CAMERA_HIK_PASSWORD,
+                    CAMERA_MECH_SHARE, CAMERA_MECH_USER, CAMERA_MECH_PASSWORD,
+                    CAMERA_SYNC_INTERVAL_S,
                     RADAR_AUTO_ALGORITHM, RADAR_ITL_DIR, RADAR_PCD_DIR,
                     RADAR_SYNC_ENABLED, MONITOR_IMAGE_DIRS, MONITOR_PCD_DIRS,
                     DATA_ROOT, LEGACY_DATA_ROOT)
@@ -365,23 +366,30 @@ class LidarMonitor(QObject):
             tasks.append(("mech", CAMERA_MECH_SHARE, MONITOR_IMAGE_DIRS[1]))
         else:
             self.monitorLog.emit('[梅卡] 正在清点彩色图；按 PLC 叉取事件认领，后台分批复制')
-        env = os.environ.copy()
-        env["PYTHONIOENCODING"] = "utf-8"          # 子进程中文日志不乱码
-        if CAMERA_SHARE_PASSWORD:
-            env.setdefault("HIK_SMB_PASSWORD", CAMERA_SHARE_PASSWORD)
-            env.setdefault("MECH_SMB_PASSWORD", CAMERA_SHARE_PASSWORD)
+        base_env = os.environ.copy()
+        base_env["PYTHONIOENCODING"] = "utf-8"     # 子进程中文日志不乱码
         for kind, share_override, destination in tasks:
             script = CAMERA_SYNC_SCRIPTS[kind]
             if not script.is_file():
                 self.monitorLog.emit(f"[相机] 同步脚本缺失：{script}")
                 continue
+            # 每台工控机只传自己那套账号；绝不让海康凭据进梅卡进程，反之亦然。
+            env = base_env.copy()
+            if kind == "hik":
+                user = CAMERA_HIK_USER
+                env["HIK_SMB_PASSWORD"] = CAMERA_HIK_PASSWORD
+                env.pop("MECH_SMB_PASSWORD", None)
+            else:
+                user = CAMERA_MECH_USER
+                env["MECH_SMB_PASSWORD"] = CAMERA_MECH_PASSWORD
+                env.pop("HIK_SMB_PASSWORD", None)
             command = [sys.executable, "-u", str(script),
                        "--dest", str(destination),
                        "--interval", str(max(0.5, CAMERA_SYNC_INTERVAL_S))]
             if share_override:                     # config 里显式配了就覆盖脚本默认
                 command += ["--source", share_override]
-            if CAMERA_SHARE_USER:
-                command += ["--user", CAMERA_SHARE_USER]
+            if user:
+                command += ["--user", user]
             label = "海康" if kind == "hik" else "梅卡"
             try:
                 proc = subprocess.Popen(

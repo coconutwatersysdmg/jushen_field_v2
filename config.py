@@ -93,16 +93,34 @@ RADAR_SYNC_ENABLED = os.getenv(
 RADAR_AUTO_ALGORITHM = os.getenv(
     "JUSHEN_RADAR_AUTO_ALG", "1"
 ).strip().lower() in ("1", "true", "yes")
-# 现场两台相机的工控机共享目录：拿到地址后填这里或设环境变量，留空则只扫本地目录。
+# 现场三台工控机各有各的 SMB 账号，绝不共用一套全局凭据：
+#   海康 10.11.207.114 / 梅卡 10.11.207.111 / 雷达 10.11.207.112
+# 每个子进程只拿自己那台工控机的密码，避免 A 的密码覆盖 B 的会话。
 CAMERA_HIK_SHARE = os.getenv("JUSHEN_HIK_SHARE", "").strip()
 CAMERA_MECH_SHARE = os.getenv("JUSHEN_MECH_SHARE", "").strip()
-CAMERA_SHARE_USER = os.getenv("JUSHEN_CAMERA_SHARE_USER", "").strip()
-CAMERA_SHARE_PASSWORD = os.getenv("JUSHEN_CAMERA_SHARE_PASSWORD", "").strip()
-# 海康工控机 SMB 密码：写在这里随项目迁移，本机 main.py 与现场 bat 都读同一份。
-# 所有海康链路（归档基线 / 信号触发取图）都走 HIK_SMB_PASSWORD 环境变量，这里给出项目内默认值，
-# 子进程 copy 父进程环境即可继承，不必在多个脚本里各写一遍。
-# 覆盖优先级：系统环境变量 HIK_SMB_PASSWORD > JUSHEN_HIK_PASSWORD > 下面的默认值。
-# 注意：梅卡密码是另一套（camera_sync_mech.py 默认 123456），不要共用，否则会把梅卡连错工控机。
-CAMERA_HIK_PASSWORD = os.getenv("JUSHEN_HIK_PASSWORD", "Operation666").strip()
+
+# 海康：优先级 HIK_SMB_PASSWORD > JUSHEN_HIK_SMB_PASSWORD > JUSHEN_HIK_PASSWORD > 默认值
+CAMERA_HIK_USER = os.getenv("JUSHEN_HIK_SMB_USER", "Administrator").strip()
+CAMERA_HIK_PASSWORD = (os.getenv("HIK_SMB_PASSWORD")
+                       or os.getenv("JUSHEN_HIK_SMB_PASSWORD")
+                       or os.getenv("JUSHEN_HIK_PASSWORD")
+                       or "Operation666").strip()
 os.environ.setdefault("HIK_SMB_PASSWORD", CAMERA_HIK_PASSWORD)
+
+# 梅卡：优先级 MECH_SMB_PASSWORD > JUSHEN_MECH_SMB_PASSWORD > JUSHEN_MECH_PASSWORD > 默认值
+CAMERA_MECH_USER = os.getenv("JUSHEN_MECH_SMB_USER", "MECH MIND").strip()
+CAMERA_MECH_PASSWORD = (os.getenv("MECH_SMB_PASSWORD")
+                        or os.getenv("JUSHEN_MECH_SMB_PASSWORD")
+                        or os.getenv("JUSHEN_MECH_PASSWORD")
+                        or "123456").strip()
+os.environ.setdefault("MECH_SMB_PASSWORD", CAMERA_MECH_PASSWORD)
+
+# 雷达：独立于两台相机， lidar_sync.ps1 优先读这两个环境变量。
+RADAR_SMB_USER = os.getenv("JUSHEN_RADAR_SMB_USER", "Administrator").strip()
+RADAR_SMB_PASSWORD = (os.getenv("RADAR_SMB_PASSWORD")
+                      or os.getenv("JUSHEN_RADAR_SMB_PASSWORD")
+                      or "123456").strip()
+os.environ.setdefault("RADAR_SMB_USER", RADAR_SMB_USER)
+os.environ.setdefault("RADAR_SMB_PASSWORD", RADAR_SMB_PASSWORD)
+
 CAMERA_SYNC_INTERVAL_S = float(os.getenv("JUSHEN_CAMERA_SYNC_INTERVAL", "5"))
