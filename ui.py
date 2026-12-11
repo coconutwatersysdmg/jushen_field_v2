@@ -18,7 +18,7 @@ from PySide6.QtCore import Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtQuickWidgets import QQuickWidget
 from PySide6.QtWidgets import (
-    QAbstractItemView, QComboBox, QGroupBox, QHBoxLayout, QHeaderView, QLabel,
+    QAbstractItemView, QApplication, QComboBox, QGroupBox, QHBoxLayout, QHeaderView, QLabel,
     QFileDialog, QMainWindow, QMessageBox, QPlainTextEdit, QPushButton,
     QRadioButton, QSpinBox, QSplitter, QStackedWidget, QTabBar, QTableWidget,
     QTableWidgetItem, QTableWidgetSelectionRange, QToolButton, QVBoxLayout, QWidget,
@@ -54,12 +54,14 @@ from services.mech_capture_store import MechCaptureStore
 from services.hole_full_detector import configured_model_name, result_model_name
 from services import mech_db200_compare
 from services import hik_db200_compare, radar_db200_compare
+from services.ipc_connection_monitor import IpcConnectionMonitor
 from mech_camera_workspace import PoseCoordinatesGrid,pallet_position
 
 QML_FILE = Path(__file__).resolve().parent / "twin" / "qml" / "TwinScene.qml"
 HIK_IMAGE_WAIT_SECONDS = 300
 HIK_IMAGE_RETRY_MS = 3000
 CENTER_TABS = ("数字孪生", "实时雷达", "角点精定位", "托盘插孔识别", "货物动态监测", "下传记录")
+IPC_DEVICE_LABELS = {'radar': '雷达', 'hik': '海康', 'mech': '梅卡'}
 # 左侧步骤 → 中间 tab（CENTER_TABS 的下标），点步骤时直接跳过去看结果
 STEP_TAB_INDEX = {
     "S1": 0, "S2": 1, "S3": 1, "S4": 2, "S5": 2,
@@ -229,6 +231,8 @@ class MainWindow(QMainWindow):
         self._hik_conflicted = False
         self._last_radar_link_ts = 0.0
         self._radar_link_warning = ""
+        self._ipc_monitor = None
+        self._ipc_last_status = {}
         self.monitor.workflow_id_provider = self._current_run_id
         self._selected_step: str | None = None
         self._build_ui()
@@ -244,6 +248,30 @@ class MainWindow(QMainWindow):
         self.timer.start(300)
         self.refresh()
         self._log(f"系统就绪。当前：{'两车离线回放' if replay_mode else MODE_LABEL}；实际结果按流程记录，未接通的通讯或算法环节保持等待。")
+        if self.field_receiver and not replay_mode and not self._ipc_probe_disabled():
+            try:
+                self._ipc_monitor = IpcConnectionMonitor(self)
+                self._ipc_monitor.statusChanged.connect(self._on_ipc_status)
+                self._ipc_monitor.start()
+            except Exception as exc:
+                if self._ipc_monitor is not None:
+                    self._ipc_monitor.stop()
+                    self._ipc_monitor = None
+                self.btn_ipc_refresh.setEnabled(False)
+                for device in IPC_DEVICE_LABELS:
+                    self._on_ipc_status(device, False, f'检测服务启动失败：{type(exc).__name__}: {exc}')
+        elif self.field_receiver and not replay_mode:
+            for device, name in IPC_DEVICE_LABELS.items():
+                self.ipc_labels[device].setText(f'{name}：未检测')
+                self.ipc_labels[device].setToolTip('当前运行环境已禁用工控机连接检测')
+                self.ipc_lights[device].setToolTip('当前运行环境已禁用工控机连接检测')
+            self.btn_ipc_refresh.setEnabled(False)
+
+    @staticmethod
+    def _ipc_probe_disabled() -> bool:
+        disabled = os.getenv('JUSHEN_IPC_HEALTH_DISABLE', '').strip().lower() in ('1', 'true', 'yes')
+        app = QApplication.instance()
+        return disabled or bool(app and app.platformName().lower() == 'offscreen')
 
     def _set_initial_window_geometry(self) -> None:
         """Store a centered restore size before the entry point maximizes us."""
@@ -331,6 +359,34 @@ class MainWindow(QMainWindow):
                                          else "现场模式下可查看 PLC 四轴当前值")
         bar_layout.addWidget(self.btn_axis_monitor)
         root.addWidget(bar)
+
+        if self.field_receiver and not self.replay_mode:
+            health = QGroupBox('工控机连接')
+            health_layout = QHBoxLayout(health)
+            health_layout.setContentsMargins(12, 8, 12, 7)
+            health_layout.setSpacing(8)
+            self.ipc_lights = {}
+            self.ipc_labels = {}
+            for device, name in IPC_DEVICE_LABELS.items():
+                lamp = QLabel('●')
+                lamp.setObjectName(f'ipc_{device}_light')
+                lamp.setAccessibleName(f'{name}工控机连接灯')
+                lamp.setStyleSheet('color:#8795a2;font-size:18px;')
+                lamp.setToolTip('正在检查工控机共享目录')
+                health_layout.addWidget(lamp)
+                label = QLabel(f'{name}：检测中')
+                label.setObjectName(f'ipc_{device}_status')
+                label.setToolTip('正在检查工控机共享目录')
+                health_layout.addWidget(label)
+                self.ipc_lights[device] = lamp
+                self.ipc_labels[device] = label
+                health_layout.addSpacing(14)
+            health_layout.addStretch(1)
+            self.btn_ipc_refresh = QPushButton('重新检测')
+            self.btn_ipc_refresh.setObjectName('ipcRefreshButton')
+            self.btn_ipc_refresh.setToolTip('重新检查三台工控机的共享目录是否可读取')
+            health_layout.addWidget(self.btn_ipc_refresh)
+            root.addWidget(health)
 
         # 主体三栏
         splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -643,6 +699,8 @@ class MainWindow(QMainWindow):
         self.btn_stop.clicked.connect(self._stop)
         self.btn_reset.clicked.connect(self._reset)
         self.btn_axis_monitor.clicked.connect(self._open_axis_monitor)
+        if hasattr(self, 'btn_ipc_refresh'):
+            self.btn_ipc_refresh.clicked.connect(self._refresh_ipc_connections)
         self.btn_ack.clicked.connect(self._manual_ack)
         self.rb_auto.toggled.connect(self._mode_changed)
         self.center_tab_bar.currentChanged.connect(self._on_center_tab)
@@ -717,6 +775,8 @@ class MainWindow(QMainWindow):
             event.ignore()
             QTimer.singleShot(150, self.close)
             return
+        if self._ipc_monitor is not None:
+            self._ipc_monitor.stop()
         self.timer.stop()
         self.camera_workspace.shutdown()
         self.monitor.stop()
@@ -973,6 +1033,37 @@ class MainWindow(QMainWindow):
             self.log.appendPlainText(text)
         else:
             print(text)
+
+    def _refresh_ipc_connections(self) -> None:
+        if self._ipc_monitor is not None:
+            self._ipc_monitor.refresh()
+
+    def _on_ipc_status(self, device: str, readable: bool, detail: str) -> None:
+        if device not in getattr(self, 'ipc_lights', {}):
+            return
+        name = IPC_DEVICE_LABELS[device]
+        status = '正常' if readable else '异常'
+        color = '#168346' if readable else '#c83936'
+        self.ipc_lights[device].setStyleSheet(f'color:{color};font-size:18px;')
+        self.ipc_labels[device].setText(f'{name}：{status}')
+        tooltip = detail or ('共享目录可读取' if readable else '共享目录不可读取')
+        self.ipc_lights[device].setToolTip(tooltip)
+        self.ipc_labels[device].setToolTip(tooltip)
+        previous = self._ipc_last_status.get(device)
+        current = (readable, tooltip)
+        if previous == current:
+            return
+        self._ipc_last_status[device] = current
+        if not readable:
+            message = f'[工控机连接] {name}：连接或读取失败：{tooltip}'
+            self._log(message)
+            if sys.stdout is not None:
+                try:
+                    print(message, flush=True)
+                except OSError:
+                    pass
+        elif previous is not None and not previous[0]:
+            self._log(f'[工控机连接] {name}：已恢复，{tooltip}')
 
     def _on_step(self, key: str, status: str, detail: str) -> None:
         for i, (k, _) in enumerate(STEPS):
